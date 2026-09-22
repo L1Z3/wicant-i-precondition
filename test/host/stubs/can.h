@@ -32,6 +32,10 @@ typedef enum { CAN_BUS_0 = 0, CAN_BUS_1 = 1 } can_bus_t;
 #define CAN_1000K 10
 #define CAN_AUTO 11
 
+// esp_err.h normally reaches this header through driver/twai.h; provide the
+// one value the firmware checks against can_send().
+#define ESP_OK 0
+
 esp_err_t can_send(can_bus_t bus, twai_message_t *message, TickType_t ticks_to_wait);
 void can_enable(can_bus_t bus);
 void can_disable(can_bus_t bus);
