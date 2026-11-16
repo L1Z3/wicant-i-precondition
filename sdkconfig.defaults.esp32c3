@@ -10,7 +10,8 @@ CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="wican_partitions_table.csv"
 # 2,148 B, the WiFi driver could not allocate packet buffers, and the response
 # died with ESP_ERR_HTTPD_RESP_SEND after 5 s.  At 8 KB the same burst is
 # 16,224 B, so this is headroom rather than a complete fix - the single-bus
-# forward-queue guard is the other half.
+# forward-queue guard and the 4 KB C3 log ring are the other half.
+
 #
 # Do not rebuild build.v300/sdkconfig from scratch without this: an existing
 # sdkconfig is never rewritten from the defaults files, which is how
