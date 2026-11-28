@@ -1367,9 +1367,10 @@ char *config_server_get_status_json(bool remove_sensitive_info)
 
 	if (precondition_get_car_power(&car_power)) {
         cJSON_AddBoolToObject(root, "car_power_valid", true);
-        // A charging session is active (0x038 = 0x06/0x8D). 0x8D tracks the
-        // session, not cable presence. `plugged_in` is the old name, kept for a
-        // release so external pages/scripts reading it do not break.
+        // A charging session is active: 0x038 byte 0 = 0x06 with byte 1 0x8D or
+        // with a live 0x3B7 charge-power sample. Byte 1 meaning not totally clear.
+        // `plugged_in` is the old name, kept for a release so
+        // external pages/scripts reading it do not break.
         cJSON_AddBoolToObject(root, "charging_session", car_power.charging_session);
         cJSON_AddBoolToObject(root, "plugged_in", car_power.charging_session);
         cJSON_AddNumberToObject(

@@ -80,22 +80,19 @@ bool car_in_ready(void);
 bool car_in_ready_or_above(void);
 
 // Decoded 0x038/0x00C03503 power state. 0x00/0x01/0x02/0x04/0x06 are the DBC's
-// Power_Status_Ready codes. 0x06 is split by byte 1 (Power_Status_Detail)
-// because the nibble alone cannot tell an active charging session from a remote
-// wake: 0x8D is Charging_Session_Active, 0xAB is the Boot_Wake_Transient.
-// REMOTE_WAKE is a synthetic code for the latter pairing. Any other code is
-// UNDOCUMENTED, including 0x06 with byte 1 0x00: 0x00 is now documented as
-// "Idle", but the observed plugged-but-idle frame is 0x01 0x00, so the 0x06/0x00
-// pairing is unevidenced.
+// Power_Status_Ready codes. 0x06 ("plugged in or remotely woken up") is split on
+// the OBC, not on byte 1: a fresh 0x3B7 charge-power sample makes it
+// CHARGING_SESSION, no sample is the synthetic REMOTE_WAKE. 
+// Any other nibble is UNDOCUMENTED.
 typedef enum {
     CAR_POWER_STATE_UNKNOWN = -1,           // no power-status frame seen yet
-    CAR_POWER_STATE_UNDOCUMENTED = -2,      // not a byte 0/byte 1 pair in the DBC
+    CAR_POWER_STATE_UNDOCUMENTED = -2,      // nibble not in the DBC VAL_ table
     CAR_POWER_STATE_OFF_ASLEEP = 0x00,      // 0 "Off_Asleep"
     CAR_POWER_STATE_OFF_AWAKE = 0x01,       // 1 "Off_Awake"
     CAR_POWER_STATE_ON_NOT_READY = 0x02,    // 2 "ON_Not_Ready"
     CAR_POWER_STATE_READY = 0x04,           // 4 "READY"
-    CAR_POWER_STATE_CHARGING_SESSION = 0x06, // 6 with byte 1 0x8D "Charging_Session_Active"
-    CAR_POWER_STATE_REMOTE_WAKE = 0x07,     // 6 with byte 1 0xAB "Boot_Wake_Transient"
+    CAR_POWER_STATE_CHARGING_SESSION = 0x06, // 6 with a live 0x3B7 charge power
+    CAR_POWER_STATE_REMOTE_WAKE = 0x07,     // 6 without one: plugged or woken, idle
 } car_power_state_t;
 
 // Latest decoded power state, for display. CAR_POWER_STATE_UNKNOWN until the
@@ -106,9 +103,10 @@ int car_power_state(void);
 // READY edges, so a reader can tell a live value from one left behind when the
 // bus went quiet.
 typedef struct {
-    // byte 0's low nibble is 0x06 and byte 1 is 0x8D: a charging session is
-    // active. 0x8D tracks the session, not the connector, so the cable can stay
-    // plugged in with this false.
+    // A charging session is active: byte 0's low nibble is 0x06 and a 0x3B7
+    // sample is fresh (charging_power_is_live() in precondition.c). Byte 1 is not
+    // consulted, and it tracks the session rather than the connector, so the
+    // cable can stay plugged in with this false.
     bool charging_session;
     int64_t updated_at_us;
 } precondition_power_t;

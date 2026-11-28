@@ -173,17 +173,10 @@ static bool is_utility_request(const twai_message_t *frame) {
 #define POWER_STATUS_MASK 0x0FU
 #define POWER_STATUS_READY(power_status_byte) \
     (((power_status_byte) & POWER_STATUS_MASK) == 0x04U)
-// Byte 1 disambiguates the low nibble's 0x06, which is either an active
-// charging session or "remotely woken up": 0x8D means a charging session is
-// running (plugged in but not charging has byte 1 == 0x00), 0xAB is the
-// 1-6 frame VCU boot/wake transient after a remote wake. The 0x06 nibble alone
-// cannot tell those apart.
+// Byte 0's low nibble 0x06 means "plugged in or remotely woken up", and byte 1
+// does not cleanly separate those two cases. Dropped as a result.
 #define POWER_STATUS_CHARGING_OR_WAKE(power_status_byte) \
     (((power_status_byte) & POWER_STATUS_MASK) == 0x06U)
-#define POWER_STATUS_BYTE1_CHARGING_SESSION 0x8DU
-#define POWER_STATUS_BYTE1_REMOTE_WAKE 0xABU
-#define POWER_STATUS_CHARGING_SESSION(power_status_byte1) \
-    ((power_status_byte1) == POWER_STATUS_BYTE1_CHARGING_SESSION)
 
 #define PRECONDITION_DEBOUNCE_US 1000000U  // 1 second
 #define PRECONDITION_LONG_PRESS_US 1000000U  // short/long press threshold: 1 second
@@ -260,6 +253,31 @@ static bool is_utility_request(const twai_message_t *frame) {
 #define CHARGING_POWER_INDEX 3U
 #define CHARGING_POWER_DATA_LENGTH 4U  // index 3 + 1
 #define IS_CHARGING_POWER_FRAME(frame_id) ((frame_id) == 0x3B7U)
+
+// Is the OBC reporting a charge power right now? 0x3B7 runs only while a
+// session is active, so a sample younger than CHARGING_POWER_STALE_US means
+// power is flowing. A clock reading older than the sample means the clock was
+// reset (or the sample predates the caller's epoch), which is treated as stale.
+static bool charging_power_is_live(int64_t now_us) {
+    precondition_charging_power_t power;
+
+    if (!precondition_get_charging_power(&power)) {
+        return false;
+    }
+
+    int64_t age_us = now_us - power.updated_at_us;
+
+    return age_us >= 0 && age_us <= CHARGING_POWER_STALE_US;
+}
+
+// A charging session is 0x038 byte 0's 0x06 with the OBC reporting a charge
+// power. Byte 1 is not consulted: its 0x8D/0xAB split does not separate a
+// session from a remote wake, because 0x8D also occurs at 0 kW and 0xAB covers
+// both the boot/wake transient and a 120 V Level 1 charge.
+static bool charging_session_active(uint16_t power_status, int64_t now_us) {
+    return POWER_STATUS_CHARGING_OR_WAKE(power_status)
+           && charging_power_is_live(now_us);
+}
 
 #define CAR_BUS CAN_BUS_0
 #if CAN_BUS_COUNT > 1
@@ -1580,13 +1598,12 @@ static void precondition_global_rx(sm_t *sm, const twai_message_t *to_push, can_
             &platform.power_status_valid, true, memory_order_release
         );
 
-        // byte 1 marks the charging session; a frame too short to have it is
-        // not enough to decode, so leave the last published value alone.
-        if (to_push->data_length_code >= 2U) {
+        // A charging session is defined by byte 0's 0x06, and a live 0x3B7
+        if (to_push->data_length_code >= 1U) {
+            int64_t now_us = sm_now(sm);
             precondition_power_t power = {
-                .charging_session = POWER_STATUS_CHARGING_OR_WAKE(to_push->data[0])
-                                    && POWER_STATUS_CHARGING_SESSION(to_push->data[1]),
-                .updated_at_us = sm_now(sm),
+                .charging_session = charging_session_active(power_status, now_us),
+                .updated_at_us = now_us,
             };
             xQueueOverwrite(car_power_queue, &power);
         }
@@ -1940,7 +1957,6 @@ int car_power_state(void) {
     }
 
     uint8_t state = (uint8_t)(power_status & POWER_STATUS_MASK);
-    uint8_t detail = (uint8_t)(power_status >> 8U);
 
     switch (state) {
     case 0x00U:
@@ -1952,13 +1968,10 @@ int car_power_state(void) {
     case 0x04U:
         return CAR_POWER_STATE_READY;
     case 0x06U:
-        if (detail == POWER_STATUS_BYTE1_CHARGING_SESSION) {
-            return CAR_POWER_STATE_CHARGING_SESSION;
-        }
-        if (detail == POWER_STATUS_BYTE1_REMOTE_WAKE) {
-            return CAR_POWER_STATE_REMOTE_WAKE;
-        }
-        return CAR_POWER_STATE_UNDOCUMENTED;
+        // 0x06 is "plugged in or remotely woken up". The OBC's charge power is
+        // what separates the two; byte 1 does not.
+        return charging_session_active(power_status, esp_timer_get_time())
+               ? CAR_POWER_STATE_CHARGING_SESSION : CAR_POWER_STATE_REMOTE_WAKE;
     default:
         return CAR_POWER_STATE_UNDOCUMENTED;
     }
