@@ -142,8 +142,8 @@ static void ioniq6_status(uint8_t b, can_bus_t bus) { uint8_t d[8] = {0}; d[1] =
 static void car_power(bool ready) { uint8_t d[8] = {0}; d[0] = ready ? 0x04 : 0x00; rx_frame(0x038, d, CAN_BUS_0); }
 // Ioniq 6 carries the power status on the 29-bit 0x00C03503 (the CCU-hub remap
 // of the 11-bit 0x038). Byte 0's low nibble reads 0x04 in READY and 0x01 awake
-// but off; byte 1 marks an active charging session (0x8D) or the remote wake
-// (0xAB), so this takes both raw bytes rather than a bool.
+// but off; byte 1 (0x8D / 0xAB) is carried through to prove the decode does not
+// depend on it, so this takes both raw bytes rather than a bool.
 static void ioniq6_power(uint8_t byte0, uint8_t byte1, can_bus_t bus) {
     uint8_t d[8] = {0};
     d[0] = byte0;
@@ -722,11 +722,13 @@ static void run_ioniq6_battery_frames(void) {
 }
 
 // The power-status frame is published on every car-side frame from either
-// identifier, with the charging-session state decoded from both bytes together:
-// byte 0's ambiguous 0x06 nibble plus byte 1 0x8D, rather than byte 1 alone.
-// 0x8D tracks the charging session, not cable presence. The same latched bytes
-// back car_power_state() (the DBC VAL_ codes, with 0x06 split by byte 1 and
-// everything else undocumented) and car_in_ready_or_above() (byte 0 >= 0x04),
+// identifier. Byte 0's ambiguous 0x06 nibble ("plugged in or remotely woken
+// up") is split on the OBC, not on byte 1: a fresh 0x3B7 charge-power sample
+// means a charging session, no sample means a remote wake. Byte 1 is ignored
+// entirely, because 0x8D also occurs at 0 kW and 0xAB is both the boot/wake
+// transient and what a 120 V Level 1 charge reports. The same latched bytes back
+// car_power_state() (the DBC VAL_ codes, with 0x06 split as above and every
+// other nibble undocumented) and car_in_ready_or_above() (byte 0 >= 0x04),
 // which car-off sleep uses.
 static void run_car_power_state(void) {
     precondition_init();
@@ -743,23 +745,26 @@ static void run_car_power_state(void) {
     CHECK(car_power_state() == CAR_POWER_STATE_UNKNOWN);
     CHECK(!car_in_ready_or_above());
 
+    // 0x06 with no charge-power sample is a remote wake, whatever byte 1 holds.
     fake_now = 123456;
     rx_frame(0x038, d, CAN_BUS_0);
     CHECK(precondition_get_car_power(&power));
-    CHECK(power.charging_session);
+    CHECK(!power.charging_session);
     CHECK(power.updated_at_us == fake_now);
     CHECK(!car_in_ready());
-    CHECK(car_power_state() == CAR_POWER_STATE_CHARGING_SESSION);
+    CHECK(car_power_state() == CAR_POWER_STATE_REMOTE_WAKE);
     CHECK(car_in_ready_or_above());
 
-    // 0x06 also covers a remote wake: byte 1 0xAB is the VCU boot/wake
-    // transient (1-6 frames), not a plug state.
+    // 0xAB is the VCU boot/wake transient (1-6 frames), and 0x00/0x8D change
+    // nothing: byte 1 is not part of the decode.
     d[1] = 0xAB;
+    rx_frame(0x038, d, CAN_BUS_0);
+    CHECK(car_power_state() == CAR_POWER_STATE_REMOTE_WAKE);
+    d[1] = 0x00;
     rx_frame(0x038, d, CAN_BUS_0);
     CHECK(precondition_get_car_power(&power));
     CHECK(!power.charging_session);
     CHECK(car_power_state() == CAR_POWER_STATE_REMOTE_WAKE);
-    CHECK(car_in_ready_or_above());
 
     // ON but not READY, unplugged
     d[0] = 0x02;
@@ -780,8 +785,8 @@ static void run_car_power_state(void) {
     CHECK(car_power_state() == CAR_POWER_STATE_READY);
     CHECK(car_in_ready_or_above());
 
-    // The decode only accepts 0x8D together with byte 0's 0x06, so a READY
-    // (0x04) frame carrying 0x8D is not treated as a charging session.
+    // A READY (0x04) frame is READY even when byte 1 carries the charging
+    // session's 0x8D.
     d[0] = 0x04;
     d[1] = 0x8D;
     rx_frame(0x038, d, CAN_BUS_0);
@@ -792,23 +797,21 @@ static void run_car_power_state(void) {
     // the Ioniq 6 identifier decodes the same way
     ioniq6_power(0x06, 0x8D, CAN_BUS_0);
     CHECK(precondition_get_car_power(&power));
-    CHECK(power.charging_session);
-    CHECK(car_power_state() == CAR_POWER_STATE_CHARGING_SESSION);
+    CHECK(!power.charging_session);
+    CHECK(car_power_state() == CAR_POWER_STATE_REMOTE_WAKE);
     ioniq6_power(0x06, 0xAB, CAN_BUS_0);
     CHECK(precondition_get_car_power(&power));
     CHECK(!power.charging_session);
     CHECK(car_power_state() == CAR_POWER_STATE_REMOTE_WAKE);
 
-    // 0x06's detail is only observed with 0x8D and 0xAB. The DBC now documents
-    // 0x00 as "Idle", but the captured plugged-but-idle frame is 0x01 0x00, so
-    // the 0x06/0x00 pair is unevidenced and stays undocumented even though it
-    // still counts as READY-or-above.
+    // 0x06 still reads as READY-or-above (so sleep stays off) with an
+    // unevidenced byte 1, and it is still a remote wake without a sample.
     d[0] = 0x06;
     d[1] = 0x00;
     rx_frame(0x038, d, CAN_BUS_0);
     CHECK(precondition_get_car_power(&power));
     CHECK(!power.charging_session);
-    CHECK(car_power_state() == CAR_POWER_STATE_UNDOCUMENTED);
+    CHECK(car_power_state() == CAR_POWER_STATE_REMOTE_WAKE);
     CHECK(car_in_ready_or_above());
     CHECK(!car_in_ready());
 
@@ -850,8 +853,8 @@ static void run_car_power_state(void) {
     CHECK(car_power_state() == CAR_POWER_STATE_READY);
     CHECK(car_in_ready_or_above());
 
-    // A frame with only byte 0 still decodes the state; byte 1 stays zero, so
-    // the 0x06 pairing cannot be resolved and is undocumented.
+    // A frame with only byte 0 still decodes the state; the missing byte 1 does
+    // not matter because byte 1 is not consulted.
     d[0] = 0x01;
     d[1] = 0x8D;
     rx_frame_len(0x038, d, 1, CAN_BUS_0);
@@ -859,8 +862,51 @@ static void run_car_power_state(void) {
     CHECK(!car_in_ready_or_above());
     d[0] = 0x06;
     rx_frame_len(0x038, d, 1, CAN_BUS_0);
-    CHECK(car_power_state() == CAR_POWER_STATE_UNDOCUMENTED);
+    CHECK(car_power_state() == CAR_POWER_STATE_REMOTE_WAKE);
     CHECK(car_in_ready_or_above());
+
+    // The OBC's charge power is what turns 0x06 into a session. A 0x3B7 sample
+    // on the head-unit bus is not a car-side sample.
+    uint8_t p[8] = {0};
+    p[3] = 0x0D;                       // 1.3 kW
+    fake_now += 1000;
+    rx_frame(0x3B7, p, CAN_BUS_1);
+    d[1] = 0xAB;
+    rx_frame(0x038, d, CAN_BUS_0);
+    CHECK(precondition_get_car_power(&power));
+    CHECK(!power.charging_session);
+    CHECK(car_power_state() == CAR_POWER_STATE_REMOTE_WAKE);
+
+    // Byte 1 0xAB is both the boot/wake transient and what a 120 V Level 1
+    // session reports (1.3-1.4 kW), so it cannot decide; the sample does.
+    rx_frame(0x3B7, p, CAN_BUS_0);
+    rx_frame(0x038, d, CAN_BUS_0);
+    CHECK(precondition_get_car_power(&power));
+    CHECK(power.charging_session);
+    CHECK(car_power_state() == CAR_POWER_STATE_CHARGING_SESSION);
+    CHECK(car_in_ready_or_above());
+
+    // 0x8D, the 240 V code, changes nothing: byte 1 is not part of the decode.
+    d[1] = 0x8D;
+    rx_frame(0x038, d, CAN_BUS_0);
+    CHECK(car_power_state() == CAR_POWER_STATE_CHARGING_SESSION);
+
+    // 0x3B7 runs only while charging, so the session ends on its own once the
+    // last sample is older than CHARGING_POWER_STALE_US.
+    fake_now += CHARGING_POWER_STALE_US + 1;
+    rx_frame(0x038, d, CAN_BUS_0);
+    CHECK(precondition_get_car_power(&power));
+    CHECK(!power.charging_session);
+    CHECK(car_power_state() == CAR_POWER_STATE_REMOTE_WAKE);
+
+    // A live sample does not turn a non-0x06 frame into a session.
+    p[3] = 0x60;
+    rx_frame(0x3B7, p, CAN_BUS_0);
+    d[0] = 0x04;
+    rx_frame(0x038, d, CAN_BUS_0);
+    CHECK(precondition_get_car_power(&power));
+    CHECK(!power.charging_session);
+    CHECK(car_power_state() == CAR_POWER_STATE_READY);
 }
 
 // Charging power is published from 0x3B7 byte 3 (0.1 kW per count), car-side

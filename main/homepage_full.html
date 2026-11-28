@@ -566,10 +566,10 @@
                         <div id="can_ready_state">Unknown&nbsp;</div>
                     </td>
                 </tr>
-                <!-- 0x038 byte 1 0x8D is "Charging_Session_Active", not cable
-                     presence: in M-CAN_MITM_plugged_in_car-off_charging.csv the
-                     cable stays in while byte 1 flips 0x8D -> 0x00 at t=10.24 s
-                     and back at t=16.48 s. -->
+                <!-- "Charging Session" is 0x038 byte 0 = 0x06 plus a fresh 0x3B7
+                     charge-power sample. The firmware now also
+                     requires a fresh 0x3B7 charge-power sample for the 0x06
+                     state to read as charging. -->
                 <tr>
                     <td>Charging Session:</td>
                     <td><div id="charging_session_status">Waiting for CAN data&nbsp;</div></td>
