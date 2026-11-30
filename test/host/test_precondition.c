@@ -166,10 +166,16 @@ static void battery_soc_frame(uint32_t frame_id, uint8_t raw, can_bus_t bus) {
     uint8_t d[8] = {[7] = raw};
     rx_frame(frame_id, d, bus);
 }
-// Charging power is 0x3B7 byte 3 (0.1 kW per count) on the Ioniq 5; no CCU-hub
-// 29-bit form is matched because no Ioniq 6 capture shows the frame.
+// Charging power is 0x3B7 byte 3 (0.1 kW per count) on the Ioniq 5; no
+// CCU-hub 29-bit form is matched because no Ioniq 6 capture shows the frame.
 static void charging_power_frame(uint32_t frame_id, uint8_t deci_kw, can_bus_t bus) {
     uint8_t d[8] = {[3] = deci_kw};
+    rx_frame(frame_id, d, bus);
+}
+// DC charging power is 0x30E byte 6 (1 kW per count), plus its Ioniq 6 CCU-hub
+// remap 0x0C030A04.
+static void dc_charging_power_frame(uint32_t frame_id, uint8_t kw, can_bus_t bus) {
+    uint8_t d[8] = {[6] = kw};
     rx_frame(frame_id, d, bus);
 }
 static void battery_soc(uint8_t raw) {
@@ -907,10 +913,30 @@ static void run_car_power_state(void) {
     CHECK(precondition_get_car_power(&power));
     CHECK(!power.charging_session);
     CHECK(car_power_state() == CAR_POWER_STATE_READY);
+
+    // A DC sample (0x30E byte 6) is power too: the AC sample above has already
+    // aged out, so this one alone has to keep 0x06 a charging session.
+    uint8_t dc[8] = {0};
+    dc[6] = 0x2F;                      // 47 kW
+    tick1();                           // let the state machine's clock catch up
+    rx_frame(0x30E, dc, CAN_BUS_0);
+    d[0] = 0x06;
+    d[1] = 0x8D;
+    rx_frame(0x038, d, CAN_BUS_0);
+    CHECK(precondition_get_car_power(&power));
+    CHECK(power.charging_session);
+    CHECK(car_power_state() == CAR_POWER_STATE_CHARGING_SESSION);
+
+    // ...and it expires on its own, exactly like the AC sample.
+    advance_us(CHARGING_POWER_STALE_US + 1000000);
+    rx_frame(0x038, d, CAN_BUS_0);
+    CHECK(precondition_get_car_power(&power));
+    CHECK(!power.charging_session);
+    CHECK(car_power_state() == CAR_POWER_STATE_REMOTE_WAKE);
 }
 
-// Charging power is published from 0x3B7 byte 3 (0.1 kW per count), car-side
-// only, and a frame too short for byte 3 is not decoded.
+// Charging power is published from 0x3B7 byte 3 (0.1 kW per count),
+// car-side only, and a frame too short for byte 3 is not decoded.
 static void run_charging_power(void) {
     precondition_init();
     precondition_charging_power_t power;
@@ -934,8 +960,8 @@ static void run_charging_power(void) {
     CHECK(power.deci_kw == 0);
     CHECK(power.updated_at_us == fake_now);
 
-    // The old sources no longer publish: 0x30E byte 6 (0x00 in every Ioniq 5
-    // row) and its Ioniq 6 CCU-hub remap both leave the queue alone.
+    // 0x30E byte 6 feeds the DC queue (below), not this one; its CCU-hub remap
+    // does not either, so the AC reading stays at 0.
     charging_power_frame(0x30E, 235, CAN_BUS_0);
     CHECK(precondition_get_charging_power(&power));
     CHECK(power.deci_kw == 0);
@@ -951,6 +977,52 @@ static void run_charging_power(void) {
     precondition_can_rx_hook(&short_frame, CAN_BUS_0);
     CHECK(precondition_get_charging_power(&power));
     CHECK(power.deci_kw == 0);
+}
+
+// 0x30E byte 6 is DC charging power (1 kW per count) in a field of its own: it
+// must not disturb precondition_get_charging_power() (0x3B7 byte 3, the measured
+// AC power), and vice versa. Byte 6 is 0x00 in every AC capture on disk, so the
+// value is unverified but the plumbing has to be exact.
+static void run_dc_charging_power(void) {
+    precondition_init();
+    precondition_dc_charging_power_t dc;
+    precondition_charging_power_t ac;
+
+    CHECK(!precondition_get_dc_charging_power(&dc));
+
+    // car-side only
+    dc_charging_power_frame(0x30E, 120, CAN_BUS_1);
+    CHECK(!precondition_get_dc_charging_power(&dc));
+
+    fake_now = 765432;
+    dc_charging_power_frame(0x30E, 120, CAN_BUS_0);
+    CHECK(precondition_get_dc_charging_power(&dc));
+    CHECK(dc.kw == 120);            // 120 kW
+    CHECK(dc.updated_at_us == fake_now);
+
+    // The Ioniq 6 CCU-hub remap carries the same field.
+    fake_now += 1000;
+    dc_charging_power_frame(0x0C030A04, 47, CAN_BUS_0);
+    CHECK(precondition_get_dc_charging_power(&dc));
+    CHECK(dc.kw == 47);
+
+    // Separate queues: 0x30E must not publish an AC reading...
+    CHECK(!precondition_get_charging_power(&ac));
+    // ...and an AC reading must not overwrite the DC one.
+    charging_power_frame(0x3B7, 96, CAN_BUS_0);
+    CHECK(precondition_get_charging_power(&ac));
+    CHECK(ac.deci_kw == 96);
+    CHECK(precondition_get_dc_charging_power(&dc));
+    CHECK(dc.kw == 47);
+
+    // A frame too short for byte 6 leaves the last reading alone.
+    twai_message_t short_frame = {0};
+    short_frame.identifier = 0x30E;
+    short_frame.data_length_code = 6;
+    short_frame.data[6] = 99;
+    precondition_can_rx_hook(&short_frame, CAN_BUS_0);
+    CHECK(precondition_get_dc_charging_power(&dc));
+    CHECK(dc.kw == 47);
 }
 
 // The Ioniq 6 form of the precondition status frame, 0x0A82AA03. It must drive
@@ -2454,6 +2526,7 @@ static const suite_t suites[] = {
     {"precondition conditioning mode blocker repeating", CONTINUOUS, PRESS_SHORT, run_conditioning_mode_blocker_repeating},
     {"precondition car power state", ONCE, PRESS_SHORT, run_car_power_state},
     {"precondition charging power", ONCE, PRESS_SHORT, run_charging_power},
+    {"precondition dc charging power", ONCE, PRESS_SHORT, run_dc_charging_power},
     {"precondition automatic temperature cutoff", CONTINUOUS, PRESS_SHORT, run_automatic_temperature_cutoff},
     {"precondition persistent temperature cutoff", PERSISTENT, PRESS_SHORT, run_automatic_temperature_cutoff},
     {"precondition continuous cool wait", CONTINUOUS, PRESS_SHORT, run_managed_cool_wait},
