@@ -166,9 +166,9 @@ static void battery_soc_frame(uint32_t frame_id, uint8_t raw, can_bus_t bus) {
     uint8_t d[8] = {[7] = raw};
     rx_frame(frame_id, d, bus);
 }
-// Charging power is 0x3B7 byte 3 (0.1 kW per count) on the Ioniq 5; no
+// AC charging power is 0x3B7 byte 3 (0.1 kW per count) on the Ioniq 5; no
 // CCU-hub 29-bit form is matched because no Ioniq 6 capture shows the frame.
-static void charging_power_frame(uint32_t frame_id, uint8_t deci_kw, can_bus_t bus) {
+static void ac_charging_power_frame(uint32_t frame_id, uint8_t deci_kw, can_bus_t bus) {
     uint8_t d[8] = {[3] = deci_kw};
     rx_frame(frame_id, d, bus);
 }
@@ -525,7 +525,7 @@ static void run_short_press(void) {
 
     // an Ioniq 5 (0x2AD, EV6 bit clear) keeps the default popup fallback
     egmp_car_model_t model;
-    CHECK(precondition_get_car_model(&model) && model == EGMP_CAR_IONIQ5);
+    CHECK(egmp_get_car_model(&model) && model == EGMP_CAR_IONIQ5);
     CHECK(popup_fallback_media_type == 0U);
 }
 
@@ -599,7 +599,7 @@ static void run_battery_temperature_cutoff(void) {
 
 static void run_battery_soc(void) {
     precondition_init();
-    precondition_soc_t soc;
+    egmp_soc_t soc;
     // Raw frame, not battery_soc(), because the checks below shorten
     // data_length_code. The firmware matches the identifier inline.
     twai_message_t frame = {
@@ -608,17 +608,17 @@ static void run_battery_soc(void) {
         .data = {[BATTERY_SOC_INDEX] = 127},
     };
 
-    CHECK(!precondition_get_battery_soc(&soc));
+    CHECK(!egmp_get_battery_soc(&soc));
     precondition_can_rx_hook(&frame, CAN_BUS_1);
-    CHECK(!precondition_get_battery_soc(&soc));
+    CHECK(!egmp_get_battery_soc(&soc));
     frame.data_length_code--;
     precondition_can_rx_hook(&frame, CAN_BUS_0);
-    CHECK(!precondition_get_battery_soc(&soc));
+    CHECK(!egmp_get_battery_soc(&soc));
 
     frame.data_length_code++;
     fake_now = 123456;
     precondition_can_rx_hook(&frame, CAN_BUS_0);
-    CHECK(precondition_get_battery_soc(&soc));
+    CHECK(egmp_get_battery_soc(&soc));
     CHECK(soc.raw == 127);
     CHECK(soc.raw * BATTERY_SOC_SCALE == 63.5f);
     CHECK(soc.updated_at_us == fake_now);
@@ -689,8 +689,8 @@ static void run_battery_soc(void) {
 // both IDs: dropping the extended half leaves every other suite green.
 static void run_ioniq6_battery_frames(void) {
     precondition_init();
-    precondition_temperature_t temperature;
-    precondition_soc_t soc;
+    egmp_temperature_t temperature;
+    egmp_soc_t soc;
     CHECK(precon_blockers == PRECONDITION_BLOCK_NONE);
 
     // Wrong-bus samples stay ignored, exactly as for the Ioniq 5 identifiers:
@@ -699,13 +699,13 @@ static void run_ioniq6_battery_frames(void) {
     battery_temperature_frame(0x05415002, 25, 28, CAN_BUS_1);
     battery_soc_frame(0x0BC2FA02, 10, CAN_BUS_1);
     CHECK(precon_blockers == PRECONDITION_BLOCK_NONE);
-    CHECK(!precondition_get_battery_temperature(&temperature));
-    CHECK(!precondition_get_battery_soc(&soc));
+    CHECK(!egmp_get_battery_temperature(&temperature));
+    CHECK(!egmp_get_battery_soc(&soc));
 
     // 0x05415002 carries the same min/max pair as 0x152; cutoff inclusive.
     battery_temperature_frame(0x05415002, 21, 24, CAN_BUS_0);
     CHECK(precon_blockers == PRECONDITION_BLOCK_BATTERY_WARM);
-    CHECK(precondition_get_battery_temperature(&temperature));
+    CHECK(egmp_get_battery_temperature(&temperature));
     CHECK(temperature.min_c == 21 && temperature.max_c == 24);
     battery_temperature_frame(0x05415002, 20, 24, CAN_BUS_0);
     CHECK(precon_blockers == PRECONDITION_BLOCK_NONE);
@@ -713,7 +713,7 @@ static void run_ioniq6_battery_frames(void) {
     // 0x0BC2FA02 carries the half-percent SoC in D8; cutoff exclusive.
     battery_soc_frame(0x0BC2FA02, 39, CAN_BUS_0);
     CHECK(precon_blockers == PRECONDITION_BLOCK_BATTERY_LOW_SOC);
-    CHECK(precondition_get_battery_soc(&soc));
+    CHECK(egmp_get_battery_soc(&soc));
     CHECK(soc.raw == 39);
     CHECK(soc.raw * BATTERY_SOC_SCALE == 19.5f);
     battery_soc_frame(0x0BC2FA02, 40, CAN_BUS_0);
@@ -733,62 +733,62 @@ static void run_ioniq6_battery_frames(void) {
 // means a charging session, no sample means a remote wake. Byte 1 is ignored
 // entirely, because 0x8D also occurs at 0 kW and 0xAB is both the boot/wake
 // transient and what a 120 V Level 1 charge reports. The same latched bytes back
-// car_power_state() (the DBC VAL_ codes, with 0x06 split as above and every
+// egmp_car_power_state() (the DBC VAL_ codes, with 0x06 split as above and every
 // other nibble undocumented) and car_in_ready_or_above() (byte 0 >= 0x04),
 // which car-off sleep uses.
 static void run_car_power_state(void) {
     precondition_init();
-    precondition_power_t power;
+    egmp_car_power_t power;
     uint8_t d[8] = {0x06, 0x8D};
 
-    CHECK(!precondition_get_car_power(&power));
+    CHECK(!egmp_get_car_power(&power));
     // No frame yet: the state is unknown rather than a guessed "off".
-    CHECK(car_power_state() == CAR_POWER_STATE_UNKNOWN);
+    CHECK(egmp_car_power_state() == CAR_POWER_STATE_UNKNOWN);
     CHECK(!car_in_ready_or_above());
     // car-side only, like the READY tracking
     rx_frame(0x038, d, CAN_BUS_1);
-    CHECK(!precondition_get_car_power(&power));
-    CHECK(car_power_state() == CAR_POWER_STATE_UNKNOWN);
+    CHECK(!egmp_get_car_power(&power));
+    CHECK(egmp_car_power_state() == CAR_POWER_STATE_UNKNOWN);
     CHECK(!car_in_ready_or_above());
 
     // 0x06 with no charge-power sample is a remote wake, whatever byte 1 holds.
     fake_now = 123456;
     rx_frame(0x038, d, CAN_BUS_0);
-    CHECK(precondition_get_car_power(&power));
+    CHECK(egmp_get_car_power(&power));
     CHECK(!power.charging_session);
     CHECK(power.updated_at_us == fake_now);
     CHECK(!car_in_ready());
-    CHECK(car_power_state() == CAR_POWER_STATE_REMOTE_WAKE);
+    CHECK(egmp_car_power_state() == CAR_POWER_STATE_REMOTE_WAKE);
     CHECK(car_in_ready_or_above());
 
     // 0xAB is the VCU boot/wake transient (1-6 frames), and 0x00/0x8D change
     // nothing: byte 1 is not part of the decode.
     d[1] = 0xAB;
     rx_frame(0x038, d, CAN_BUS_0);
-    CHECK(car_power_state() == CAR_POWER_STATE_REMOTE_WAKE);
+    CHECK(egmp_car_power_state() == CAR_POWER_STATE_REMOTE_WAKE);
     d[1] = 0x00;
     rx_frame(0x038, d, CAN_BUS_0);
-    CHECK(precondition_get_car_power(&power));
+    CHECK(egmp_get_car_power(&power));
     CHECK(!power.charging_session);
-    CHECK(car_power_state() == CAR_POWER_STATE_REMOTE_WAKE);
+    CHECK(egmp_car_power_state() == CAR_POWER_STATE_REMOTE_WAKE);
 
     // ON but not READY, unplugged
     d[0] = 0x02;
     d[1] = 0x00;
     rx_frame(0x038, d, CAN_BUS_0);
-    CHECK(precondition_get_car_power(&power));
+    CHECK(egmp_get_car_power(&power));
     CHECK(!power.charging_session);
-    CHECK(car_power_state() == CAR_POWER_STATE_ON_NOT_READY);
+    CHECK(egmp_car_power_state() == CAR_POWER_STATE_ON_NOT_READY);
     CHECK(!car_in_ready_or_above());
 
     // READY reads 0x04, and a repeated frame still refreshes the age
     car_power(true);
     fake_now += 1000;
     car_power(true);
-    CHECK(precondition_get_car_power(&power));
+    CHECK(egmp_get_car_power(&power));
     CHECK(!power.charging_session);
     CHECK(power.updated_at_us == fake_now);
-    CHECK(car_power_state() == CAR_POWER_STATE_READY);
+    CHECK(egmp_car_power_state() == CAR_POWER_STATE_READY);
     CHECK(car_in_ready_or_above());
 
     // A READY (0x04) frame is READY even when byte 1 carries the charging
@@ -796,28 +796,28 @@ static void run_car_power_state(void) {
     d[0] = 0x04;
     d[1] = 0x8D;
     rx_frame(0x038, d, CAN_BUS_0);
-    CHECK(precondition_get_car_power(&power));
+    CHECK(egmp_get_car_power(&power));
     CHECK(!power.charging_session);
-    CHECK(car_power_state() == CAR_POWER_STATE_READY);
+    CHECK(egmp_car_power_state() == CAR_POWER_STATE_READY);
 
     // the Ioniq 6 identifier decodes the same way
     ioniq6_power(0x06, 0x8D, CAN_BUS_0);
-    CHECK(precondition_get_car_power(&power));
+    CHECK(egmp_get_car_power(&power));
     CHECK(!power.charging_session);
-    CHECK(car_power_state() == CAR_POWER_STATE_REMOTE_WAKE);
+    CHECK(egmp_car_power_state() == CAR_POWER_STATE_REMOTE_WAKE);
     ioniq6_power(0x06, 0xAB, CAN_BUS_0);
-    CHECK(precondition_get_car_power(&power));
+    CHECK(egmp_get_car_power(&power));
     CHECK(!power.charging_session);
-    CHECK(car_power_state() == CAR_POWER_STATE_REMOTE_WAKE);
+    CHECK(egmp_car_power_state() == CAR_POWER_STATE_REMOTE_WAKE);
 
     // 0x06 still reads as READY-or-above (so sleep stays off) with an
     // unevidenced byte 1, and it is still a remote wake without a sample.
     d[0] = 0x06;
     d[1] = 0x00;
     rx_frame(0x038, d, CAN_BUS_0);
-    CHECK(precondition_get_car_power(&power));
+    CHECK(egmp_get_car_power(&power));
     CHECK(!power.charging_session);
-    CHECK(car_power_state() == CAR_POWER_STATE_REMOTE_WAKE);
+    CHECK(egmp_car_power_state() == CAR_POWER_STATE_REMOTE_WAKE);
     CHECK(car_in_ready_or_above());
     CHECK(!car_in_ready());
 
@@ -825,11 +825,11 @@ static void run_car_power_state(void) {
     d[0] = 0x00;
     d[1] = 0x00;
     rx_frame(0x038, d, CAN_BUS_0);
-    CHECK(car_power_state() == CAR_POWER_STATE_OFF_ASLEEP);
+    CHECK(egmp_car_power_state() == CAR_POWER_STATE_OFF_ASLEEP);
     CHECK(!car_in_ready_or_above());
     d[0] = 0x01;
     rx_frame(0x038, d, CAN_BUS_0);
-    CHECK(car_power_state() == CAR_POWER_STATE_OFF_AWAKE);
+    CHECK(egmp_car_power_state() == CAR_POWER_STATE_OFF_AWAKE);
     CHECK(!car_in_ready_or_above());
 
     // Any other nibble is undocumented. 0x07 is not a DBC code even though the
@@ -837,18 +837,18 @@ static void run_car_power_state(void) {
     d[1] = 0x8D;
     d[0] = 0x07;
     rx_frame(0x038, d, CAN_BUS_0);
-    CHECK(car_power_state() == CAR_POWER_STATE_UNDOCUMENTED);
+    CHECK(egmp_car_power_state() == CAR_POWER_STATE_UNDOCUMENTED);
     CHECK(car_in_ready_or_above());
     d[0] = 0x05;
     rx_frame(0x038, d, CAN_BUS_0);
-    CHECK(car_power_state() == CAR_POWER_STATE_UNDOCUMENTED);
+    CHECK(egmp_car_power_state() == CAR_POWER_STATE_UNDOCUMENTED);
     d[0] = 0x03;
     rx_frame(0x038, d, CAN_BUS_0);
-    CHECK(car_power_state() == CAR_POWER_STATE_UNDOCUMENTED);
+    CHECK(egmp_car_power_state() == CAR_POWER_STATE_UNDOCUMENTED);
     CHECK(!car_in_ready_or_above());
     d[0] = 0x0F;
     rx_frame(0x038, d, CAN_BUS_0);
-    CHECK(car_power_state() == CAR_POWER_STATE_UNDOCUMENTED);
+    CHECK(egmp_car_power_state() == CAR_POWER_STATE_UNDOCUMENTED);
     CHECK(car_in_ready_or_above());
 
     // Only byte 0's low nibble is the signal; the high nibble is not part of
@@ -856,7 +856,7 @@ static void run_car_power_state(void) {
     d[0] = 0xF4;
     d[1] = 0x00;
     rx_frame(0x038, d, CAN_BUS_0);
-    CHECK(car_power_state() == CAR_POWER_STATE_READY);
+    CHECK(egmp_car_power_state() == CAR_POWER_STATE_READY);
     CHECK(car_in_ready_or_above());
 
     // A frame with only byte 0 still decodes the state; the missing byte 1 does
@@ -864,11 +864,11 @@ static void run_car_power_state(void) {
     d[0] = 0x01;
     d[1] = 0x8D;
     rx_frame_len(0x038, d, 1, CAN_BUS_0);
-    CHECK(car_power_state() == CAR_POWER_STATE_OFF_AWAKE);
+    CHECK(egmp_car_power_state() == CAR_POWER_STATE_OFF_AWAKE);
     CHECK(!car_in_ready_or_above());
     d[0] = 0x06;
     rx_frame_len(0x038, d, 1, CAN_BUS_0);
-    CHECK(car_power_state() == CAR_POWER_STATE_REMOTE_WAKE);
+    CHECK(egmp_car_power_state() == CAR_POWER_STATE_REMOTE_WAKE);
     CHECK(car_in_ready_or_above());
 
     // The OBC's charge power is what turns 0x06 into a session. A 0x3B7 sample
@@ -879,40 +879,40 @@ static void run_car_power_state(void) {
     rx_frame(0x3B7, p, CAN_BUS_1);
     d[1] = 0xAB;
     rx_frame(0x038, d, CAN_BUS_0);
-    CHECK(precondition_get_car_power(&power));
+    CHECK(egmp_get_car_power(&power));
     CHECK(!power.charging_session);
-    CHECK(car_power_state() == CAR_POWER_STATE_REMOTE_WAKE);
+    CHECK(egmp_car_power_state() == CAR_POWER_STATE_REMOTE_WAKE);
 
     // Byte 1 0xAB is both the boot/wake transient and what a 120 V Level 1
     // session reports (1.3-1.4 kW), so it cannot decide; the sample does.
     rx_frame(0x3B7, p, CAN_BUS_0);
     rx_frame(0x038, d, CAN_BUS_0);
-    CHECK(precondition_get_car_power(&power));
+    CHECK(egmp_get_car_power(&power));
     CHECK(power.charging_session);
-    CHECK(car_power_state() == CAR_POWER_STATE_CHARGING_SESSION);
+    CHECK(egmp_car_power_state() == CAR_POWER_STATE_CHARGING_SESSION);
     CHECK(car_in_ready_or_above());
 
     // 0x8D, the 240 V code, changes nothing: byte 1 is not part of the decode.
     d[1] = 0x8D;
     rx_frame(0x038, d, CAN_BUS_0);
-    CHECK(car_power_state() == CAR_POWER_STATE_CHARGING_SESSION);
+    CHECK(egmp_car_power_state() == CAR_POWER_STATE_CHARGING_SESSION);
 
     // 0x3B7 runs only while charging, so the session ends on its own once the
     // last sample is older than CHARGING_POWER_STALE_US.
     fake_now += CHARGING_POWER_STALE_US + 1;
     rx_frame(0x038, d, CAN_BUS_0);
-    CHECK(precondition_get_car_power(&power));
+    CHECK(egmp_get_car_power(&power));
     CHECK(!power.charging_session);
-    CHECK(car_power_state() == CAR_POWER_STATE_REMOTE_WAKE);
+    CHECK(egmp_car_power_state() == CAR_POWER_STATE_REMOTE_WAKE);
 
     // A live sample does not turn a non-0x06 frame into a session.
     p[3] = 0x60;
     rx_frame(0x3B7, p, CAN_BUS_0);
     d[0] = 0x04;
     rx_frame(0x038, d, CAN_BUS_0);
-    CHECK(precondition_get_car_power(&power));
+    CHECK(egmp_get_car_power(&power));
     CHECK(!power.charging_session);
-    CHECK(car_power_state() == CAR_POWER_STATE_READY);
+    CHECK(egmp_car_power_state() == CAR_POWER_STATE_READY);
 
     // A DC sample (0x30E byte 6) is power too: the AC sample above has already
     // aged out, so this one alone has to keep 0x06 a charging session.
@@ -923,50 +923,50 @@ static void run_car_power_state(void) {
     d[0] = 0x06;
     d[1] = 0x8D;
     rx_frame(0x038, d, CAN_BUS_0);
-    CHECK(precondition_get_car_power(&power));
+    CHECK(egmp_get_car_power(&power));
     CHECK(power.charging_session);
-    CHECK(car_power_state() == CAR_POWER_STATE_CHARGING_SESSION);
+    CHECK(egmp_car_power_state() == CAR_POWER_STATE_CHARGING_SESSION);
 
     // ...and it expires on its own, exactly like the AC sample.
     advance_us(CHARGING_POWER_STALE_US + 1000000);
     rx_frame(0x038, d, CAN_BUS_0);
-    CHECK(precondition_get_car_power(&power));
+    CHECK(egmp_get_car_power(&power));
     CHECK(!power.charging_session);
-    CHECK(car_power_state() == CAR_POWER_STATE_REMOTE_WAKE);
+    CHECK(egmp_car_power_state() == CAR_POWER_STATE_REMOTE_WAKE);
 }
 
-// Charging power is published from 0x3B7 byte 3 (0.1 kW per count),
+// AC charging power is published from 0x3B7 byte 3 (0.1 kW per count),
 // car-side only, and a frame too short for byte 3 is not decoded.
-static void run_charging_power(void) {
+static void run_ac_charging_power(void) {
     precondition_init();
-    precondition_charging_power_t power;
+    egmp_ac_charging_power_t power;
 
-    CHECK(!precondition_get_charging_power(&power));
+    CHECK(!egmp_get_ac_charging_power(&power));
 
     // car-side only
-    charging_power_frame(0x3B7, 120, CAN_BUS_1);
-    CHECK(!precondition_get_charging_power(&power));
+    ac_charging_power_frame(0x3B7, 120, CAN_BUS_1);
+    CHECK(!egmp_get_ac_charging_power(&power));
 
     fake_now = 654321;
-    charging_power_frame(0x3B7, 96, CAN_BUS_0);
-    CHECK(precondition_get_charging_power(&power));
+    ac_charging_power_frame(0x3B7, 96, CAN_BUS_0);
+    CHECK(egmp_get_ac_charging_power(&power));
     CHECK(power.deci_kw == 96);   // 9.6 kW
     CHECK(power.updated_at_us == fake_now);
 
     // 0 is a real reading (session ramping up), not a missing value
     fake_now += 1000;
-    charging_power_frame(0x3B7, 0, CAN_BUS_0);
-    CHECK(precondition_get_charging_power(&power));
+    ac_charging_power_frame(0x3B7, 0, CAN_BUS_0);
+    CHECK(egmp_get_ac_charging_power(&power));
     CHECK(power.deci_kw == 0);
     CHECK(power.updated_at_us == fake_now);
 
     // 0x30E byte 6 feeds the DC queue (below), not this one; its CCU-hub remap
     // does not either, so the AC reading stays at 0.
-    charging_power_frame(0x30E, 235, CAN_BUS_0);
-    CHECK(precondition_get_charging_power(&power));
+    ac_charging_power_frame(0x30E, 235, CAN_BUS_0);
+    CHECK(egmp_get_ac_charging_power(&power));
     CHECK(power.deci_kw == 0);
-    charging_power_frame(0x0C030A04, 235, CAN_BUS_0);
-    CHECK(precondition_get_charging_power(&power));
+    ac_charging_power_frame(0x0C030A04, 235, CAN_BUS_0);
+    CHECK(egmp_get_ac_charging_power(&power));
     CHECK(power.deci_kw == 0);
 
     // A frame too short for byte 3 leaves the last reading alone.
@@ -975,44 +975,44 @@ static void run_charging_power(void) {
     short_frame.data_length_code = 3;
     short_frame.data[3] = 99;
     precondition_can_rx_hook(&short_frame, CAN_BUS_0);
-    CHECK(precondition_get_charging_power(&power));
+    CHECK(egmp_get_ac_charging_power(&power));
     CHECK(power.deci_kw == 0);
 }
 
 // 0x30E byte 6 is DC charging power (1 kW per count) in a field of its own: it
-// must not disturb precondition_get_charging_power() (0x3B7 byte 3, the measured
+// must not disturb egmp_get_ac_charging_power() (0x3B7 byte 3, the measured
 // AC power), and vice versa. Byte 6 is 0x00 in every AC capture on disk, so the
 // value is unverified but the plumbing has to be exact.
 static void run_dc_charging_power(void) {
     precondition_init();
-    precondition_dc_charging_power_t dc;
-    precondition_charging_power_t ac;
+    egmp_dc_charging_power_t dc;
+    egmp_ac_charging_power_t ac;
 
-    CHECK(!precondition_get_dc_charging_power(&dc));
+    CHECK(!egmp_get_dc_charging_power(&dc));
 
     // car-side only
     dc_charging_power_frame(0x30E, 120, CAN_BUS_1);
-    CHECK(!precondition_get_dc_charging_power(&dc));
+    CHECK(!egmp_get_dc_charging_power(&dc));
 
     fake_now = 765432;
     dc_charging_power_frame(0x30E, 120, CAN_BUS_0);
-    CHECK(precondition_get_dc_charging_power(&dc));
+    CHECK(egmp_get_dc_charging_power(&dc));
     CHECK(dc.kw == 120);            // 120 kW
     CHECK(dc.updated_at_us == fake_now);
 
     // The Ioniq 6 CCU-hub remap carries the same field.
     fake_now += 1000;
     dc_charging_power_frame(0x0C030A04, 47, CAN_BUS_0);
-    CHECK(precondition_get_dc_charging_power(&dc));
+    CHECK(egmp_get_dc_charging_power(&dc));
     CHECK(dc.kw == 47);
 
     // Separate queues: 0x30E must not publish an AC reading...
-    CHECK(!precondition_get_charging_power(&ac));
+    CHECK(!egmp_get_ac_charging_power(&ac));
     // ...and an AC reading must not overwrite the DC one.
-    charging_power_frame(0x3B7, 96, CAN_BUS_0);
-    CHECK(precondition_get_charging_power(&ac));
+    ac_charging_power_frame(0x3B7, 96, CAN_BUS_0);
+    CHECK(egmp_get_ac_charging_power(&ac));
     CHECK(ac.deci_kw == 96);
-    CHECK(precondition_get_dc_charging_power(&dc));
+    CHECK(egmp_get_dc_charging_power(&dc));
     CHECK(dc.kw == 47);
 
     // A frame too short for byte 6 leaves the last reading alone.
@@ -1021,7 +1021,7 @@ static void run_dc_charging_power(void) {
     short_frame.data_length_code = 6;
     short_frame.data[6] = 99;
     precondition_can_rx_hook(&short_frame, CAN_BUS_0);
-    CHECK(precondition_get_dc_charging_power(&dc));
+    CHECK(egmp_get_dc_charging_power(&dc));
     CHECK(dc.kw == 47);
 }
 
@@ -1035,7 +1035,7 @@ static void run_ioniq6_status_frame(void) {
     egmp_car_model_t model;
 
     // No status frame yet, so nothing has decided the model.
-    CHECK(!precondition_get_car_model(&model));
+    CHECK(!egmp_get_car_model(&model));
     CHECK(popup_fallback_media_type == 0U);      // popups keep their default
 
     sent_count = 0;
@@ -1045,17 +1045,17 @@ static void run_ioniq6_status_frame(void) {
     // Same ID on the head unit bus: drives neither the status nor the model.
     ioniq6_status(0x01, CAN_BUS_1);
     CHECK(platform.precon_status == PRECON_STATUS_UNKNOWN);
-    CHECK(!precondition_get_car_model(&model));
+    CHECK(!egmp_get_car_model(&model));
 
     // An unrecognised status byte is not trusted to carry the model bit.
     ioniq6_status(0x00, CAN_BUS_0);
     CHECK(platform.precon_status == PRECON_STATUS_UNKNOWN);
-    CHECK(!precondition_get_car_model(&model));
+    CHECK(!egmp_get_car_model(&model));
 
     // Idle is recognised: the status decodes and the model latches from this ID.
     ioniq6_status(0x01, CAN_BUS_0);
     CHECK(platform.precon_status == PRECON_STATUS_IDLE);
-    CHECK(precondition_get_car_model(&model));
+    CHECK(egmp_get_car_model(&model));
     CHECK(model == EGMP_CAR_IONIQ6);
     CHECK(popup_fallback_media_type == 0x02U);   // popups switch with the model
 
@@ -1068,7 +1068,7 @@ static void run_ioniq6_status_frame(void) {
     // the status but must not overwrite the latched Ioniq 6.
     car_status(0x45, CAN_BUS_0);
     CHECK(platform.precon_status == PRECON_STATUS_STARTING);
-    CHECK(precondition_get_car_model(&model));
+    CHECK(egmp_get_car_model(&model));
     CHECK(model == EGMP_CAR_IONIQ6);
     expect_state("wait-started");
 
@@ -1086,7 +1086,7 @@ static void run_ioniq6_start_timeout(void) {
     expect_state("idle");
     egmp_car_model_t model;
     ioniq6_status(0x01, CAN_BUS_0);
-    CHECK(precondition_get_car_model(&model) && model == EGMP_CAR_IONIQ6);
+    CHECK(egmp_get_car_model(&model) && model == EGMP_CAR_IONIQ6);
 
     toggle();
     expect_state("start-burst");
@@ -2293,7 +2293,7 @@ static void run_temperature_display(void) {
                     }
                 }
             }
-            precondition_temperature_t sample = {.min_c = c, .max_c = c};
+            egmp_temperature_t sample = {.min_c = c, .max_c = c};
             xQueueOverwrite(battery_temperature_queue, &sample);
             precon_config.mode = ONCE;
             show_once_blocker_notice(PRECONDITION_BLOCK_BATTERY_WARM);
@@ -2311,7 +2311,7 @@ static void run_temperature_display(void) {
             }
         }
         precon_config.mode = ONCE;
-        precondition_temperature_t discarded;
+        egmp_temperature_t discarded;
         xQueueReceive(battery_temperature_queue, &discarded, 0);
     }
 }
@@ -2525,7 +2525,7 @@ static const suite_t suites[] = {
     {"precondition conditioning mode blocker", ONCE, PRESS_SHORT, run_conditioning_mode_blocker},
     {"precondition conditioning mode blocker repeating", CONTINUOUS, PRESS_SHORT, run_conditioning_mode_blocker_repeating},
     {"precondition car power state", ONCE, PRESS_SHORT, run_car_power_state},
-    {"precondition charging power", ONCE, PRESS_SHORT, run_charging_power},
+    {"precondition ac charging power", ONCE, PRESS_SHORT, run_ac_charging_power},
     {"precondition dc charging power", ONCE, PRESS_SHORT, run_dc_charging_power},
     {"precondition automatic temperature cutoff", CONTINUOUS, PRESS_SHORT, run_automatic_temperature_cutoff},
     {"precondition persistent temperature cutoff", PERSISTENT, PRESS_SHORT, run_automatic_temperature_cutoff},
