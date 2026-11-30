@@ -545,8 +545,12 @@ static void adc_task(void *pvParameters)
 									}
 									esp_mqtt_client_disconnect(client);
 									vTaskDelay(1000 / portTICK_PERIOD_MS);
-									wifi_network_deinit();
 								}
+								// The alert brought Wi-Fi back up after the
+								// sleep teardown, whether or not the connection
+								// succeeded. Take it down again here; the
+								// once-per-sleep teardown guard will not.
+								wifi_network_deinit();
 							}
 						}
 					}
