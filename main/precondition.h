@@ -14,9 +14,9 @@ typedef struct {
     int8_t min_c;
     int8_t max_c;
     int64_t updated_at_us;
-} precondition_temperature_t;
+} egmp_temperature_t;
 
-bool precondition_get_battery_temperature(precondition_temperature_t *out);
+bool egmp_get_battery_temperature(egmp_temperature_t *out);
 
 typedef struct {
     bool requested;
@@ -35,11 +35,11 @@ typedef struct {
     // raw byte from the frame; percent is raw * BATTERY_SOC_SCALE
     uint8_t raw;
     int64_t updated_at_us;
-} precondition_soc_t;
+} egmp_soc_t;
 
-bool precondition_get_battery_soc(precondition_soc_t *out);
+bool egmp_get_battery_soc(egmp_soc_t *out);
 
-// Charging power, measured: 0x3B7 (OBC_02_200ms_2) byte 3, 0.1 kW per count.
+// AC charging power, measured: 0x3B7 (OBC_02_200ms_2) byte 3, 0.1 kW per count.
 // Verified against three captures whose real draw differs by 6.9x: 0x60 = 9.6 kW,
 // 0x5F = 9.5 kW and 0x0E = 1.4 kW.
 //
@@ -52,9 +52,9 @@ bool precondition_get_battery_soc(precondition_soc_t *out);
 typedef struct {
     uint16_t deci_kw;       // 0.1 kW per count; weird but nice to keep it uint
     int64_t updated_at_us;
-} precondition_charging_power_t;
+} egmp_ac_charging_power_t;
 
-bool precondition_get_charging_power(precondition_charging_power_t *out);
+bool egmp_get_ac_charging_power(egmp_ac_charging_power_t *out);
 
 // DC charging power, from 0x30E (VCMS_02_100ms_4) byte 6 at 1 kW per count.
 //
@@ -63,9 +63,9 @@ bool precondition_get_charging_power(precondition_charging_power_t *out);
 typedef struct {
     uint8_t kw;
     int64_t updated_at_us;
-} precondition_dc_charging_power_t;
+} egmp_dc_charging_power_t;
 
-bool precondition_get_dc_charging_power(precondition_dc_charging_power_t *out);
+bool egmp_get_dc_charging_power(egmp_dc_charging_power_t *out);
 
 // E-GMP model identified from the precondition status frame. The web UI's
 // button filter uses it when the vehicle setting is "auto"; an Ioniq 6 also gets
@@ -76,7 +76,7 @@ typedef enum {
     EGMP_CAR_EV6,
 } egmp_car_model_t;
 
-bool precondition_get_car_model(egmp_car_model_t *out);
+bool egmp_get_car_model(egmp_car_model_t *out);
 
 // Is the car currently in READY? Tracks the power-status edge (0x038, or the
 // 29-bit 0x00C03503 on Ioniq 6) the same way the state machine does; false until
@@ -105,11 +105,11 @@ typedef enum {
     CAR_POWER_STATE_READY = 0x04,           // 4 "READY"
     CAR_POWER_STATE_CHARGING_SESSION = 0x06, // 6 with a live charge power (AC or DC)
     CAR_POWER_STATE_REMOTE_WAKE = 0x07,     // 6 without one: plugged or woken, idle
-} car_power_state_t;
+} egmp_car_power_state_t;
 
 // Latest decoded power state, for display. CAR_POWER_STATE_UNKNOWN until the
 // first power-status frame; never blocks.
-int car_power_state(void);
+int egmp_car_power_state(void);
 
 // Latest power-status decode, published on every frame rather than only on
 // READY edges, so a reader can tell a live value from one left behind when the
@@ -122,8 +122,8 @@ typedef struct {
     // plugged in with this false.
     bool charging_session;
     int64_t updated_at_us;
-} precondition_power_t;
+} egmp_car_power_t;
 
-bool precondition_get_car_power(precondition_power_t *out);
+bool egmp_get_car_power(egmp_car_power_t *out);
 
 #endif
