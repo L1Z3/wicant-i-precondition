@@ -566,12 +566,10 @@
                         <div id="can_ready_state">Unknown&nbsp;</div>
                     </td>
                 </tr>
-                <!-- "Charging Session" is 0x038 byte 0 = 0x06 plus a fresh 0x3B7
-                     charge-power sample. The firmware now also
-                     requires a fresh 0x3B7 charge-power sample for the 0x06
-                     state to read as charging. -->
+                <!-- "Charging Session" is 0x038 byte 0 = 0x06 plus a fresh AC
+                     (0x3B7) or DC (0x30E) charge-power sample. -->
                 <tr>
-                    <td>Charging Session:</td>
+                    <td>AC Charging Session:</td>
                     <td><div id="charging_session_status">Waiting for CAN data&nbsp;</div></td>
                 </tr>
                 <tr>
@@ -600,8 +598,15 @@
                      CHARGING_POWER_STALE_US rather than freezing the last rate.
                      -->
                 <tr>
-                    <td>Charging Power:</td>
+                    <td>AC Charging Power:</td>
                     <td><div id="charging_power_status">Waiting for CAN data&nbsp;</div></td>
+                </tr>
+                <!-- NOTE 2026-11-30: dc_charging_power_kw is 0x30E byte 6 at 1 kW
+                     per count.
+                     -->
+                <tr>
+                    <td>DC Charging Power:</td>
+                    <td><div id="dc_charging_power_status">Waiting for CAN data&nbsp;</div></td>
                 </tr>
                 <tr>
                     <td>Preconditioning Requested:</td>
@@ -2771,6 +2776,11 @@ function loadAutoTable(jsonData) {
 				document.getElementById("charging_power_status").textContent = `${obj.charging_power_kw} kW; (${formatAge(obj.charging_power_age_ms)} ago)`;
 			} else {
 				document.getElementById("charging_power_status").textContent = "Waiting for CAN data";
+			}
+			if (obj.dc_charging_power_valid) {
+				document.getElementById("dc_charging_power_status").textContent = `${obj.dc_charging_power_kw} kW; (${formatAge(obj.dc_charging_power_age_ms)} ago)`;
+			} else {
+				document.getElementById("dc_charging_power_status").textContent = "Waiting for CAN data";
 			}
 			document.getElementById("precondition_requested_status").textContent = obj.precondition_requested ? "Yes" : "No";
 			document.getElementById("precondition_active_status").textContent = obj.precondition_starting ? "Starting" : (obj.precondition_active ? "Yes" : "No");

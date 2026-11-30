@@ -243,31 +243,47 @@ static bool is_utility_request(const twai_message_t *frame) {
 // Charging power: 0x3B7 (OBC_02_200ms_2) byte 3, 0.1 kW per count. Measured, not
 // a negotiated limit: 0x60 = 9.6 kW, 0x5F = 9.5 kW and 0x0E = 1.4 kW across
 // three captures whose real draw differs by 6.9x, and it ramps 0 -> 95 over ~14 s
-// at session start. See precondition.h for the evidence.
+// at session start. 
 //
-// 0x30E (VCMS_02_100ms_4) is NOT used: byte 6 is 0x00 in every Ioniq 5 row, and
-// byte 2 (0x30 = 48 A in both the 9.6 kW and the 1.4 kW session) is an AC
-// current limit, not a measurement. No CCU-hub 29-bit remap is matched for
-// 0x3B7 because no Ioniq 6 capture shows the frame; add one only once a capture
-// proves the id.
 #define CHARGING_POWER_INDEX 3U
 #define CHARGING_POWER_DATA_LENGTH 4U  // index 3 + 1
 #define IS_CHARGING_POWER_FRAME(frame_id) ((frame_id) == 0x3B7U)
 
-// Is the OBC reporting a charge power right now? 0x3B7 runs only while a
-// session is active, so a sample younger than CHARGING_POWER_STALE_US means
-// power is flowing. A clock reading older than the sample means the clock was
-// reset (or the sample predates the caller's epoch), which is treated as stale.
-static bool charging_power_is_live(int64_t now_us) {
-    precondition_charging_power_t power;
+// DC charging power: 0x30E (VCMS_02_100ms_4) byte 6, 1 kW per count. A separate
+// field from the measured AC power above.
+#define DC_CHARGING_POWER_INDEX 6U
+#define DC_CHARGING_POWER_DATA_LENGTH 7U  // index 6 + 1
+#define IS_DC_CHARGING_POWER_FRAME(frame_id) \
+    ((frame_id) == 0x30EU || (frame_id) == 0x0C030A04U)
 
-    if (!precondition_get_charging_power(&power)) {
-        return false;
-    }
-
-    int64_t age_us = now_us - power.updated_at_us;
+// Is a charge-power sample fresh? A clock reading older than the sample means
+// the clock was reset (or the sample predates the caller's epoch), which is
+// treated as stale.
+static bool power_sample_is_live(int64_t updated_at_us, int64_t now_us) {
+    int64_t age_us = now_us - updated_at_us;
 
     return age_us >= 0 && age_us <= CHARGING_POWER_STALE_US;
+}
+
+// Is either charge-power source reporting right now? AC (0x3B7) and DC (0x30E)
+// are independent frames sent by different modules, so either one being fresh
+// means power is flowing; a car that only ever sends one of them still reads as
+// charging.
+static bool charging_power_is_live(int64_t now_us) {
+    precondition_charging_power_t ac_power;
+    precondition_dc_charging_power_t dc_power;
+
+    if (precondition_get_charging_power(&ac_power)
+            && power_sample_is_live(ac_power.updated_at_us, now_us)) {
+        return true;
+    }
+
+    if (precondition_get_dc_charging_power(&dc_power)
+            && power_sample_is_live(dc_power.updated_at_us, now_us)) {
+        return true;
+    }
+
+    return false;
 }
 
 // A charging session is 0x038 byte 0's 0x06 with the OBC reporting a charge
@@ -517,6 +533,7 @@ static struct {
 static QueueHandle_t battery_temperature_queue = NULL;
 static QueueHandle_t battery_soc_queue = NULL;
 static QueueHandle_t charging_power_queue = NULL;
+static QueueHandle_t dc_charging_power_queue = NULL;
 static QueueHandle_t car_model_queue = NULL;
 static QueueHandle_t car_power_queue = NULL;
 static QueueHandle_t precondition_state_queue = NULL;
@@ -1598,7 +1615,7 @@ static void precondition_global_rx(sm_t *sm, const twai_message_t *to_push, can_
             &platform.power_status_valid, true, memory_order_release
         );
 
-        // A charging session is defined by byte 0's 0x06, and a live 0x3B7
+        // A charging session is byte 0's 0x06 plus a live 0x3B7 sample. 
         if (to_push->data_length_code >= 1U) {
             int64_t now_us = sm_now(sm);
             precondition_power_t power = {
@@ -1756,6 +1773,17 @@ static void precondition_global_rx(sm_t *sm, const twai_message_t *to_push, can_
         xQueueOverwrite(charging_power_queue, &charging_power);
     }
 
+    if (IS_DC_CHARGING_POWER_FRAME(to_push->identifier)
+            && rx_bus == CAR_BUS
+            && to_push->data_length_code >= DC_CHARGING_POWER_DATA_LENGTH) {
+        precondition_dc_charging_power_t dc_charging_power = {
+            .kw = to_push->data[DC_CHARGING_POWER_INDEX],
+            .updated_at_us = sm_now(sm),
+        };
+
+        xQueueOverwrite(dc_charging_power_queue, &dc_charging_power);
+    }
+
     int8_t precon_button_type = precon_config.button_type;
     if (precon_button_type == BUTTON_DISABLED) {
         // activation button disabled in config; don't listen for any button press
@@ -1851,6 +1879,8 @@ void precondition_init(void) {
     configASSERT(battery_soc_queue != NULL);
     charging_power_queue = xQueueCreate(1, sizeof(precondition_charging_power_t));
     configASSERT(charging_power_queue != NULL);
+    dc_charging_power_queue = xQueueCreate(1, sizeof(precondition_dc_charging_power_t));
+    configASSERT(dc_charging_power_queue != NULL);
     car_model_queue = xQueueCreate(1, sizeof(egmp_car_model_t));
     configASSERT(car_model_queue != NULL);
     car_power_queue = xQueueCreate(1, sizeof(precondition_power_t));
@@ -1904,6 +1934,14 @@ bool precondition_get_charging_power(precondition_charging_power_t *out) {
     }
 
     return xQueuePeek(charging_power_queue, out, 0) == pdTRUE;
+}
+
+bool precondition_get_dc_charging_power(precondition_dc_charging_power_t *out) {
+    if (out == NULL || dc_charging_power_queue == NULL) {
+        return false;
+    }
+
+    return xQueuePeek(dc_charging_power_queue, out, 0) == pdTRUE;
 }
 
 bool precondition_get_car_power(precondition_power_t *out) {

@@ -1308,6 +1308,27 @@ char *config_server_get_status_json(bool remove_sensitive_info)
         cJSON_AddBoolToObject(root, "charging_power_valid", false);
 	}
 
+	// 0x30E byte 6, 1 kW per count: DC charging power. Correctly shows 0 during AC charging.
+	precondition_dc_charging_power_t dc_charging_power;
+
+	if (precondition_get_dc_charging_power(&dc_charging_power)) {
+        int64_t age_us = esp_timer_get_time() - dc_charging_power.updated_at_us;
+
+        if (age_us >= 0 && age_us <= CHARGING_POWER_STALE_US) {
+            cJSON_AddBoolToObject(root, "dc_charging_power_valid", true);
+            cJSON_AddNumberToObject(root, "dc_charging_power_kw", dc_charging_power.kw);
+            cJSON_AddNumberToObject(
+                root,
+                "dc_charging_power_age_ms",
+                age_us / 1000
+            );
+        } else {
+            cJSON_AddBoolToObject(root, "dc_charging_power_valid", false);
+        }
+	} else {
+        cJSON_AddBoolToObject(root, "dc_charging_power_valid", false);
+	}
+
 	precondition_state_t pstate;
 	if (precondition_get_state(&pstate)) {
         cJSON_AddBoolToObject(root, "precondition_requested", pstate.requested);
@@ -1367,10 +1388,10 @@ char *config_server_get_status_json(bool remove_sensitive_info)
 
 	if (precondition_get_car_power(&car_power)) {
         cJSON_AddBoolToObject(root, "car_power_valid", true);
-        // A charging session is active: 0x038 byte 0 = 0x06 with byte 1 0x8D or
-        // with a live 0x3B7 charge-power sample. Byte 1 meaning not totally clear.
-        // `plugged_in` is the old name, kept for a release so
-        // external pages/scripts reading it do not break.
+        // A charging session is active: 0x038 byte 0 = 0x06 plus a live 0x3B7
+        // charge-power sample. Byte 1 meaning is not totally clear and not used. `plugged_in` is
+        // the old name, kept for a release so external pages/scripts reading it
+        // do not break.
         cJSON_AddBoolToObject(root, "charging_session", car_power.charging_session);
         cJSON_AddBoolToObject(root, "plugged_in", car_power.charging_session);
         cJSON_AddNumberToObject(
