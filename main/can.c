@@ -976,10 +976,16 @@ static void can_arm_wake(void)
 	{
 		gpio_wakeup_enable(MCP2518FD_INT_GPIO_NUM, GPIO_INTR_LOW_LEVEL);
 	}
-	else if (!bus1_logged)
+	else
 	{
-		bus1_logged = true;
-		ESP_LOGE(TAG, "bus 1 can't wake the board: only bus 0 traffic will");
+		// Keep INT's wake off: with bus 1 not armed, a low INT would wake
+		// the board as if bus 0 had traffic
+		gpio_wakeup_disable(MCP2518FD_INT_GPIO_NUM);
+		if (!bus1_logged)
+		{
+			bus1_logged = true;
+			ESP_LOGE(TAG, "bus 1 can't wake the board: only bus 0 traffic will");
+		}
 	}
 #else
 	(void)bus1_logged;
@@ -1226,6 +1232,13 @@ void can_init(void)
 	}
 
 	s_can_event_group = xEventGroupCreate();
+#if HW_HAS_MCP2518FD
+	// Bus 0's RX and bus 1's INT are RTC pins, so their light-sleep wake
+	// setting survives the restart that ends a sleep. Clear it, so only
+	// can_park() arms them.
+	gpio_wakeup_disable(RX_GPIO_NUM);
+	gpio_wakeup_disable(MCP2518FD_INT_GPIO_NUM);
+#endif
 	// Deeper than the legacy driver's 100: at 500 kbit/s a saturated bus
 	// delivers ~4 frames/ms, so 256 rides out multi-ms scheduling stalls of
 	// can_rx_task under TCP streaming load instead of silently dropping RX.
