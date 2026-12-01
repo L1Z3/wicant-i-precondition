@@ -327,6 +327,7 @@ static void precondition_task_start(void)
 // mid-page.
 // ---------------------------------------------------------------------------
 #define CAN_FWD_DROP_LOG_INTERVAL_US (60LL * 1000 * 1000)
+#define HOST_DROP_LOG_INTERVAL_US     (60LL * 1000 * 1000)
 
 #if CAN_BUS_COUNT > 1
 #define CAN_FWD_QUEUE_LEN 256
@@ -552,8 +553,12 @@ static void can_rx_task(void *pvParameters)
 						{
 							// Count what never blocking for enqueue costs in terms of drops.
 							static uint32_t host_drop_cnt = 0;
-							if((++host_drop_cnt % 64U) == 1U)
+							static int64_t host_drop_log_us = 0;
+							++host_drop_cnt;
+							int64_t now = esp_timer_get_time();
+							if (now - host_drop_log_us > HOST_DROP_LOG_INTERVAL_US)
 							{
+								host_drop_log_us = now;
 								ESP_LOGW(TAG, "host stream: %lu frames dropped (TX queue full)",
 								         (unsigned long)host_drop_cnt);
 							}
@@ -617,8 +622,12 @@ static void can_fd_rx_task(void *pvParameters)
 		    xQueueSend(xMsg_Tx_Queue, &tx_buffer, pdMS_TO_TICKS(0)) != pdTRUE)
 		{
 			static uint32_t fd_host_drop_cnt = 0;
-			if ((++fd_host_drop_cnt % 64U) == 1U)
+			static int64_t fd_host_drop_log_us = 0;
+			++fd_host_drop_cnt;
+			int64_t now = esp_timer_get_time();
+			if (now - fd_host_drop_log_us > HOST_DROP_LOG_INTERVAL_US)
 			{
+				fd_host_drop_log_us = now;
 				ESP_LOGW(TAG, "host stream: %lu FD frames dropped (TX queue full)",
 					 (unsigned long)fd_host_drop_cnt);
 			}
