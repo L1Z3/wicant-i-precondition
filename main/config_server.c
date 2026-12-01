@@ -1760,7 +1760,8 @@ static esp_err_t upload_post_handler(httpd_req_t *req)
     ESP_LOGI(TAG, "Receiving file : %s...", filename);
 
     /* Retrieve the pointer to scratch buffer for temporary storage */
-    char *buf = ((struct file_server_data *)req->user_ctx)->scratch;
+    char *scratch = ((struct file_server_data *)req->user_ctx)->scratch;
+    char *buf = scratch;
     int received = 0;
 
     /* Content length of the request gives
@@ -1810,7 +1811,11 @@ static esp_err_t upload_post_handler(httpd_req_t *req)
     while (remaining > 0)
     {
 //        ESP_LOGI(TAG, "Remaining size : %d", remaining);
-        /* Receive the file part by part into a buffer */
+        /* Receive the file part by part into a buffer. Always start at the
+         * beginning of scratch: the multipart header skip below moves buf
+         * forward for the first chunk only, and receiving the next chunk at
+         * that offset would overrun the buffer by the header length. */
+        buf = scratch;
         if ((received = httpd_req_recv(req, buf, MIN(remaining, SCRATCH_BUFSIZE))) <= 0)
         {
             if (received == HTTPD_SOCK_ERR_TIMEOUT)
@@ -2004,7 +2009,8 @@ static esp_err_t upload_car_data_handler(httpd_req_t *req)
     ESP_LOGI(TAG, "Receiving file : %s...", filename);
 
     /* Retrieve the pointer to scratch buffer for temporary storage */
-    char *buf = ((struct file_server_data *)req->user_ctx)->scratch;
+    char *scratch = ((struct file_server_data *)req->user_ctx)->scratch;
+    char *buf = scratch;
     int received = 0;
 
     /* Content length of the request gives
@@ -2027,7 +2033,11 @@ static esp_err_t upload_car_data_handler(httpd_req_t *req)
     while (remaining > 0)
     {
 //        ESP_LOGI(TAG, "Remaining size : %d", remaining);
-        /* Receive the file part by part into a buffer */
+        /* Receive the file part by part into a buffer. Always start at the
+         * beginning of scratch: the multipart header skip below moves buf
+         * forward for the first chunk only, and receiving the next chunk at
+         * that offset would overrun the buffer by the header length. */
+        buf = scratch;
         if ((received = httpd_req_recv(req, buf, MIN(remaining, SCRATCH_BUFSIZE))) <= 0)
         {
             if (received == HTTPD_SOCK_ERR_TIMEOUT)

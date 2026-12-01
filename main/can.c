@@ -302,14 +302,43 @@ static uint32_t can_bus_bps(can_bus_t bus)
 			   ? can_bitrate_bps[rate] : 0;
 }
 
-// Snapshot of the TX slot pool. Callable from task context only.
-static void can_slot_stats(can_bus_t bus, uint32_t *used_ret, int64_t *oldest_age_us_ret)
+// Longest the snapshot below may wait for tx_slot_mux, in CPU cycles (about
+// 10 us on the S3, 15 us on the C3). The section it guards is a handful of
+// instructions; anything slower means the holder is not running (a flash
+// operation parks it for the length of the write). Waiting is then pointless
+// and fatal: this core's interrupts would stay off for that whole window and
+// trip the interrupt watchdog. Diagnostics never block; they report what they
+// saw.
+#define CAN_SLOT_LOCK_PROBE_CYCLES 2400
+
+// Snapshot of the TX slot pool. Callable from task context only. Returns
+// false, leaving the counts at zero, when tx_slot_mux did not come free
+// within CAN_SLOT_LOCK_PROBE_CYCLES.
+static bool can_slot_stats(can_bus_t bus, uint32_t *used_ret, int64_t *oldest_age_us_ret)
 {
 	int64_t now = esp_timer_get_time();
 	int64_t oldest_us = now;
 	uint32_t used = 0;
 
-	portENTER_CRITICAL(&tx_slot_mux);
+	// Peek before taking the lock: portTRY_ENTER_CRITICAL asserts
+	// (spinlock.h:145) when its timeout expires with an owner word that is
+	// neither free nor a core id, which would turn a diagnostic into a panic.
+	// Report the snapshot as unavailable instead of re-arming that trap.
+	uint32_t owner = tx_slot_mux.owner;
+	if (owner != SPINLOCK_FREE)
+	{
+		ESP_LOGW(TAG, "bus %d: slot lock owner=0x%08lx, slot stats unavailable", bus,
+				 (unsigned long)owner);
+		*used_ret = 0;
+		*oldest_age_us_ret = 0;
+		return false;
+	}
+	if (!portTRY_ENTER_CRITICAL(&tx_slot_mux, CAN_SLOT_LOCK_PROBE_CYCLES))
+	{
+		*used_ret = 0;
+		*oldest_age_us_ret = 0;
+		return false;
+	}
 	for (int i = 0; i < CAN_TX_SLOT_COUNT; i++)
 	{
 		if (tx_slot_used[bus] & BIT(i))
@@ -325,6 +354,7 @@ static void can_slot_stats(can_bus_t bus, uint32_t *used_ret, int64_t *oldest_ag
 
 	*used_ret = used;
 	*oldest_age_us_ret = used ? now - oldest_us : 0;
+	return true;
 }
 
 
@@ -563,7 +593,13 @@ static void can_check_tx_stalls(void)
 
 		uint32_t used = 0;
 		int64_t oldest_age_us = 0;
-		can_slot_stats((can_bus_t)bus, &used, &oldest_age_us);
+		// A busy slot lock means its holder is not running, so there is
+		// nothing to judge this round; blocking on it here is exactly what
+		// the quiesce above exists to avoid.
+		if (!can_slot_stats((can_bus_t)bus, &used, &oldest_age_us))
+		{
+			continue;
+		}
 		int64_t threshold_us = (int64_t)CAN_TX_STALL_US << tx_stall_backoff[bus];
 
 		// A periodic status even while below the threshold: this shows whether
@@ -1833,11 +1869,12 @@ static esp_err_t can_send_frame(can_bus_t bus, const twai_frame_header_t *header
 			tx_drop_log_us[bus] = now;
 			uint32_t used = 0;
 			int64_t oldest_us = 0;
-			can_slot_stats((can_bus_t)bus, &used, &oldest_us);
+			bool stats_ok = can_slot_stats((can_bus_t)bus, &used, &oldest_us);
 			ESP_LOGW(TAG, "bus %d: TX queue full, %lu frames dropped total "
-					 "(slots=%lu oldest=%lld ms, backoff=%u)",
+					 "(slots=%lu oldest=%lld ms, backoff=%u)%s",
 					 bus, (unsigned long)tx_drop_count[bus], (unsigned long)used,
-					 (long long)(oldest_us / 1000), (unsigned)tx_stall_backoff[bus]);
+					 (long long)(oldest_us / 1000), (unsigned)tx_stall_backoff[bus],
+					 stats_ok ? "" : " (slot stats unavailable)");
 		}
 		return ESP_ERR_TIMEOUT;
 	}
@@ -1983,17 +2020,18 @@ static esp_err_t can_send_frame(can_bus_t bus, const twai_frame_header_t *header
 		{
 			uint32_t used = 0;
 			int64_t oldest_us = 0;
-			can_slot_stats((can_bus_t)bus, &used, &oldest_us);
+			bool stats_ok = can_slot_stats((can_bus_t)bus, &used, &oldest_us);
 			ESP_LOGW(TAG, "bus %d: twai_node_transmit failed: %s (%lld us) "
 					 "state=%s slots=%lu oldest=%lld ms; totals invalid=%lu timeout=%lu "
-					 "nomem=%lu other=%lu",
+					 "nomem=%lu other=%lu%s",
 					 bus, esp_err_to_name(err), (long long)tx_us,
 					 can_state_name(can_diag[bus].last_state), (unsigned long)used,
 					 (long long)(oldest_us / 1000),
 					 (unsigned long)can_diag[bus].tx_drv_invalid_state,
 					 (unsigned long)can_diag[bus].tx_drv_timeout,
 					 (unsigned long)can_diag[bus].tx_drv_no_mem,
-					 (unsigned long)can_diag[bus].tx_drv_other);
+					 (unsigned long)can_diag[bus].tx_drv_other,
+					 stats_ok ? "" : " (slot stats unavailable)");
 		}
 	}
 
@@ -2133,7 +2171,15 @@ void can_dump_diagnostics(const char *why)
 	{
 		uint32_t used = 0;
 		int64_t oldest_age_us = 0;
-		can_slot_stats((can_bus_t)bus, &used, &oldest_age_us);
+		bool stats_ok = can_slot_stats((can_bus_t)bus, &used, &oldest_age_us);
+		if (!stats_ok)
+		{
+			// The slot lock did not come free: its holder is not running
+			// (typically parked by a flash write). Waiting for it keeps this
+			// core's interrupts off past the interrupt watchdog (see
+			// tx_quiet): report the rest of the bus state instead.
+			ESP_LOGW(TAG, "bus %d: slot stats unavailable: tx_slot_mux busy", bus);
+		}
 
 		ESP_LOGI(TAG, "bus %d: state=%s node=%p enable_bit=%u rate=%lu silent=%u loop=%u "
 				 "auto_tx=%u filter=0x%08lx mask=0x%08lx",
@@ -2160,7 +2206,7 @@ void can_dump_diagnostics(const char *why)
 				 (unsigned long)can_diag[bus].tx_drv_other);
 		ESP_LOGI(TAG, "bus %d: last_state=%s (%lld ms ago) changes=%lu bus_off=%lu "
 				 "stalls=%lu | err_passive=%u backoff=%u pending=%u slots=%lu oldest=%lld ms | "
-				 "lock_waits=%lu max_wait=%lld ms max_hold=%lld ms",
+				 "lock_waits=%lu max_wait=%lld ms max_hold=%lld ms%s",
 				 bus, can_state_name(can_diag[bus].last_state),
 				 (long long)((can_diag[bus].last_state_us
 							  ? (now - can_diag[bus].last_state_us) / 1000 : 0)),
@@ -2173,7 +2219,8 @@ void can_dump_diagnostics(const char *why)
 				 (unsigned long)used, (long long)(oldest_age_us / 1000),
 				 (unsigned long)can_diag[bus].lock_waits,
 				 (long long)(can_diag[bus].max_lock_wait_us / 1000),
-				 (long long)(can_diag[bus].max_hold_us / 1000));
+				 (long long)(can_diag[bus].max_hold_us / 1000),
+				 stats_ok ? "" : " (slot stats unavailable)");
 	}
 #if HW_HAS_MCP2518FD
 	// Only the EB-FD adapter has read-only register-level diagnostics.
