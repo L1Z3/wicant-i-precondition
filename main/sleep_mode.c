@@ -527,7 +527,9 @@ static void adc_task(void *pvParameters)
 						}
 						sleep_state = RUN_STATE;
 					}
-					else if((esp_timer_get_time() - sleep_detect_time) > sleep_time)
+					else if(sleep_policy_countdown_done(bus_sleep,
+														esp_timer_get_time() - sleep_detect_time,
+														sleep_time))
 					{
 						sleep_teardown_done = false;
 						sleep_state = SLEEP_STATE;

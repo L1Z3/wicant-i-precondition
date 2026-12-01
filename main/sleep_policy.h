@@ -25,7 +25,8 @@
 #include <stdint.h>
 
 // No frame on either bus for this long: the car's network is asleep. Its
-// periodic frames come many times a second while it's awake.
+// periodic frames come many times a second while it's awake. In Smart Sleep
+// it's the whole wait: the sleep time setting doesn't apply.
 #define SLEEP_BUS_IDLE_US (10 * 1000000LL)
 
 // The sleep_status setting, as config_server_get_sleep_config() returns it
@@ -64,6 +65,15 @@ static inline sleep_setup_t sleep_policy_setup(uint8_t config, bool can_follow_b
 static inline bool sleep_policy_park_now(bool bus_sleep, bool first_pass)
 {
 	return bus_sleep || first_pass;
+}
+
+// Whether the Sleep After countdown is over. Smart Sleep skips it: the buses
+// are already quiet, and since each wake is a restart, an ECU sending more
+// often than that wait would keep the board awake.
+static inline bool sleep_policy_countdown_done(bool bus_sleep, int64_t waited_us,
+											   uint64_t sleep_time_us)
+{
+	return bus_sleep || (waited_us > 0 && (uint64_t)waited_us > sleep_time_us);
 }
 
 typedef struct {

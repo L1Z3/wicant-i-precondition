@@ -79,6 +79,11 @@ int main(void) {
     CHECK(sleep_policy_park_now(true, false));
     CHECK(sleep_policy_park_now(true, true));
 
+    // The Sleep After countdown: Smart Sleep doesn't wait for it
+    CHECK(sleep_policy_countdown_done(true, 0, 120000000ULL));
+    CHECK(!sleep_policy_countdown_done(false, 60000000LL, 120000000ULL));
+    CHECK(sleep_policy_countdown_done(false, 120000001LL, 120000000ULL));
+
     // the cases this exists for, spelled out
     // Bluelink: car off, battery low, the head unit wakes the network
     sleep_decision_t d = sleep_policy_decide(2, true, 12.4f, SLEEP_VOLT, false, false, false);
