@@ -760,12 +760,12 @@
                         </td>
                     </tr>
                     <tr class="can1_row" style="display:none">
-                        <td>CAN1 FD:</td>
+                        <td>CAN-FD:</td>
                         <td>
-                            <select name="can1_fd" id="can1_fd">
-                                <option value="disable" selected="selected">Disable</option>
-                                <option value="enable">Enable</option>
-                            </select>
+                            <label class="checkbox-label">
+                                <input type="checkbox" name="can1_fd" id="can1_fd" value="enable">
+                                Enable CAN-FD on bus 1 (uses the 80% sample point)
+                            </label>
                         </td>
                     </tr>
                     <tr class="can1_row" style="display:none">
@@ -2755,7 +2755,7 @@ function loadAutoTable(jsonData) {
 					document.getElementById("can1_en").value = obj.can1_en;
 				}
 				if (obj.can1_fd) {
-					document.getElementById("can1_fd").value = obj.can1_fd;
+					document.getElementById("can1_fd").checked = (obj.can1_fd === "enable");
 				}
 				if (obj.can1_fd_datarate) {
 					document.getElementById("can1_fd_datarate").value = obj.can1_fd_datarate;
@@ -3082,7 +3082,7 @@ function loadAutoTable(jsonData) {
 		obj["can1_datarate"] = document.getElementById("can1_datarate").value;
 		obj["can1_mode"] = document.getElementById("can1_mode").value;
 		obj["can1_en"] = document.getElementById("can1_en").value;
-		obj["can1_fd"] = document.getElementById("can1_fd").value;
+		obj["can1_fd"] = document.getElementById("can1_fd").checked ? "enable" : "disable";
 		obj["can1_fd_datarate"] = document.getElementById("can1_fd_datarate").value;
 		obj["can_fwd_mode"] = document.getElementById("can_fwd_mode").value;
 		obj["port_type"] = document.getElementById("port_type").value;

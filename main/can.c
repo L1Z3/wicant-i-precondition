@@ -1019,7 +1019,11 @@ static esp_err_t can_bus1_create_node(void)
 		.oscillator_hz = MCP2518FD_OSCILLATOR_HZ,
 		.bit_timing = {
 			.bitrate = can_bitrate_bps[can_cfg[CAN_BUS_1].rate],
-			.sp_permill = CAN1_SAMPLE_POINT_PERMILL,
+			// The vehicle's FD bus uses 80% in the nominal phase too.
+			// Match it only while FD is enabled; plain CAN keeps 87.5%.
+			.sp_permill = can_cfg[CAN_BUS_1].fd_enabled
+			              ? CAN_FD_SAMPLE_POINT_PERMILL
+			              : CAN_SAMPLE_POINT_PERMILL,
 		},
 		.bit_timing_data = {
 			.bitrate = can_cfg[CAN_BUS_1].fd_data_rate,
@@ -1033,9 +1037,10 @@ static esp_err_t can_bus1_create_node(void)
 		},
 	};
 
-	ESP_LOGI(TAG, "bus 1: create node: bitrate=%lu sample_point=%u permill silent=%u loopback=%u",
+	ESP_LOGI(TAG, "bus 1: create node: bitrate=%lu sample_point=%u permill fd=%u silent=%u loopback=%u",
 			 (unsigned long)config.bit_timing.bitrate,
 			 (unsigned)config.bit_timing.sp_permill,
+			 (unsigned)config.flags.enable_fd,
 			 (unsigned)config.flags.enable_listen_only,
 			 (unsigned)config.flags.enable_loopback);
 	esp_err_t ret = twai_new_node_mcp251xfd(MCP2518FD_SPI_HOST, &config, &can_node[CAN_BUS_1]);

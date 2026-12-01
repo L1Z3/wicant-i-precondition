@@ -34,8 +34,8 @@
 #define CAN_SAMPLE_POINT_PERMILL    875
 // Bus 1 on the EB-FD sits on the vehicle's 500 kbit/s / 2 Mbit/s CAN FD bus.
 // The car uses an 80% sample point in both phases; 87.5% makes every FD frame
-// a receive error on this bus.
-#define CAN1_SAMPLE_POINT_PERMILL  800
+// a receive error on this bus. The setting is applied only while CAN-FD is
+// enabled; classic CAN on bus 1 keeps the normal 87.5% sample point.
 #define CAN_FD_SAMPLE_POINT_PERMILL 800
 
 #if HARDWARE_VER == WICAN_PROTO || HARDWARE_VER == WICAN_EB_FD
