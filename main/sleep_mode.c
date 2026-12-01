@@ -81,9 +81,14 @@ static adc_channel_t car_on_sense_adc_ch = V_CAR_ON_ADC_CHANNEL;
 static EventGroupHandle_t s_mqtt_event_group = NULL;
 static float sleep_voltage = 13.1f;
 static uint8_t enable_sleep = 0;
-// Smart Sleep: sleep follows the buses instead of the battery, and their
-// traffic wakes the board (see sleep_policy_setup())
+// Smart Sleep is running: sleep follows the buses, not the battery, and their
+// traffic wakes the board (see sleep_policy_setup()). Constant false without
+// an MCP2518FD, so that code drops out.
+#if HW_HAS_MCP2518FD
 static bool bus_sleep = false;
+#else
+static const bool bus_sleep = false;
+#endif
 // sleep_policy_polling_allowed(), as of the last pass of adc_task. True until
 // sleep_mode_init(), which starts it false in Smart Sleep.
 static volatile bool polling_allowed = true;
@@ -719,7 +724,9 @@ int8_t sleep_mode_init(uint8_t config, float sleep_volt)
 {
 	sleep_setup_t setup = sleep_policy_setup(config, HW_HAS_MCP2518FD && config_server_get_fwd_en());
 	enable_sleep = setup.mode;
+#if HW_HAS_MCP2518FD
 	bus_sleep = setup.bus_sleep;
+#endif
 	// The configured setpoint is the battery sleep threshold in every mode.
 	// Car-off sleep additionally consults the fixed CAR_ON_THRESHOLD_V, but
 	// only to decide whether the car looks on (see adc_task); the threshold is

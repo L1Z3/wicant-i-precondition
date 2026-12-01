@@ -117,10 +117,12 @@ static uint32_t tx_slot_used[CAN_BUS_COUNT];
 // we can't use a mutex.
 static portMUX_TYPE tx_slot_mux = portMUX_INITIALIZER_UNLOCKED;
 
-// Every frame the controllers delivered, queued or not: sleep tells a quiet
-// bus from a live one by it. One writer per bus (bus 0's ISR, bus 1's driver
-// task).
+#if HW_HAS_MCP2518FD
+// Every frame the controllers delivered, queued or not: Smart Sleep tells a
+// quiet bus from a live one by it. One writer per bus (bus 0's ISR, bus 1's
+// driver task).
 static volatile uint32_t rx_frame_count[CAN_BUS_COUNT];
+#endif
 // RX frames lost because the shared rx queue was full (rx task too slow).
 // Incremented from can_on_rx_done (driver callback), logged rate-limited from
 // can_receive() in task context.
@@ -264,7 +266,9 @@ static CAN_ISR_ATTR bool can_on_rx_done(twai_node_handle_t handle, const twai_rx
 	// For classic CAN, dlc==len. This will need to be updated if we ever support FD
 	item.msg.data_length_code =
 			(rx_frame.header.dlc > TWAI_FRAME_MAX_DLC) ? TWAI_FRAME_MAX_DLC : rx_frame.header.dlc;
+#if HW_HAS_MCP2518FD
 	rx_frame_count[item.bus]++;
+#endif
 
 	// Queue full = frame dropped: count it here, log it from task context
 	// task_woken -> tell the driver to context-switch on ISR exit if this
@@ -920,6 +924,10 @@ void can_disable(can_bus_t bus)
 	can_disable_node(bus);
 }
 
+#if HW_HAS_MCP2518FD
+// Only the EB-FD's buses can wake the board (Smart Sleep): can.h stubs the
+// functions below out elsewhere.
+
 // Bus 0's RX pin read low for this long after a wake is a bus stuck dominant,
 // not traffic: a CAN frame has a recessive bit at least every 6 bits
 #define CAN_WAKE_STUCK_US 1000
@@ -929,11 +937,7 @@ static bool rx_wake_stuck;
 
 void can_set_bus_wake(bool enable)
 {
-#if HW_HAS_MCP2518FD
 	twai_mcp251xfd_set_wake_on_bus(enable);
-#else
-	(void)enable;
-#endif
 }
 
 // Light sleep wakes on bus 0's RX pin, which its transceiver drives in
@@ -960,7 +964,6 @@ static void can_arm_wake(void)
 	// SN65HVD233 datasheet specifies standby current with D high (recessive)
 	gpio_sleep_set_direction(TX_GPIO_NUM, GPIO_MODE_INPUT);
 	gpio_sleep_set_pull_mode(TX_GPIO_NUM, GPIO_PULLUP_ONLY);
-#if HW_HAS_MCP2518FD
 	// A floating SDO raises the controller's Sleep current (datasheet, SPI
 	// section), and floating SCK and SDI inputs can draw current too: SCK
 	// down, its idle level in SPI mode 0, and nCS, SDO and SDI up.
@@ -987,11 +990,9 @@ static void can_arm_wake(void)
 			ESP_LOGE(TAG, "bus 1 can't wake the board: only bus 0 traffic will");
 		}
 	}
-#else
-	(void)bus1_logged;
-#endif
 	esp_sleep_enable_gpio_wakeup();
 }
+#endif
 
 void can_park(bool wake_on_bus)
 {
@@ -999,10 +1000,14 @@ void can_park(bool wake_on_bus)
 	{
 		ESP_LOGI(TAG, "buses parked for sleep");
 	}
+#if HW_HAS_MCP2518FD
 	if (wake_on_bus)
 	{
 		can_set_bus_wake(true);
 	}
+#else
+	(void)wake_on_bus;
+#endif
 	// Before taking the buses down, so a retry or recovery re-enable
 	// already in progress can't bring one back
 	can_parked = true;
@@ -1011,12 +1016,15 @@ void can_park(bool wake_on_bus)
 	{
 		can_disable_node((can_bus_t)bus);
 	}
+#if HW_HAS_MCP2518FD
 	if (wake_on_bus)
 	{
 		can_arm_wake();
 	}
+#endif
 }
 
+#if HW_HAS_MCP2518FD
 bool can_wake_stuck(void)
 {
 	return rx_wake_stuck;
@@ -1034,13 +1042,11 @@ uint32_t can_rx_frame_count(void)
 
 bool can_woke_on_traffic(void)
 {
-#if HW_HAS_MCP2518FD
 	// Held low by the controller until the next reset
 	if (twai_mcp251xfd_wake_armed() && gpio_get_level(MCP2518FD_INT_GPIO_NUM) == 0)
 	{
 		return true;
 	}
-#endif
 	if (rx_wake_stuck)
 	{
 		return false;
@@ -1058,6 +1064,7 @@ bool can_woke_on_traffic(void)
 	ESP_LOGE(TAG, "bus 0 is stuck dominant: it won't wake the board until it's released");
 	return false;
 }
+#endif
 
 // Quiesces CAN TX for the length of a flash write (an OTA upload). The nodes
 // stay up, so reception keeps working, but can_send_frame() returns before it
