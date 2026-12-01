@@ -150,10 +150,12 @@ static inline uint64_t sleep_policy_timer_us(bool bus_sleep, bool bus0_stuck)
 // would wake the car's network and the replies keep the buses busy, holding
 // the car and the board awake for good. So it waits for a sign that the car is
 // on by itself, which our frames can't cause: the car-on wire, or the 12 V
-// battery being charged.
-static inline bool sleep_policy_polling_allowed(bool bus_sleep, float vbatt, bool car_on_pin)
+// battery being charged. Never while the buses are parked for sleep (parked),
+// where every request would fail.
+static inline bool sleep_policy_polling_allowed(bool bus_sleep, float vbatt, bool car_on_pin,
+												bool parked)
 {
-	return !bus_sleep || car_on_pin || vbatt > SLEEP_CHARGING_V;
+	return !bus_sleep || (!parked && (car_on_pin || vbatt > SLEEP_CHARGING_V));
 }
 
 #endif

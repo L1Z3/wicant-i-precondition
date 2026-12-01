@@ -108,21 +108,28 @@ int main(void) {
     CHECK(!d.sleep && !d.wake);
 
     // AutoPID: free unless bus sleep, then only with the car-on wire or a
-    // battery being charged
+    // battery being charged, and never while the buses are parked
     static const float poll_volts[] = { 12.0f, 12.6f, SLEEP_CHARGING_V, 13.3f, 14.2f };
     for (int bs = 0; bs < 2; bs++) {
         for (size_t v = 0; v < sizeof(poll_volts) / sizeof(poll_volts[0]); v++) {
             for (int pin = 0; pin < 2; pin++) {
-                bool want = !bs || pin || poll_volts[v] > SLEEP_CHARGING_V;
-                CHECK_MSG(sleep_policy_polling_allowed(bs, poll_volts[v], pin) == want,
-                          "bus_sleep %d vbatt %.1f pin %d", bs, poll_volts[v], pin);
+                for (int parked = 0; parked < 2; parked++) {
+                    bool want = !bs || (!parked && (pin || poll_volts[v] > SLEEP_CHARGING_V));
+                    CHECK_MSG(sleep_policy_polling_allowed(bs, poll_volts[v], pin, parked) == want,
+                              "bus_sleep %d vbatt %.1f pin %d parked %d", bs, poll_volts[v], pin,
+                              parked);
+                }
             }
         }
     }
     // car off, battery resting: paused, even with a low sleep voltage set
-    CHECK(!sleep_policy_polling_allowed(true, 12.6f, false));
+    CHECK(!sleep_policy_polling_allowed(true, 12.6f, false, false));
     // charging: polls
-    CHECK(sleep_policy_polling_allowed(true, 14.3f, false));
+    CHECK(sleep_policy_polling_allowed(true, 14.3f, false, false));
+    // charging, but parked: paused
+    CHECK(!sleep_policy_polling_allowed(true, 14.3f, false, true));
+    // other modes: as before, parked or not
+    CHECK(sleep_policy_polling_allowed(false, 12.6f, false, true));
 
     // Timer wake: long only in bus sleep with bus 0 able to wake the board
     CHECK(sleep_policy_timer_us(true, false) == SLEEP_BUS_TIMER_US);

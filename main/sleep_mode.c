@@ -84,8 +84,8 @@ static uint8_t enable_sleep = 0;
 // Smart Sleep: sleep follows the buses instead of the battery, and their
 // traffic wakes the board (see sleep_policy_setup())
 static bool bus_sleep = false;
-// sleep_policy_polling_allowed(), as of the last battery reading. With bus
-// sleep, false until the first one (sleep_mode_init()).
+// sleep_policy_polling_allowed(), as of the last pass of adc_task. True until
+// sleep_mode_init(), which starts it false in Smart Sleep.
 static volatile bool polling_allowed = true;
 static QueueHandle_t voltage_queue = NULL;
 static QueueHandle_t car_on_sense_voltage_queue = NULL;
@@ -482,12 +482,6 @@ static void adc_task(void *pvParameters)
                                                         bus_idle);
         sleep_wanted = decision.sleep;
         awake_wanted = decision.wake;
-        bool allowed = sleep_policy_polling_allowed(bus_sleep, battery_voltage, car_on_pin);
-        if(allowed != polling_allowed)
-        {
-            ESP_LOGI(TAG, "AutoPID polling %s", allowed ? "resumed" : "paused: the car looks off");
-            polling_allowed = allowed;
-        }
     	if(enable_sleep == 1 || enable_sleep == 2)
     	{
 			switch(sleep_state)
@@ -621,6 +615,16 @@ static void adc_task(void *pvParameters)
 					}
 					break;
 				}
+			}
+
+			// After the state machine, so AutoPID is paused before can_park()
+			// below takes the buses down
+			bool parked = (sleep_state == SLEEP_STATE || sleep_state == WAKEUP_STATE);
+			bool allowed = sleep_policy_polling_allowed(bus_sleep, battery_voltage, car_on_pin, parked);
+			if(allowed != polling_allowed)
+			{
+				ESP_LOGI(TAG, "AutoPID polling %s", allowed ? "resumed" : "paused");
+				polling_allowed = allowed;
 			}
 
 	//    	ESP_LOGI(TAG, "value: %u",adc_val);

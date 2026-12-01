@@ -29,8 +29,8 @@
 int8_t sleep_mode_init(uint8_t config, float sleep_volt);
 int8_t sleep_mode_get_voltage(float *val);
 int8_t sleep_mode_get_car_on_sense_voltage(float *val);
-// Whether AutoPID may poll: false only in MITM sleep on the EB-FD while the
-// car looks off (see sleep_policy_polling_allowed())
+// Whether AutoPID may poll: false only in Smart Sleep, while the car looks off
+// or the buses are parked (see sleep_policy_polling_allowed())
 bool sleep_mode_polling_allowed(void);
 
 // PWR_12V_7 on/off threshold in harness volts, after ADC divider scaling.
