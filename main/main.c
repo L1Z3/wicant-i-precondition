@@ -1025,7 +1025,11 @@ void app_main(void)
     }
 	wc_mdns_init((char*)uid, hardware_version, firmware_version);
 	precondition_task_start();
-    xTaskCreate(can_tx_task, "can_tx_task", 1024*3, (void*)AF_INET, 5, NULL);
+    // Host commands such as SETUP_CANBUS and SETUP_FD can enable or reconfigure
+    // a bus from this task. That path runs the MCP2518FD reset/configure code,
+    // including the register dump, so 3 KB is not enough: enabling bus 1 from
+    // the GVRET stream overflowed this stack and panicked the device.
+    xTaskCreate(can_tx_task, "can_tx_task", 1024*8, (void*)AF_INET, 5, NULL);
 
     // sleep_config: 1 = low-voltage sleep, 2 = car-off sleep. Both run the
     // same state machine in sleep_mode.c and use sleep_voltage as the battery
