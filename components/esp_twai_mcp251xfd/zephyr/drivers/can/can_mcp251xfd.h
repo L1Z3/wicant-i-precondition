@@ -521,6 +521,20 @@ struct mcp251xfd_data {
 	/* logged from the adapter's dump.                                    */
 	uint32_t tef_overflow_count;
 
+	/* LOCAL PATCH: BDIAG1 error flags accumulated before the driver clears
+	 * the register. bdiag1_last is the last raw value seen; the per-type
+	 * counters are reset only by a reboot. */
+	uint32_t bdiag1_events;
+	uint32_t bdiag1_last;
+	uint32_t bdiag1_nack;
+	uint32_t bdiag1_bit0;
+	uint32_t bdiag1_bit1;
+	uint32_t bdiag1_crc;
+	uint32_t bdiag1_form;
+	uint32_t bdiag1_stuff;
+	uint32_t bdiag1_txbo;
+	uint32_t bdiag1_other;
+
 	/* LOCAL PATCH: set before the adapter puts the controller into Low
 	 * Power Mode. The INT thread must not re-enable the GPIO pin after
 	 * this point, or a sleep entry races with a stale interrupt and reads

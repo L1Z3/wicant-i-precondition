@@ -101,7 +101,7 @@ static void mcp251xfd_log_registers(mcp251xfd_node_t *node, const char *why)
 {
 	uint32_t devid = 0, osc = 0, iocon = 0, con = 0, intr = 0, trec = 0;
 	uint32_t fifosta_tx = 0, fifoua_tx = 0, fifosta_rx = 0, fifoua_rx = 0, tefsta = 0;
-	uint32_t nbtcfg = 0;
+	uint32_t nbtcfg = 0, bdiag1 = 0;
 	bool ok = true;
 
 	ok &= mcp251xfd_dump_read(node, MCP251XFD_REG_DEVID, &devid);
@@ -116,6 +116,7 @@ static void mcp251xfd_log_registers(mcp251xfd_node_t *node, const char *why)
 	ok &= mcp251xfd_dump_read(node, MCP251XFD_REG_FIFOUA(MCP251XFD_RX_FIFO_IDX), &fifoua_rx);
 	ok &= mcp251xfd_dump_read(node, MCP251XFD_REG_TEFSTA, &tefsta);
 	ok &= mcp251xfd_dump_read(node, MCP251XFD_REG_NBTCFG, &nbtcfg);
+	ok &= mcp251xfd_dump_read(node, MCP251XFD_REG_BDIAG1, &bdiag1);
 
 	ESP_LOGI(TAG, "[%s] registers%s", why, ok ? "" : " (SOME READS FAILED)");
 	ESP_LOGI(TAG, "[%s] DEVID=0x%08lx id=%lu rev=%lu OSC=0x%08lx "
@@ -152,6 +153,37 @@ static void mcp251xfd_log_registers(mcp251xfd_node_t *node, const char *why)
 			 (unsigned long)FIELD_GET(MCP251XFD_REG_NBTCFG_TSEG1_MASK, nbtcfg) + 1,
 			 (unsigned long)FIELD_GET(MCP251XFD_REG_NBTCFG_TSEG2_MASK, nbtcfg) + 1,
 			 (unsigned long)FIELD_GET(MCP251XFD_REG_NBTCFG_SJW_MASK, nbtcfg) + 1);
+	// The driver clears BDIAG1 when it handles IVMIF, so the live value is
+	// usually zero here. The accumulated counters are the useful part.
+	ESP_LOGW(TAG, "[%s] BDIAG1=0x%08lx current: NACK=%d NCRC=%d DCRC=%d NSTUF=%d DSTUF=%d "
+			 "NFORM=%d DFORM=%d NBIT0=%d DBIT0=%d NBIT1=%d DBIT1=%d TXBO=%d DLCMM=%d ESI=%d "
+			 "| accumulated: events=%lu last=0x%08lx NACK=%lu CRC=%lu STUFF=%lu FORM=%lu "
+			 "BIT0=%lu BIT1=%lu TXBO=%lu other=%lu",
+			 why, (unsigned long)bdiag1,
+			 (bdiag1 & MCP251XFD_REG_BDIAG1_NACKERR) != 0,
+			 (bdiag1 & MCP251XFD_REG_BDIAG1_NCRCERR) != 0,
+			 (bdiag1 & MCP251XFD_REG_BDIAG1_DCRCERR) != 0,
+			 (bdiag1 & MCP251XFD_REG_BDIAG1_NSTUFERR) != 0,
+			 (bdiag1 & MCP251XFD_REG_BDIAG1_DSTUFERR) != 0,
+			 (bdiag1 & MCP251XFD_REG_BDIAG1_NFORMERR) != 0,
+			 (bdiag1 & MCP251XFD_REG_BDIAG1_DFORMERR) != 0,
+			 (bdiag1 & MCP251XFD_REG_BDIAG1_NBIT0ERR) != 0,
+			 (bdiag1 & MCP251XFD_REG_BDIAG1_DBIT0ERR) != 0,
+			 (bdiag1 & MCP251XFD_REG_BDIAG1_NBIT1ERR) != 0,
+			 (bdiag1 & MCP251XFD_REG_BDIAG1_DBIT1ERR) != 0,
+			 (bdiag1 & MCP251XFD_REG_BDIAG1_TXBOERR) != 0,
+			 (bdiag1 & MCP251XFD_REG_BDIAG1_DLCMM) != 0,
+			 (bdiag1 & MCP251XFD_REG_BDIAG1_ESI) != 0,
+			 (unsigned long)node->data.bdiag1_events,
+			 (unsigned long)node->data.bdiag1_last,
+			 (unsigned long)node->data.bdiag1_nack,
+			 (unsigned long)node->data.bdiag1_crc,
+			 (unsigned long)node->data.bdiag1_stuff,
+			 (unsigned long)node->data.bdiag1_form,
+			 (unsigned long)node->data.bdiag1_bit0,
+			 (unsigned long)node->data.bdiag1_bit1,
+			 (unsigned long)node->data.bdiag1_txbo,
+			 (unsigned long)node->data.bdiag1_other);
 	ESP_LOGI(TAG, "[%s] FIFO%d TX: STA=0x%08lx UA=0x%03lx FIFO%d RX: STA=0x%08lx UA=0x%03lx "
 			 "(RXOVIF=%d TEFOVIF=%d, overflows rx=%lu tef=%lu)",
 			 why, MCP251XFD_TX_FIFO_IDX, (unsigned long)fifosta_tx, (unsigned long)fifoua_tx,

@@ -1113,6 +1113,49 @@ static int mcp251xfd_handle_ivmif(const struct device *dev)
 
 	tmp = sys_le32_to_cpu(*reg);
 
+	/* LOCAL PATCH: keep the error mix visible even when CONFIG_CAN_STATS is
+	 * off. The register is cleared below, so this is the only chance to see
+	 * which kind of error caused the IVMIF. */
+	dev_data->bdiag1_events++;
+	dev_data->bdiag1_last = tmp;
+	if ((tmp & MCP251XFD_REG_BDIAG1_NACKERR) != 0) {
+		dev_data->bdiag1_nack++;
+	}
+	if ((tmp & (MCP251XFD_REG_BDIAG1_NBIT0ERR | MCP251XFD_REG_BDIAG1_DBIT0ERR)) != 0) {
+		dev_data->bdiag1_bit0++;
+	}
+	if ((tmp & (MCP251XFD_REG_BDIAG1_NBIT1ERR | MCP251XFD_REG_BDIAG1_DBIT1ERR)) != 0) {
+		dev_data->bdiag1_bit1++;
+	}
+	if ((tmp & (MCP251XFD_REG_BDIAG1_NCRCERR | MCP251XFD_REG_BDIAG1_DCRCERR)) != 0) {
+		dev_data->bdiag1_crc++;
+	}
+	if ((tmp & (MCP251XFD_REG_BDIAG1_NFORMERR | MCP251XFD_REG_BDIAG1_DFORMERR)) != 0) {
+		dev_data->bdiag1_form++;
+	}
+	if ((tmp & (MCP251XFD_REG_BDIAG1_NSTUFERR | MCP251XFD_REG_BDIAG1_DSTUFERR)) != 0) {
+		dev_data->bdiag1_stuff++;
+	}
+	if ((tmp & MCP251XFD_REG_BDIAG1_TXBOERR) != 0) {
+		dev_data->bdiag1_txbo++;
+	}
+	if ((tmp & (MCP251XFD_REG_BDIAG1_DLCMM | MCP251XFD_REG_BDIAG1_ESI)) != 0) {
+		dev_data->bdiag1_other++;
+	}
+
+	/* Rate-limit the raw event log; the counters and the adapter dump carry
+	 * the full picture, while this catches the first event and then samples
+	 * every 64th so a high error rate cannot flood the console. */
+	if (dev_data->bdiag1_events == 1U || (dev_data->bdiag1_events % 64U) == 0U) {
+		LOG_WRN("BDIAG1 #%u raw=0x%08x NACK=%u CRC=%u STUFF=%u FORM=%u "
+			"BIT0=%u BIT1=%u TXBO=%u other=%u",
+			dev_data->bdiag1_events, tmp,
+			dev_data->bdiag1_nack, dev_data->bdiag1_crc,
+			dev_data->bdiag1_stuff, dev_data->bdiag1_form,
+			dev_data->bdiag1_bit0, dev_data->bdiag1_bit1,
+			dev_data->bdiag1_txbo, dev_data->bdiag1_other);
+	}
+
 	if ((tmp & MCP251XFD_REG_BDIAG1_TXBOERR) != 0) {
 		LOG_INF("ivmif bus-off error");
 		mcp251xfd_reset_tx_fifos(dev, -ENETDOWN);
