@@ -398,7 +398,11 @@ static esp_err_t node_delete(twai_node_handle_t handle)
 	int ret = controller_sleep(node);
 	if (ret < 0) {
 		// The node is still released; the next creation resets the controller.
-		ESP_LOGW(TAG, "controller sleep failed: %d", ret);
+		// With wake on bus activity, the sleep request can succeed and only
+		// the check that it's asleep fail: traffic may already have woken it,
+		// or it never slept and draws full current.
+		ESP_LOGW(TAG, "controller sleep failed or not confirmed%s: %d",
+			 s_wake_armed ? " (wake on bus activity armed)" : "", ret);
 	}
 	// Released only now, so a creation can't set the controller up and have
 	// it put to sleep here. Create and delete aren't otherwise safe against
