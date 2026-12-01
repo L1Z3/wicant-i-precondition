@@ -30,8 +30,13 @@
 
 #define FS_MOUNT_POINT              "/littlefs"
 
-// All buses on all boards: classic CAN, 87.5% sample point (CiA recommendation)
+// Bus 0 and the classic CAN defaults use the CiA 87.5% sample point.
 #define CAN_SAMPLE_POINT_PERMILL    875
+// Bus 1 on the EB-FD sits on the vehicle's 500 kbit/s / 2 Mbit/s CAN FD bus.
+// The car uses an 80% sample point in both phases; 87.5% makes every FD frame
+// a receive error on this bus.
+#define CAN1_SAMPLE_POINT_PERMILL  800
+#define CAN_FD_SAMPLE_POINT_PERMILL 800
 
 #if HARDWARE_VER == WICAN_PROTO || HARDWARE_VER == WICAN_EB_FD
 

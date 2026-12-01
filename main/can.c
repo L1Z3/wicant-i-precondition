@@ -1019,11 +1019,11 @@ static esp_err_t can_bus1_create_node(void)
 		.oscillator_hz = MCP2518FD_OSCILLATOR_HZ,
 		.bit_timing = {
 			.bitrate = can_bitrate_bps[can_cfg[CAN_BUS_1].rate],
-			.sp_permill = CAN_SAMPLE_POINT_PERMILL,
+			.sp_permill = CAN1_SAMPLE_POINT_PERMILL,
 		},
 		.bit_timing_data = {
 			.bitrate = can_cfg[CAN_BUS_1].fd_data_rate,
-			.sp_permill = CAN_SAMPLE_POINT_PERMILL,
+			.sp_permill = CAN_FD_SAMPLE_POINT_PERMILL,
 		},
 		.flags = {
 			// External loopback: frames also go out on the bus
