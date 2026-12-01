@@ -131,7 +131,30 @@ int main(void) {
     // other modes: as before, parked or not
     CHECK(sleep_policy_polling_allowed(false, 12.6f, false, true));
 
-    // Timer wake: long only in bus sleep with bus 0 able to wake the board
+    // In bus sleep only the buses and the car-on wire count: sweep the battery,
+    // the sleep voltage and READY, and the decision must never move
+    for (int pin = 0; pin < 2; pin++) {
+        for (int idle = 0; idle < 2; idle++) {
+            sleep_decision_t ref = sleep_policy_decide(2, true, 12.0f, 13.1f, pin, false, idle);
+            for (float sv = 12.0f; sv <= 15.0f; sv += 0.5f) {
+                for (float vb = 10.0f; vb <= 15.5f; vb += 0.25f) {
+                    for (int ready = 0; ready < 2; ready++) {
+                        sleep_decision_t got = sleep_policy_decide(2, true, vb, sv, pin, ready,
+                                                                   idle);
+                        CHECK_MSG(got.sleep == ref.sleep && got.wake == ref.wake,
+                                  "pin %d idle %d: vbatt %.2f sleep_volt %.1f ready %d moved it",
+                                  pin, idle, vb, sv, ready);
+                    }
+                }
+            }
+        }
+    }
+
+    // Timer wake: long only in bus sleep with bus 0 able to wake the board.
+    // Never the long one while bus 0 is stuck, or its release goes unseen.
+    for (int bs = 0; bs < 2; bs++) {
+        CHECK(sleep_policy_timer_us(bs, true) == SLEEP_TIMER_US);
+    }
     CHECK(sleep_policy_timer_us(true, false) == SLEEP_BUS_TIMER_US);
     CHECK(sleep_policy_timer_us(true, true) == SLEEP_TIMER_US);
     CHECK(sleep_policy_timer_us(false, false) == SLEEP_TIMER_US);
