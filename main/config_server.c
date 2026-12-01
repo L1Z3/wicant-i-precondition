@@ -2349,12 +2349,14 @@ static void config_server_load_cfg(char *cfg)
 	strcpy(device_config.ble_pass, key->valuestring);
 
 	key = cJSON_GetObjectItem(root,"sleep_status");
-	if(key == 0)
+	if(key == 0 || !cJSON_IsString(key))
 	{
 		goto config_error;
 	}
 
-	strcpy(device_config.sleep_status, key->valuestring);
+	// Stored as the page sent it, so copy with a bound. An unknown value
+	// reads as sleep disabled.
+	strlcpy(device_config.sleep_status, key->valuestring, sizeof(device_config.sleep_status));
 	ESP_LOGE(TAG, "device_config.sleep_status: %s", device_config.sleep_status);
 
 	key = cJSON_GetObjectItem(root,"ble_status");
@@ -2711,20 +2713,17 @@ static void config_server_load_cfg(char *cfg)
 	
 	//*****
 	key = cJSON_GetObjectItem(root,"sleep_time");
-	if(key == 0)
+	// Keep a whole number of minutes from 1 to 30 (the page's range), else 2
+	char *sleep_end = NULL;
+	long sleep_time = (key != 0 && cJSON_IsString(key)) ? strtol(key->valuestring, &sleep_end, 10) : 0;
+	if(sleep_end == NULL || sleep_end == key->valuestring || *sleep_end != '\0'
+		|| sleep_time < 1 || sleep_time > 30)
 	{
 		strcpy(device_config.sleep_time, "2");
 	}
 	else
 	{
-		uint32_t sleep_time = atoi(device_config.sleep_time);
-
-		if(sleep_time > 30 && sleep_time < 1)
-		{
-			strcpy(device_config.sleep_time, "2");
-		}
-
-		strcpy(device_config.sleep_time, key->valuestring);
+		strlcpy(device_config.sleep_time, key->valuestring, sizeof(device_config.sleep_time));
 	}
 
 	ESP_LOGE(TAG, "device_config.sleep_time: %s", device_config.sleep_time);
