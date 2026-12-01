@@ -25,7 +25,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-int8_t sleep_mode_init(uint8_t enable, float sleep_volt);
+// config: the sleep_status setting (SLEEP_CONFIG_* in sleep_policy.h, 0 = off)
+int8_t sleep_mode_init(uint8_t config, float sleep_volt);
 int8_t sleep_mode_get_voltage(float *val);
 int8_t sleep_mode_get_car_on_sense_voltage(float *val);
 // Whether AutoPID may poll: false only in MITM sleep on the EB-FD while the

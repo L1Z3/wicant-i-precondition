@@ -48,6 +48,7 @@
 #include "nvs_flash.h"
 #include "gvret.h"
 #include "sleep_mode.h"
+#include "sleep_policy.h"
 #include "elm327.h"
 #include "mqtt.h"
 #include "esp_mac.h"
@@ -873,15 +874,23 @@ void app_main(void)
     // same state machine in sleep_mode.c and use sleep_voltage as the battery
     // sleep threshold; car-off sleep additionally refuses to sleep while the
     // car is awake (CAR_ON_THRESHOLD_V on the sense pin, or the CAN-derived
-    // car_in_ready_or_above()).
+    // car_in_ready_or_above()). 3 = Smart Sleep, which follows the buses
+    // instead where it can (see sleep_policy_setup()).
     uint8_t sleep_config = config_server_get_sleep_config();
-	if(sleep_config == 1 || sleep_config == 2) // "enable" or "car_off"
+	if(sleep_config == SLEEP_CONFIG_LOW_VOLT || sleep_config == SLEEP_CONFIG_CAR_OFF
+		|| sleep_config == SLEEP_CONFIG_SMART)
 	{
 		float sleep_voltage = 0;
 
 		if(config_server_get_sleep_volt(&sleep_voltage) != -1)
 		{
 			sleep_mode_init(sleep_config, sleep_voltage);
+		}
+		// Smart Sleep runs without a sleep voltage; 13.1 V is used only if
+		// it falls back to car-off sleep
+		else if(sleep_config == SLEEP_CONFIG_SMART)
+		{
+			sleep_mode_init(sleep_config, 13.1f);
 		}
 		else
 		{

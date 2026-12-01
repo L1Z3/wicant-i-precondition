@@ -1,3 +1,4 @@
+// sleep_policy_setup(): which settings follow the buses (Smart Sleep only).
 // sleep_policy_decide(): when sleep_mode.c wants the board asleep or awake.
 // Every combination of mode, bus sleep, battery, car-on pin, READY and bus
 // activity is checked against the rules written out below. Also
@@ -57,6 +58,26 @@ int main(void) {
             }
         }
     }
+
+    // Only Smart Sleep follows the buses, and only where they can wake the
+    // board; elsewhere it's car-off sleep. The other settings never do.
+    for (uint8_t config = 0; config <= 4; config++) {
+        for (int follow = 0; follow < 2; follow++) {
+            sleep_setup_t s = sleep_policy_setup(config, follow);
+            uint8_t want_mode = (config == SLEEP_CONFIG_LOW_VOLT || config == SLEEP_CONFIG_CAR_OFF)
+                                    ? config
+                                    : (config == SLEEP_CONFIG_SMART ? SLEEP_CONFIG_CAR_OFF : 0);
+            bool want_bus = config == SLEEP_CONFIG_SMART && follow;
+            CHECK_MSG(s.mode == want_mode && s.bus_sleep == want_bus,
+                      "config %u can_follow_buses %d: got mode %u bus_sleep %d", config, follow,
+                      s.mode, s.bus_sleep);
+        }
+    }
+    // Smart Sleep parks and turns BLE off on every pass, the others once
+    CHECK(sleep_policy_park_now(false, true));
+    CHECK(!sleep_policy_park_now(false, false));
+    CHECK(sleep_policy_park_now(true, false));
+    CHECK(sleep_policy_park_now(true, true));
 
     // the cases this exists for, spelled out
     // Bluelink: car off, battery low, the head unit wakes the network

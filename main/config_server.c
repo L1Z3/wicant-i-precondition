@@ -3183,6 +3183,10 @@ int8_t config_server_get_sleep_config(void)
 	{
 		return 2;
 	}
+	else if(strcmp(device_config.sleep_status, "smart") == 0)
+	{
+		return 3;
+	}
 	else if(strcmp(device_config.sleep_status, "disable") == 0)
 	{
 		return 0;

@@ -81,8 +81,8 @@ static adc_channel_t car_on_sense_adc_ch = V_CAR_ON_ADC_CHANNEL;
 static EventGroupHandle_t s_mqtt_event_group = NULL;
 static float sleep_voltage = 13.1f;
 static uint8_t enable_sleep = 0;
-// Sleep follows the buses instead of the battery: MITM forwarding on the
-// EB-FD, whose buses can both wake it (see sleep_policy_decide())
+// Smart Sleep: sleep follows the buses instead of the battery, and their
+// traffic wakes the board (see sleep_policy_setup())
 static bool bus_sleep = false;
 // sleep_policy_polling_allowed(), as of the last battery reading. With bus
 // sleep, false until the first one (sleep_mode_init()).
@@ -447,8 +447,8 @@ static void adc_task(void *pvParameters)
         }
         bool bus_idle = (now - rx_seen_us) > SLEEP_BUS_IDLE_US;
 
-        // With MITM forwarding on the EB-FD (bus_sleep), both sleep modes
-        // follow the buses instead: see sleep_policy_decide(). Otherwise:
+        // Smart Sleep (bus_sleep) follows the buses instead: see
+        // sleep_policy_decide(). Otherwise:
         //
         // Car-off sleep (mode 2) uses the same setpoint as low-voltage sleep,
         // but a car that looks "on" inhibits sleeping and forces a wake. The
@@ -496,11 +496,18 @@ static void adc_task(void *pvParameters)
 				{
 					if(sleep_wanted)
 					{
+						if(bus_sleep)
+						{
+							ESP_LOGI(TAG, "sleep condition met: buses quiet");
+						}
+						else
+						{
 #if HW_HAS_CAR_ON_SENSE
-						ESP_LOGI(TAG, "sleep condition met: vbatt=%.2f car_on_sense=%.2f bus_idle=%d", battery_voltage, car_on_sense_voltage, bus_idle);
+							ESP_LOGI(TAG, "sleep condition met: vbatt=%.2f car_on_sense=%.2f", battery_voltage, car_on_sense_voltage);
 #else
-						ESP_LOGI(TAG, "sleep condition met: vbatt=%.2f bus_idle=%d", battery_voltage, bus_idle);
+							ESP_LOGI(TAG, "sleep condition met: vbatt=%.2f", battery_voltage);
 #endif
+						}
 						sleep_detect_time = esp_timer_get_time();
 						sleep_state++;
 					}
@@ -510,7 +517,14 @@ static void adc_task(void *pvParameters)
 				{
 					if(awake_wanted)
 					{
-						ESP_LOGI(TAG, "sleep condition cleared: vbatt=%.2f bus_idle=%d", battery_voltage, bus_idle);
+						if(bus_sleep)
+						{
+							ESP_LOGI(TAG, "sleep condition cleared: bus traffic or car on");
+						}
+						else
+						{
+							ESP_LOGI(TAG, "sleep condition cleared: vbatt=%.2f", battery_voltage);
+						}
 						sleep_state = RUN_STATE;
 					}
 					else if((esp_timer_get_time() - sleep_detect_time) > sleep_time)
@@ -612,11 +626,13 @@ static void adc_task(void *pvParameters)
 			{
 				// todo (trh): add config option to leave
 				// can busses up in sleep.
-				// Every pass, not just the first: with bus_sleep it re-arms
-				// the wake pins, and bus 0's once a stuck bus is released.
 				// Sleep is the one thing allowed to take MITM forwarding
 				// down; waking is a restart, which locks it again
-				can_park(bus_sleep);
+				bool park_now = sleep_policy_park_now(bus_sleep, !sleep_teardown_done);
+				if(park_now)
+				{
+					can_park(bus_sleep);
+				}
 				// A timer wake re-enters this block; Wi-Fi is torn down on
 				// the first pass only, or it would be deinitialized again on
 				// every wake for the whole time the car is parked.
@@ -626,9 +642,10 @@ static void adc_task(void *pvParameters)
 					ESP_LOGW(TAG, "sleeping");
 					wifi_network_deinit();
 				}
-				// BLE every pass: an AP client leaving can turn it back on,
-				// and a repeat call returns at once
-				ble_disable();
+				if(park_now)
+				{
+					ble_disable();
+				}
 				if(bus_sleep)
 				{
 					sleep_cpu_power_down_once();
@@ -692,9 +709,11 @@ int8_t sleep_mode_get_car_on_sense_voltage(float *val)
 	return -1;
 }
 
-int8_t sleep_mode_init(uint8_t enable, float sleep_volt)
+int8_t sleep_mode_init(uint8_t config, float sleep_volt)
 {
-	enable_sleep = enable;
+	sleep_setup_t setup = sleep_policy_setup(config, HW_HAS_MCP2518FD && config_server_get_fwd_en());
+	enable_sleep = setup.mode;
+	bus_sleep = setup.bus_sleep;
 	// The configured setpoint is the battery sleep threshold in every mode.
 	// Car-off sleep additionally consults the fixed CAR_ON_THRESHOLD_V, but
 	// only to decide whether the car looks on (see adc_task); the threshold is
@@ -705,13 +724,14 @@ int8_t sleep_mode_init(uint8_t enable, float sleep_volt)
 	// indefinitely.
 	sleep_voltage = sleep_volt;
 	ESP_LOGW(TAG, "sleep_volt: %2.2f", sleep_voltage);
-	// The same condition main.c locks MITM forwarding on
-	bus_sleep = (enable == 1 || enable == 2) && HW_HAS_MCP2518FD
-				&& config_server_get_fwd_en();
 	polling_allowed = !bus_sleep;
+	if(config == SLEEP_CONFIG_SMART && !bus_sleep)
+	{
+		ESP_LOGW(TAG, "Smart Sleep needs MITM forwarding on an EB-FD: car-off sleep instead");
+	}
 	if(bus_sleep)
 	{
-		ESP_LOGW(TAG, "MITM: sleep follows the buses, and their traffic wakes the board");
+		ESP_LOGW(TAG, "Smart Sleep: sleep follows the buses, and their traffic wakes the board");
 		// Now, so a bus that recovery has taken down when sleep comes can
 		// still wake it
 		can_set_bus_wake(true);

@@ -28,13 +28,51 @@
 // periodic frames come many times a second while it's awake.
 #define SLEEP_BUS_IDLE_US (10 * 1000000LL)
 
+// The sleep_status setting, as config_server_get_sleep_config() returns it
+#define SLEEP_CONFIG_LOW_VOLT	1	// "enable"
+#define SLEEP_CONFIG_CAR_OFF	2	// "car_off"
+#define SLEEP_CONFIG_SMART		3	// "smart"
+
+typedef struct {
+	uint8_t mode;		// for sleep_policy_decide(): 0 off, 1 low-voltage, 2 car-off
+	bool bus_sleep;		// sleep follows the buses, and their traffic wakes the board
+} sleep_setup_t;
+
+// Maps the sleep_status setting to a mode for sleep_policy_decide().
+// can_follow_buses: the board's buses can wake it and MITM forwarding is on.
+// Smart Sleep needs both; without them it runs as car-off sleep. The other
+// settings never follow the buses.
+static inline sleep_setup_t sleep_policy_setup(uint8_t config, bool can_follow_buses)
+{
+	sleep_setup_t s = { 0, false };
+
+	if (config == SLEEP_CONFIG_LOW_VOLT || config == SLEEP_CONFIG_CAR_OFF)
+	{
+		s.mode = config;
+	}
+	else if (config == SLEEP_CONFIG_SMART)
+	{
+		s.mode = SLEEP_CONFIG_CAR_OFF;
+		s.bus_sleep = can_follow_buses;
+	}
+	return s;
+}
+
+// Whether a sleep pass parks the buses and turns BLE off. In Smart Sleep
+// every pass: parking re-arms the wake pins, and an AP client leaving can
+// turn BLE back on. Otherwise only the first pass, as before.
+static inline bool sleep_policy_park_now(bool bus_sleep, bool first_pass)
+{
+	return bus_sleep || first_pass;
+}
+
 typedef struct {
 	bool sleep;		// start counting down to sleep
 	bool wake;		// cancel the countdown, or wake up
 } sleep_decision_t;
 
 // mode: 1 = low-voltage sleep, 2 = car-off sleep, anything else = never.
-// bus_sleep: MITM forwarding on a board whose buses can wake it. car_on_pin:
+// bus_sleep: Smart Sleep, as sleep_policy_setup() sets it up. car_on_pin:
 // the car-on sense wire is high (false on boards without one). car_ready: the
 // CAN-derived READY state. bus_idle: no frame for SLEEP_BUS_IDLE_US.
 // Exactly at the voltage threshold neither is wanted, which keeps the state.
