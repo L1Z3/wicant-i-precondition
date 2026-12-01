@@ -257,7 +257,8 @@ static void tcp_server_tx_task(void *pvParameters)
 	// Coalesce the queue backlog into one MSS-sized segment per send() instead.
 	// TCP only--all the stream protocols (gvret/slcan/elm327) tolerate
 	// arbitrary segmentation.
-	static uint8_t coalesce_buf[1460];
+	// Drain more than one MSS per wakeup; lwIP segments the buffer itself.
+	static uint8_t coalesce_buf[4096];
 
 	while(1)
 	{

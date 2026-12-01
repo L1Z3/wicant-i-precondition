@@ -765,8 +765,9 @@ void app_main(void)
 #endif
 
     xMsg_Rx_Queue = xQueueCreate(16, sizeof( xdev_buffer) );
-    // 128 slots (~10 KB): bigger than upstream 16 in order to ride out wifi/lwip hiccups
-    xMsg_Tx_Queue = xQueueCreate(128, sizeof( xdev_buffer) );
+    // 512 slots (~33 KB): bigger than upstream 16; host streaming can burst
+	// well ahead of Wi-Fi, and 128 slots filled during a single send() stall.
+	xMsg_Tx_Queue = xQueueCreate(512, sizeof( xdev_buffer) );
     xmsg_ws_tx_queue = xQueueCreate(8, sizeof( xdev_buffer) );
 
 	esp_ota_mark_app_valid_cancel_rollback();
