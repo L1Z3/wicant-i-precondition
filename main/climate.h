@@ -1,0 +1,69 @@
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "esp_err.h"
+#include "hsm.h"
+
+// Remote commands off the car's own bus, replayed by the kit.
+//
+// The head unit issues remote commands on M-CAN (0x4F1/0x4A2/0x0C7) and
+// announces the session on its second bus, I-CAN, with the telematics frame
+// 0x39B. This module replays both halves: the M-CAN burst that carries the
+// command, and the I-CAN heartbeat that carries the cabin setpoint. A command
+// is queued from the web UI and run by climate_tick() over 8.3 s.
+//
+// Commands:
+//   0 start   climate start, with an optional setpoint and defrost/wheel bits
+//   1 stop    climate stop; this one is the I-CAN telegram only
+//   2 lock    door lock
+//   3 unlock  door unlock
+//
+// The head unit can add front defrost, rear/side defrost or steering-wheel heat
+// to a start. They are not separate commands: they are bits in `options` that
+// change the 0x4A2 mask of the one start burst.
+typedef enum {
+    CLIMATE_CMD_START = 0,
+    CLIMATE_CMD_STOP,
+    CLIMATE_CMD_LOCK,
+    CLIMATE_CMD_UNLOCK,
+    CLIMATE_CMD_COUNT,
+} climate_command_id_t;
+
+// The car takes the cabin temperature from 0x39B byte 1 (raw = 2T - 28) and
+// mirrors it to 0x2AC byte 4 and 0x380 bytes 3..6. Tenths of a degree C,
+// 140..320, e.g. 225 = 22.5 C.
+esp_err_t climate_request_start(uint8_t command);
+esp_err_t climate_request_start_temp(uint8_t command, int16_t setpoint_tenths,
+                                     uint16_t options);
+
+// Options for a climate start, OR-ed together. Each one was captured on its own;
+// combinations are an OR of the observed bits and rear+steering has never been
+// seen on the wire.
+#define CLIMATE_OPTION_FRONT_DEFROST 0x01U
+#define CLIMATE_OPTION_REAR_DEFROST 0x02U
+#define CLIMATE_OPTION_STEERING_HEAT 0x04U
+#define CLIMATE_OPTION_ALL 0x07U
+
+#define CLIMATE_SETPOINT_MIN_TENTHS 140   // 14.0 C
+#define CLIMATE_SETPOINT_MAX_TENTHS 320   // 32.0 C
+#define CLIMATE_SETPOINT_DEFAULT_TENTHS 220
+
+uint8_t climate_command_count(void);
+const char *climate_command_label(uint8_t command);
+
+// True while a command is queued or running; the web UI disables its buttons.
+bool climate_is_active(void);
+
+// Called from the precondition tick (40 ms) and from the CAN receive path.
+void climate_tick(void);
+void climate_rx_hook(const twai_message_t *msg, can_bus_t rx_bus);
+
+// Blocks the head unit's copies of the command frames while a replay runs, so
+// the car sees one command and not two interleaved ones. In parallel mode the
+// head unit's own keepalives are rewritten to carry our session state instead.
+fwd_result_t climate_fwd_hook(twai_message_t *msg, can_bus_t fwd_bus);
+
+// One line for the Status tab: phase plus the last frame the car answered with.
+bool climate_get_status(char *out, size_t len);

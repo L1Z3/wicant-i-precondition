@@ -24,6 +24,7 @@
 #include <esp_log.h>
 #include <esp_system.h>
 #include <sys/param.h>
+#include <stdlib.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/event_groups.h"
@@ -75,6 +76,7 @@
 #include "wc_mdns.h"
 #include "hw_config.h"
 #include "ha_webhooks.h"
+#include "climate.h"
 #include "precondition.h"
 #include "track_popup.h"
 #include "esp_timer.h"
@@ -407,11 +409,26 @@ int8_t config_server_get_can1_en(void)
 	return (strcmp(device_config.can1_en, "enable") == 0) ? 1 : 0;
 }
 
-// 1 = MITM mode (bridge/forward frames between the buses), 0 = parallel mode
-// (both buses tap the same wires; no forwarding)
+// 0 = MITM (bridge), 1 = parallel (inject modified duplicates on the bus the
+// frame arrived on), 2 = independent (no forwarding, no injection: two plain
+// RX/TX channels). Anything unrecognised falls back to MITM.
+int8_t config_server_get_fwd_mode(void)
+{
+	if (strcmp(device_config.can_fwd_mode, "parallel") == 0)
+	{
+		return FWD_MODE_PARALLEL;
+	}
+	if (strcmp(device_config.can_fwd_mode, "independent") == 0)
+	{
+		return FWD_MODE_INDEPENDENT;
+	}
+	return FWD_MODE_MITM;
+}
+
+// 1 = the two buses are bridged (MITM), 0 = they are not
 int8_t config_server_get_fwd_en(void)
 {
-	return (strcmp(device_config.can_fwd_mode, "parallel") == 0) ? 0 : 1;
+	return (config_server_get_fwd_mode() == FWD_MODE_MITM) ? 1 : 0;
 }
 
 int8_t config_server_get_port_type(void)
@@ -942,6 +959,93 @@ static esp_err_t precondition_toggle_handler(httpd_req_t *req)
     return ESP_OK;
 }
 
+// Remote command: replays one of the head unit's own sequences. The command
+// index comes in as ?c=N, see climate.h for the list. Always 200 like the
+// preconditioning toggle; the body says what happened.
+// "22", "22.5" or "21,5" -> tenths of a degree, without pulling in strtod.
+static bool parse_tenths(const char *text, int16_t *out) {
+	if (text == NULL || text[0] < '0' || text[0] > '9') {
+		return false;
+	}
+	int32_t whole = 0;
+	int32_t frac = 0;
+	bool seen_dot = false;
+	bool frac_seen = false;
+	for (const char *p = text; *p != '\0'; p++) {
+		if (*p == '.' || *p == ',') {
+			if (seen_dot) {
+				return false;
+			}
+			seen_dot = true;
+		} else if (*p >= '0' && *p <= '9') {
+			if (!seen_dot) {
+				whole = whole * 10 + (*p - '0');
+				if (whole > 99) {
+					return false;
+				}
+			} else if (!frac_seen) {
+				frac = *p - '0';
+				frac_seen = true;
+			} else {
+				return false;
+			}
+		} else {
+			return false;
+		}
+	}
+	*out = (int16_t)(whole * 10 + frac);
+	return true;
+}
+
+static esp_err_t precondition_climate_start_handler(httpd_req_t *req)
+{
+	char query[64];
+	char value[12];
+	unsigned command = 0;
+	int16_t setpoint = (int16_t)CLIMATE_SETPOINT_DEFAULT_TENTHS;
+	unsigned options = 0;
+	if (httpd_req_get_url_query_len(req) > 0
+			&& httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
+		if (httpd_query_key_value(query, "c", value, sizeof(value)) == ESP_OK) {
+			command = (unsigned)strtoul(value, NULL, 10);
+		}
+		if (httpd_query_key_value(query, "t", value, sizeof(value)) == ESP_OK) {
+			parse_tenths(value, &setpoint);
+		}
+		// o = OR of the climate-start options: 1 front defrost, 2 rear/side
+		// defrost, 4 steering-wheel heat. climate.c ignores anything else.
+		if (httpd_query_key_value(query, "o", value, sizeof(value)) == ESP_OK) {
+			options = (unsigned)strtoul(value, NULL, 10);
+		}
+	}
+
+	char resp_str[96];
+	// range-check before the cast: c=256 would otherwise wrap to a valid start
+	esp_err_t err = command < climate_command_count()
+		? climate_request_start_temp((uint8_t)command, setpoint, (uint16_t)options)
+		: ESP_ERR_INVALID_ARG;
+	if (err == ESP_ERR_NOT_SUPPORTED) {
+		snprintf(resp_str, sizeof(resp_str), "Remote commands need the head-unit bus");
+	} else if (err == ESP_ERR_INVALID_ARG) {
+		snprintf(resp_str, sizeof(resp_str), "Unknown remote command %u", command);
+	} else if (err != ESP_OK) {
+		snprintf(resp_str, sizeof(resp_str), "Remote command already running");
+	} else if (command == CLIMATE_CMD_START) {
+		snprintf(resp_str, sizeof(resp_str),
+				 "Remote command requested: start at %u.%u C%s%s%s",
+				 (unsigned)(setpoint / 10), (unsigned)(setpoint % 10),
+				 (options & CLIMATE_OPTION_FRONT_DEFROST) ? ", front defrost" : "",
+				 (options & CLIMATE_OPTION_REAR_DEFROST) ? ", rear defrost" : "",
+				 (options & CLIMATE_OPTION_STEERING_HEAT) ? ", wheel heat" : "");
+	} else {
+		snprintf(resp_str, sizeof(resp_str),
+				 "Remote command requested: %s",
+				 climate_command_label((uint8_t)command));
+	}
+	httpd_resp_send(req, resp_str, HTTPD_RESP_USE_STRLEN);
+	return ESP_OK;
+}
+
 static esp_err_t track_popup_handler(httpd_req_t *req)
 {
     if (req->content_len == 0U)
@@ -1354,6 +1458,14 @@ char *config_server_get_status_json(bool remove_sensitive_info)
         cJSON_AddBoolToObject(root, "precondition_requested", pstate.requested);
         cJSON_AddBoolToObject(root, "precondition_active", pstate.active);
         cJSON_AddBoolToObject(root, "precondition_starting", pstate.starting);
+	}
+
+	// the UI disables the remote-command buttons while a replay is queued or
+	// running, and shows the short status line next to the preconditioning rows
+	cJSON_AddBoolToObject(root, "remote_climate_active", climate_is_active());
+	char climate_status[192] = {0};
+	if (climate_get_status(climate_status, sizeof(climate_status))) {
+		cJSON_AddStringToObject(root, "remote_climate_status", climate_status);
 	}
 
 	// car identified from CAN this session; the web UI filters the buttons
@@ -2198,6 +2310,12 @@ static const httpd_uri_t precondition_toggle = {
     .handler   = precondition_toggle_handler,
     .user_ctx  = NULL
 };
+static const httpd_uri_t precondition_climate_start = {
+    .uri       = "/precondition_climate_start",
+    .method    = HTTP_POST,
+    .handler   = precondition_climate_start_handler,
+    .user_ctx  = NULL
+};
 static const httpd_uri_t track_popup = {
     .uri       = "/track_popup",
     .method    = HTTP_POST,
@@ -2772,7 +2890,10 @@ static void config_server_load_cfg(char *cfg)
 
 	//*****
 	key = cJSON_GetObjectItem(root,"can_fwd_mode");
-	if(key == 0 || !cJSON_IsString(key) || strcmp(key->valuestring, "parallel") != 0)
+	if(key == 0 || !cJSON_IsString(key) ||
+	   (strcmp(key->valuestring, "mitm") != 0 &&
+	    strcmp(key->valuestring, "parallel") != 0 &&
+	    strcmp(key->valuestring, "independent") != 0))
 	{
 		strcpy(device_config.can_fwd_mode, "mitm");
 	}
@@ -3037,6 +3158,7 @@ static httpd_handle_t config_server_init(void)
         httpd_register_uri_handler(server, &file_upload);
 		httpd_register_uri_handler(server, &system_reboot);
 		httpd_register_uri_handler(server, &precondition_toggle);
+		httpd_register_uri_handler(server, &precondition_climate_start);
 		httpd_register_uri_handler(server, &track_popup);
 		httpd_register_uri_handler(server, &store_canflt_uri);
 		httpd_register_uri_handler(server, &load_canflt_uri);
@@ -3079,6 +3201,7 @@ void config_server_restart(void)
         httpd_register_uri_handler(server, &file_upload);
 		httpd_register_uri_handler(server, &system_reboot);
 		httpd_register_uri_handler(server, &precondition_toggle);
+		httpd_register_uri_handler(server, &precondition_climate_start);
 		httpd_register_uri_handler(server, &track_popup);
 		httpd_register_uri_handler(server, &store_canflt_uri);
 		httpd_register_uri_handler(server, &load_canflt_uri);
