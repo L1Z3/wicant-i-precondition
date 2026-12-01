@@ -1210,10 +1210,20 @@
                         <select name="sleep_status" id="sleep_status" onChange="submit_enable();toggleSleepVoltageEnabled();">
                             <option value="enable">Low-Voltage Sleep</option>
                             <option value="car_off">Car Power-Aware Sleep</option>
+                            <!-- eb-fd -->
+                            <!-- eb-fd blocks: kept only in the WiCAN-EB-FD's page (main/page_for_board.cmake) -->
+                            <option value="smart">Smart Sleep (wake for Bluelink)</option>
+                            <!-- /eb-fd -->
                             <option value="disable">Disable</option>
                         </select>
                     </td>
                 </tr>
+                <!-- eb-fd -->
+                <tr id="sleep_smart_hint_row" style="display:none;">
+                    <td></td>
+                    <td id="sleep_smart_hint"></td>
+                </tr>
+                <!-- /eb-fd -->
                 <tr>
                     <td>Sleep Voltage:</td>
                     <td class="slider-container">
@@ -1476,7 +1486,7 @@
                 <tr class="can1_row" style="display:none">
                     <td>CAN Connection Mode:</td>
                     <td>
-                        <select id="can_fwd_mode" name="can_fwd_mode" onchange="submit_enable();">
+                        <select id="can_fwd_mode" name="can_fwd_mode" onchange="submit_enable();toggleSleepVoltageEnabled();">
                             <option value="mitm">MITM (forward between buses)</option>
                             <option value="parallel">Parallel (no forwarding)</option>
                         </select>
@@ -1506,8 +1516,21 @@
         function toggleSleepVoltageEnabled() {
             const sleepStatus = document.getElementById("sleep_status").value;
             const sleepVolt = document.getElementById("sleep_volt");
-            document.getElementById("sleep_volt").disabled = (sleepStatus == 'disable');
-            document.getElementById("sleep_time").disabled = (sleepStatus == 'disable');
+            let slidersOff = (sleepStatus == 'disable');
+            /* eb-fd */
+            // Smart Sleep follows the buses only with MITM forwarding;
+            // otherwise the firmware runs Car Power-Aware Sleep, which uses
+            // Sleep Voltage and Sleep After.
+            const smartRuns = sleepStatus == 'smart'
+                && document.getElementById("can_fwd_mode").value == 'mitm';
+            slidersOff = slidersOff || smartRuns;
+            document.getElementById("sleep_smart_hint_row").style.display = (sleepStatus == 'smart') ? "" : "none";
+            document.getElementById("sleep_smart_hint").textContent = smartRuns
+                ? "Sleeps 10 s after the last CAN frame on either bus, and wakes on the next one. Sleep Voltage and Sleep After don't apply."
+                : "Needs MITM forwarding. Until then it works as Car Power-Aware Sleep.";
+            /* /eb-fd */
+            document.getElementById("sleep_volt").disabled = slidersOff;
+            document.getElementById("sleep_time").disabled = slidersOff;
             document.getElementById("sleep_volt_value").textContent = sleepVolt.value;
         }
 
@@ -2671,11 +2694,11 @@ function loadAutoTable(jsonData) {
 			document.getElementById("port_type").selectedIndex = "0";
 			document.getElementById("port_type").disabled = false;
 		}
-		if(document.getElementById("sleep_status").value == "enable" || document.getElementById("sleep_status").value == "car_off") {
+		if(document.getElementById("sleep_status").value != "disable") {
 			if(document.getElementById("ble_status").selectedIndex != "0") {
 				document.getElementById("batt_alert").disabled = false;
 			}
-		} else if(document.getElementById("sleep_status").value == "disable") {
+		} else {
 			document.getElementById("batt_alert").disabled = true;
 			document.getElementById("batt_alert").selectedIndex = "1";
 		}
@@ -3524,8 +3547,10 @@ function loadAutoTable(jsonData) {
 				document.getElementById("ble_status").selectedIndex = "1";
                 document.getElementById("ble_warning_div").style.display = "none";
 			}
-			if(obj.sleep_status == "enable" || obj.sleep_status == "car_off" || obj.sleep_status == "disable") {
-				document.getElementById("sleep_status").value = obj.sleep_status;
+			// only a mode this board's page offers (Smart Sleep is EB-FD only)
+			const sleepSelect = document.getElementById("sleep_status");
+			if(Array.from(sleepSelect.options).some(o => o.value == obj.sleep_status)) {
+				sleepSelect.value = obj.sleep_status;
 			}
 
 			if ("mqtt_tx_en" in obj) {
