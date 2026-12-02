@@ -166,8 +166,8 @@ static void battery_soc_frame(uint32_t frame_id, uint8_t raw, can_bus_t bus) {
     uint8_t d[8] = {[7] = raw};
     rx_frame(frame_id, d, bus);
 }
-// AC charging power is 0x3B7 byte 3 (0.1 kW per count) on the Ioniq 5; no
-// CCU-hub 29-bit form is matched because no Ioniq 6 capture shows the frame.
+// AC charging power is 0x3B7 byte 3 (0.1 kW per count) on the Ioniq 5, plus its
+// Ioniq 6 CCU-hub remap 0x0EC3B502.
 static void ac_charging_power_frame(uint32_t frame_id, uint8_t deci_kw, can_bus_t bus) {
     uint8_t d[8] = {[3] = deci_kw};
     rx_frame(frame_id, d, bus);
@@ -969,6 +969,16 @@ static void run_ac_charging_power(void) {
     CHECK(egmp_get_ac_charging_power(&power));
     CHECK(power.deci_kw == 0);
 
+    // The Ioniq 6 CCU-hub remap carries the same byte 3 field, car-side only.
+    fake_now += 1000;
+    ac_charging_power_frame(0x0EC3B502, 73, CAN_BUS_1);
+    CHECK(egmp_get_ac_charging_power(&power));
+    CHECK(power.deci_kw == 0);
+    ac_charging_power_frame(0x0EC3B502, 73, CAN_BUS_0);
+    CHECK(egmp_get_ac_charging_power(&power));
+    CHECK(power.deci_kw == 73);
+    CHECK(power.updated_at_us == fake_now);
+
     // A frame too short for byte 3 leaves the last reading alone.
     twai_message_t short_frame = {0};
     short_frame.identifier = 0x3B7;
@@ -976,7 +986,7 @@ static void run_ac_charging_power(void) {
     short_frame.data[3] = 99;
     precondition_can_rx_hook(&short_frame, CAN_BUS_0);
     CHECK(egmp_get_ac_charging_power(&power));
-    CHECK(power.deci_kw == 0);
+    CHECK(power.deci_kw == 73);
 }
 
 // 0x30E byte 6 is DC charging power (1 kW per count) in a field of its own: it
@@ -1008,10 +1018,16 @@ static void run_dc_charging_power(void) {
 
     // Separate queues: 0x30E must not publish an AC reading...
     CHECK(!egmp_get_ac_charging_power(&ac));
-    // ...and an AC reading must not overwrite the DC one.
+    // ...and an AC reading must not overwrite the DC one, including the
+    // Ioniq 6 CCU-hub remap of the AC frame.
     ac_charging_power_frame(0x3B7, 96, CAN_BUS_0);
     CHECK(egmp_get_ac_charging_power(&ac));
     CHECK(ac.deci_kw == 96);
+    CHECK(egmp_get_dc_charging_power(&dc));
+    CHECK(dc.kw == 47);
+    ac_charging_power_frame(0x0EC3B502, 5, CAN_BUS_0);
+    CHECK(egmp_get_ac_charging_power(&ac));
+    CHECK(ac.deci_kw == 5);
     CHECK(egmp_get_dc_charging_power(&dc));
     CHECK(dc.kw == 47);
 

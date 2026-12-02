@@ -243,14 +243,16 @@ static bool is_utility_request(const twai_message_t *frame) {
 // Charging power: 0x3B7 (OBC_02_200ms_2) byte 3, 0.1 kW per count. Measured, not
 // a negotiated limit: 0x60 = 9.6 kW, 0x5F = 9.5 kW and 0x0E = 1.4 kW across
 // three captures whose real draw differs by 6.9x, and it ramps 0 -> 95 over ~14 s
-// at session start. 
-//
+// at session start. On the Ioniq 6 CCU hub the frame is re-addressed to the
+// 29-bit 0x0EC3B502 (family base 0x3B5, index 2); same payload.
 #define AC_CHARGING_POWER_INDEX 3U
 #define AC_CHARGING_POWER_DATA_LENGTH 4U  // index 3 + 1
-#define IS_AC_CHARGING_POWER_FRAME(frame_id) ((frame_id) == 0x3B7U)
+#define IS_AC_CHARGING_POWER_FRAME(frame_id) \
+    ((frame_id) == 0x3B7U || (frame_id) == 0x0EC3B502U)
 
 // DC charging power: 0x30E (VCMS_02_100ms_4) byte 6, 1 kW per count. A separate
-// field from the measured AC power above.
+// field from the measured AC power above. The Ioniq 6 / GV60 CCU hub remaps it
+// to 0x0C030A04 (family base 0x30A, index 4); same payload.
 #define DC_CHARGING_POWER_INDEX 6U
 #define DC_CHARGING_POWER_DATA_LENGTH 7U  // index 6 + 1
 #define IS_DC_CHARGING_POWER_FRAME(frame_id) \
@@ -1615,7 +1617,8 @@ static void precondition_global_rx(sm_t *sm, const twai_message_t *to_push, can_
             &platform.power_status_valid, true, memory_order_release
         );
 
-        // A charging session is byte 0's 0x06 plus a live 0x3B7 sample. 
+        // A charging session is byte 0's 0x06 plus a live AC charge-power
+        // sample (0x3B7 / 0x0EC3B502).
         if (to_push->data_length_code >= 1U) {
             int64_t now_us = sm_now(sm);
             egmp_car_power_t power = {
