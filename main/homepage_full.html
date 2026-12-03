@@ -1517,6 +1517,10 @@
                     <td><input id="charge_apply_button" type="button" onclick="applyChargeLimit()" value="Apply Limits (no reboot)" />
                         <input id="charge_refresh_button" type="button" onclick="refreshChargeLimit()" value="Refresh from Car" /></td>
                 </tr>
+                <tr id="charge_asleep_row" style="display:none">
+                    <td></td>
+                    <td><span style="color:#991b1b; font-size:0.9rem;">Car is asleep: charge limits cannot be sent until it wakes. The controls unlock automatically once it does.</span></td>
+                </tr>
                 <tr class="can1_row" style="display:none">
                     <td>CAN Connection Mode:</td>
                     <td>
@@ -2800,6 +2804,8 @@ function loadAutoTable(jsonData) {
             // voltage is shown only where that pin exists.
             has_car_on_sense = !!obj.has_car_on_sense;
             document.getElementById("can_ready_state").innerHTML = obj.can_ready_state;
+            carPowerState = (typeof obj.car_power_state === "number") ? obj.car_power_state : null;
+            updateChargeLimitGate();
             if(has_car_on_sense) {
                 document.getElementById("car_on_sense_voltage_row").style.display = "";
                 document.getElementById("car_on_sense_voltage").innerHTML = obj.car_on_sense_voltage;
@@ -3197,8 +3203,6 @@ function loadAutoTable(jsonData) {
         obj["precon_mode"] = document.getElementById("precon_mode").value;
         obj["precon_button"] = document.getElementById("precon_button").value;
         obj["precon_press"] = document.getElementById("precon_press").value;
-        obj["charge_ac_limit"] = document.getElementById("charge_ac_limit").value;
-        obj["charge_dc_limit"] = document.getElementById("charge_dc_limit").value;
 		var configJSON = JSON.stringify(obj);
         const storeResult = await storeAutoTableData();
         if (!storeResult) {
@@ -3284,6 +3288,33 @@ function loadAutoTable(jsonData) {
 	// lag behind, e.g. while it refuses to move). Until it is true, checkStatus
 	// keeps the slider in sync with the car's actual limit.
 	let chargeLimitEdited = false;
+	// Latest car power state from /check_status (CAR_POWER_STATE_* in
+	// precondition.h); null until the first reply arrives.
+	var carPowerState = null;
+	const CAR_POWER_STATE_OFF_ASLEEP = 0;
+
+	// The car sleeps with its buses off, so an injected 0x4C5 is never heard and
+	// the server rejects an Apply with 409. Grey the controls out while the car
+	// is asleep and re-check until it wakes, so they unlock without a reload.
+	function updateChargeLimitGate() {
+		const asleep = carPowerState === CAR_POWER_STATE_OFF_ASLEEP;
+		const ac = document.getElementById("charge_ac_limit");
+		const dc = document.getElementById("charge_dc_limit");
+		const apply = document.getElementById("charge_apply_button");
+		const row = document.getElementById("charge_asleep_row");
+		if (!ac || !dc || !apply || !row) return;
+		ac.disabled = asleep;
+		dc.disabled = asleep;
+		apply.disabled = asleep;
+		row.style.display = asleep ? "" : "none";
+		if (asleep && !window._chargeAsleepPoll) {
+			window._chargeAsleepPoll = setTimeout(function () {
+				window._chargeAsleepPoll = null;
+				checkStatus();
+			}, 10000);
+		}
+	}
+
 	function setChargeLimitDisplay(prefix, percent) {
 		const el = document.getElementById(prefix + 'limit');
 		if (!el) return;
@@ -3315,15 +3346,55 @@ function loadAutoTable(jsonData) {
 				dc: dc
 			})
 		}).then(r => {
-			if (!r.ok) throw new Error('HTTP ' + r.status);
-			return r.json();
+			if (r.ok) return r.json();
+			// The server answers 409 with an explanation when the car is asleep;
+			// surface it instead of a bare status code.
+			return r.text().then(text => {
+				let msg = 'HTTP ' + r.status;
+				try {
+					const body = JSON.parse(text);
+					if (body && body.error) msg = body.error;
+				} catch (ignored) {
+					// Not JSON (httpd_resp_send_err replies are plain text).
+				}
+				const err = new Error(msg);
+				err.status = r.status;
+				throw err;
+			});
 		}).then(obj => {
 			showNotification('Charge limits applied: AC ' + obj.ac + '% DC ' + obj.dc + '%', 'green');
 			// Committed target: don't let a lagging car echo snap the slider
 			// back to the old value after a successful apply.
 			chargeLimitEdited = true;
 			setTimeout(checkStatus, 200);
-		}).catch(e => showNotification('Failed to apply charge limits: ' + e.message, 'red'));
+		}).catch(e => {
+			if (e.status === 409) {
+				carPowerState = CAR_POWER_STATE_OFF_ASLEEP;
+				updateChargeLimitGate();
+			}
+			showNotification('Failed to apply charge limits: ' + e.message, 'red');
+			revertChargeLimitToCar();
+		});
+	}
+
+	// A rejected apply must not leave the page showing a limit the car never
+	// got: put the sliders back on the car's last reply (or the configured
+	// target if no reply has been seen) and resume tracking the live echo.
+	function revertChargeLimitToCar() {
+		fetch('/charge_limit')
+			.then(r => {
+				if (!r.ok) throw new Error('HTTP ' + r.status);
+				return r.json();
+			}).then(obj => {
+				if (obj.last_seen_valid) {
+					setChargeLimitDisplay('charge_ac_', obj.actual_ac);
+					setChargeLimitDisplay('charge_dc_', obj.actual_dc);
+				} else {
+					setChargeLimitDisplay('charge_ac_', obj.ac);
+					setChargeLimitDisplay('charge_dc_', obj.dc);
+				}
+				chargeLimitEdited = false;
+			}).catch(e => console.error('Failed to read back charge limits:', e));
 	}
 
 	// Sync the sliders with the last 0x1F9 car reply (configured target stays

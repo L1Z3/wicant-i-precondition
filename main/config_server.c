@@ -1091,6 +1091,19 @@ static esp_err_t car_settings_set_handler(httpd_req_t *req)
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "ac/dc must be 50-100");
         return ESP_FAIL;
     }
+    // A sleeping car has its buses off, so an injected 0x4C5 is never heard.
+    // Reject instead of storing a target that cannot be delivered until the
+    // car wakes. The page greys its controls out on the same state and keeps
+    // re-checking, so no client has to poll this itself.
+    if (egmp_car_power_state() == CAR_POWER_STATE_OFF_ASLEEP) {
+        httpd_resp_set_status(req, "409 Conflict");
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_send(req,
+                        "{\"error\":\"Car is asleep; charge limits cannot be sent "
+                        "until it wakes.\"}",
+                        HTTPD_RESP_USE_STRLEN);
+        return ESP_FAIL;
+    }
     charge_limit_pair_t target = {
         .ac_percent = (uint8_t)new_ac,
         .dc_percent = (uint8_t)new_dc,
@@ -1526,8 +1539,12 @@ char *config_server_get_status_json(bool remove_sensitive_info)
 
 	// CAN-derived power state (0x038 power status, 0x00C03503 on Ioniq 6);
 	// shown by the web UI in place of the car-on sense voltage on boards
-	// without the sense pin.
-	cJSON_AddStringToObject(root, "can_ready_state", car_power_state_name(egmp_car_power_state()));
+	// without the sense pin. The numeric code lets the page gate the charge
+	// limit controls on the car sleeping; the name is for display.
+	const int car_power_state = egmp_car_power_state();
+
+	cJSON_AddStringToObject(root, "can_ready_state", car_power_state_name(car_power_state));
+	cJSON_AddNumberToObject(root, "car_power_state", car_power_state);
 
 	egmp_car_power_t car_power;
 
@@ -2394,23 +2411,6 @@ static const httpd_uri_t car_settings_set_uri = {
     .user_ctx  = NULL
 };
 
-// Parse a charge-limit config value (string or number) into out, defaulting to
-// 100% when the key is missing and clamping out-of-range values.
-static void parse_charge_limit_config_percent(cJSON *root, const char *key, char *out, size_t out_size)
-{
-	cJSON *item = cJSON_GetObjectItem(root, key);
-	if (cJSON_IsNumber(item)) {
-		snprintf(out, out_size, "%d", item->valueint);
-	} else if (cJSON_IsString(item) && item->valuestring) {
-		strlcpy(out, item->valuestring, out_size);
-	} else {
-		strlcpy(out, "100", out_size);
-	}
-	if (atoi(out) < CHARGE_LIMIT_MIN || atoi(out) > CHARGE_LIMIT_MAX) {
-		strlcpy(out, "100", out_size);
-	}
-}
-
 static void config_server_load_cfg(char *cfg)
 {
 	cJSON * root, *key = 0;
@@ -3024,16 +3024,11 @@ static void config_server_load_cfg(char *cfg)
 	ESP_LOGI(TAG, "device_config.webhook_en: %s", device_config.webhook_en);
 	//*****
 
-	//*****
-	// charge limits: new keys, default to 100% if missing (backwards compat)
-	parse_charge_limit_config_percent(root, "charge_ac_limit", device_config.charge_ac_limit, sizeof(device_config.charge_ac_limit));
+	// The charge limits are not read from the posted config: the Apply button
+	// persists them through config_server_set_charge_*_limit() when the change
+	// is actually delivered, so a plain Save leaves them alone.
 	ESP_LOGI(TAG, "device_config.charge_ac_limit: %s", device_config.charge_ac_limit);
-	//*****
-
-	//*****
-	parse_charge_limit_config_percent(root, "charge_dc_limit", device_config.charge_dc_limit, sizeof(device_config.charge_dc_limit));
 	ESP_LOGI(TAG, "device_config.charge_dc_limit: %s", device_config.charge_dc_limit);
-	//*****
 
 	cJSON_Delete(root);
 	return;
