@@ -2,19 +2,316 @@
 """
 Lightweight, dependency-free HTML/CSS/JS minifier for WiCAN firmware web assets.
 Reduces raw HTML/CSS/JS size to optimize firmware binary flash usage.
+
+Before minifying, C-style conditional blocks are resolved so one source page can
+serve every board variant:
+
+    #if CAN_BUS_COUNT > 1
+    ...multi-bus markup...
+    #endif
+
+Supported directives: #if, #ifdef, #ifndef, #elif, #else, #endif. Expressions
+accept integer macros (passed as -DNAME=VALUE), defined(NAME), parentheses, and
+the usual C operators: && || ! == != < <= > >= + - * / %.
+
+Usage:
+    python tools/minify_html.py [-DNAME=VALUE ...] [src] [dst]
 """
 
-import sys
+import argparse
 import os
 import re
+import sys
 
-def minify_html(src_path, dst_path):
+
+class PreprocessError(ValueError):
+    """Raised for malformed expressions or unbalanced conditionals."""
+
+
+_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+_TOKEN_RE = re.compile(
+    r"(?P<number>0[xX][0-9a-fA-F]+|\d+)"
+    r"|(?P<ident>[A-Za-z_][A-Za-z0-9_]*)"
+    r"|(?P<op>&&|\|\||==|!=|<=|>=|[()!<>+\-*/%])"
+)
+_DIRECTIVE_RE = re.compile(r"#\s*([A-Za-z_][A-Za-z0-9_]*)(.*)\Z", re.DOTALL)
+_CONDITIONAL_DIRECTIVES = {"if", "ifdef", "ifndef", "elif", "else", "endif"}
+
+
+def _strip_expression_comments(expression):
+    expression = re.sub(r"/\*.*?\*/", " ", expression, flags=re.DOTALL)
+    return re.sub(r"//.*", "", expression)
+
+
+def _tokenize(expression):
+    tokens = []
+    pos = 0
+    while pos < len(expression):
+        if expression[pos].isspace():
+            pos += 1
+            continue
+        match = _TOKEN_RE.match(expression, pos)
+        if not match:
+            raise PreprocessError(
+                f"unexpected character {expression[pos]!r} in expression {expression!r}"
+            )
+        tokens.append((match.lastgroup, match.group(match.lastgroup)))
+        pos = match.end()
+    return tokens
+
+
+class _ExpressionParser:
+    """Recursive-descent evaluator for the subset of C used by #if."""
+
+    def __init__(self, expression, defines):
+        self.expression = expression
+        self.tokens = _tokenize(expression)
+        self.pos = 0
+        self.defines = defines
+
+    def parse(self):
+        value = self._logical_or()
+        if self.pos != len(self.tokens):
+            raise PreprocessError(
+                f"unexpected token {self.tokens[self.pos][1]!r} "
+                f"in expression {self.expression!r}"
+            )
+        return value
+
+    def _peek(self):
+        if self.pos < len(self.tokens):
+            return self.tokens[self.pos]
+        return None, None
+
+    def _take(self):
+        token = self.tokens[self.pos]
+        self.pos += 1
+        return token
+
+    def _accept(self, text):
+        if self._peek()[1] == text:
+            self.pos += 1
+            return True
+        return False
+
+    def _expect(self, text):
+        if not self._accept(text):
+            raise PreprocessError(
+                f"expected {text!r} in expression {self.expression!r}"
+            )
+
+    def _logical_or(self):
+        value = self._logical_and()
+        while self._accept("||"):
+            rhs = self._logical_and()
+            value = int(bool(value) or bool(rhs))
+        return value
+
+    def _logical_and(self):
+        value = self._equality()
+        while self._accept("&&"):
+            rhs = self._equality()
+            value = int(bool(value) and bool(rhs))
+        return value
+
+    def _equality(self):
+        value = self._relational()
+        while True:
+            if self._accept("=="):
+                value = int(value == self._relational())
+            elif self._accept("!="):
+                value = int(value != self._relational())
+            else:
+                return value
+
+    def _relational(self):
+        value = self._additive()
+        while True:
+            if self._accept("<="):
+                value = int(value <= self._additive())
+            elif self._accept(">="):
+                value = int(value >= self._additive())
+            elif self._accept("<"):
+                value = int(value < self._additive())
+            elif self._accept(">"):
+                value = int(value > self._additive())
+            else:
+                return value
+
+    def _additive(self):
+        value = self._multiplicative()
+        while True:
+            if self._accept("+"):
+                value += self._multiplicative()
+            elif self._accept("-"):
+                value -= self._multiplicative()
+            else:
+                return value
+
+    def _multiplicative(self):
+        value = self._unary()
+        while True:
+            if self._accept("*"):
+                value *= self._unary()
+            elif self._accept("/"):
+                divisor = self._unary()
+                if divisor == 0:
+                    raise PreprocessError(
+                        f"division by zero in expression {self.expression!r}"
+                    )
+                value = int(value / divisor)
+            elif self._accept("%"):
+                divisor = self._unary()
+                if divisor == 0:
+                    raise PreprocessError(
+                        f"division by zero in expression {self.expression!r}"
+                    )
+                value = value - int(value / divisor) * divisor
+            else:
+                return value
+
+    def _unary(self):
+        if self._accept("!"):
+            return int(not self._unary())
+        if self._accept("-"):
+            return -self._unary()
+        if self._accept("+"):
+            return self._unary()
+        if self._peek()[1] == "defined":
+            self._take()
+            if self._accept("("):
+                name = self._expect_name()
+                self._expect(")")
+            else:
+                name = self._expect_name()
+            return int(name in self.defines)
+        return self._primary()
+
+    def _expect_name(self):
+        kind, name = self._peek()
+        if kind != "ident":
+            raise PreprocessError(
+                f"expected a macro name in expression {self.expression!r}"
+            )
+        self._take()
+        return name
+
+    def _primary(self):
+        kind, text = self._peek()
+        if kind == "number":
+            self._take()
+            return int(text, 0)
+        if kind == "ident":
+            self._take()
+            return self.defines.get(text, 0)
+        if self._accept("("):
+            value = self._logical_or()
+            self._expect(")")
+            return value
+        raise PreprocessError(
+            "unexpected end of expression"
+            if text is None
+            else f"unexpected token {text!r} in expression {self.expression!r}"
+        )
+
+
+def evaluate_expression(expression, defines):
+    expression = _strip_expression_comments(expression).strip()
+    if not expression:
+        raise PreprocessError("empty conditional expression")
+    return _ExpressionParser(expression, defines).parse()
+
+
+def preprocess_html(content, defines=None, src_path="<input>"):
+    """Resolve #if/#elif/#else/#endif blocks, dropping inactive lines."""
+    defines = dict(defines or {})
+    output = []
+    # Each entry: [parent_active, branch_taken, active, saw_else, opening_line]
+    stack = []
+
+    def is_active():
+        return not stack or stack[-1][2]
+
+    def fail(lineno, message):
+        raise PreprocessError(f"{src_path}:{lineno}: {message}")
+
+    def evaluate_at(lineno, expression):
+        try:
+            return bool(evaluate_expression(expression, defines))
+        except PreprocessError as exc:
+            fail(lineno, str(exc))
+
+    for lineno, line in enumerate(content.splitlines(keepends=True), 1):
+        text = line.strip()
+        match = _DIRECTIVE_RE.fullmatch(text) if text.startswith("#") else None
+        if not match or match.group(1) not in _CONDITIONAL_DIRECTIVES:
+            if is_active():
+                output.append(line)
+            continue
+
+        directive = match.group(1)
+        argument = match.group(2).strip()
+
+        if directive in ("if", "ifdef", "ifndef"):
+            parent_active = is_active()
+            if directive == "if":
+                if not argument:
+                    fail(lineno, "missing expression after #if")
+                condition = (
+                    evaluate_at(lineno, argument) if parent_active else False
+                )
+            else:
+                if not _IDENT_RE.fullmatch(argument):
+                    fail(lineno, f"expected a macro name after #{directive}")
+                is_defined = argument in defines
+                condition = is_defined if directive == "ifdef" else not is_defined
+                condition = condition and parent_active
+            stack.append([parent_active, condition, condition, False, lineno])
+
+        elif directive == "elif":
+            if not stack:
+                fail(lineno, "#elif without #if")
+            entry = stack[-1]
+            if entry[3]:
+                fail(lineno, "#elif after #else")
+            if not argument:
+                fail(lineno, "missing expression after #elif")
+            condition = False
+            if entry[0] and not entry[1]:
+                condition = evaluate_at(lineno, argument)
+            entry[2] = entry[0] and not entry[1] and condition
+            entry[1] = entry[1] or condition
+
+        elif directive == "else":
+            if not stack:
+                fail(lineno, "#else without #if")
+            entry = stack[-1]
+            if entry[3]:
+                fail(lineno, "duplicate #else")
+            entry[2] = entry[0] and not entry[1]
+            entry[1] = True
+            entry[3] = True
+
+        else:  # endif
+            if not stack:
+                fail(lineno, "#endif without #if")
+            stack.pop()
+
+    if stack:
+        fail(stack[-1][4], "unterminated #if")
+    return "".join(output)
+
+
+def minify_html(src_path, dst_path, defines=None):
     if not os.path.exists(src_path):
         print(f"Error: Source file {src_path} not found.")
         sys.exit(1)
 
     with open(src_path, "r", encoding="utf-8") as f:
         content = f.read()
+
+    # 0. Resolve board-specific #if blocks before touching the markup
+    content = preprocess_html(content, defines, src_path)
 
     # 1. Remove HTML comments
     content = re.sub(r'<!--(?!\[if).*?-->', '', content, flags=re.DOTALL)
@@ -60,7 +357,50 @@ def minify_html(src_path, dst_path):
     pct = (saved / orig_sz) * 100 if orig_sz > 0 else 0
     print(f"Minified {src_path} -> {dst_path}: {orig_sz:,} B -> {min_sz:,} B (Saved {saved:,} B / {saved/1024:.1f} KB, -{pct:.1f}%)")
 
+
+def _parse_define(value):
+    name, separator, raw_value = value.partition("=")
+    name = name.strip()
+    if not _IDENT_RE.fullmatch(name):
+        raise argparse.ArgumentTypeError(f"invalid macro name {name!r}")
+    if not separator or not raw_value.strip():
+        return name, 1
+    try:
+        return name, int(raw_value, 0)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"invalid integer for {name}: {raw_value!r}"
+        ) from exc
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Resolve #if blocks and minify the WiCAN web UI."
+    )
+    parser.add_argument(
+        "-D",
+        "--define",
+        action="append",
+        default=[],
+        type=_parse_define,
+        metavar="NAME[=VALUE]",
+        help="define a macro for #if (default value: 1); repeatable",
+    )
+    parser.add_argument(
+        "src", nargs="?", default="main/homepage_full.html", help="input HTML"
+    )
+    parser.add_argument(
+        "dst", nargs="?", default="main/homepage.html", help="output HTML"
+    )
+    args = parser.parse_args(argv)
+
+    try:
+        minify_html(args.src, args.dst, dict(args.define))
+    except PreprocessError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
 if __name__ == "__main__":
-    src = sys.argv[1] if len(sys.argv) > 1 else "main/homepage_full.html"
-    dst = sys.argv[2] if len(sys.argv) > 2 else "main/homepage.html"
-    minify_html(src, dst)
+    sys.exit(main())
