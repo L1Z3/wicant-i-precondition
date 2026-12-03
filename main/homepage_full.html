@@ -196,6 +196,52 @@
             border-bottom: 1px solid var(--gray-200);
         }
 
+        /* Car settings sit in their own card so they read as a separate menu
+           from the button configuration above, and more rows can be added
+           without crowding the button table. */
+        .car-settings-card {
+            margin-top: 1.5rem;
+            padding: 1rem 1.5rem;
+            background-color: var(--gray-100);
+            border: 1px solid var(--gray-300);
+            border-radius: 8px;
+        }
+
+        .car-settings-card .card-title {
+            font-size: 1.15rem;
+            font-weight: 600;
+            color: var(--primary-color);
+            margin: 0 0 0.5rem;
+        }
+
+        /* The card is narrower than the tab, so the label column shrinks and
+           the slider keeps the remaining width instead of squeezing the value
+           text onto several lines. */
+        .car-settings-card .form-table td:first-child {
+            white-space: nowrap;
+        }
+
+        .car-settings-card .form-table td:last-child {
+            width: 100%;
+        }
+
+        .car-settings-card .slider-container input[type="range"] {
+            flex: 1 1 auto;
+            width: auto;
+            min-width: 0;
+        }
+
+        .car-settings-card .slider-container span {
+            flex: 0 0 auto;
+            white-space: nowrap;
+        }
+
+        .car-settings-card .card-actions {
+            display: flex;
+            gap: 0.75rem;
+            flex-wrap: wrap;
+        }
+
         #table2 {
             width: 100%;
             border-collapse: separate;
@@ -1481,46 +1527,6 @@
                             onclick="showTrackPopup()" value="Show Popup" />
                     </td>
                 </tr>
-                <tr>
-                    <td colspan="2"><div class="section-title" style="margin-top:1rem; margin-bottom:0.5rem;">Charge Limits</div></td>
-                </tr>
-                <tr>
-                    <td>AC Charge Limit:</td>
-                    <td class="slider-container">
-                        <input type="range"
-                               id="charge_ac_limit"
-                               name="charge_ac_limit"
-                               value="100"
-                               min="50"
-                               max="100"
-                               step="10"
-                               oninput="onChargeAcInput(this.value)">
-                        <span id="charge_ac_value">Reading from car...</span>%
-                    </td>
-                </tr>
-                <tr>
-                    <td>DC Charge Limit:</td>
-                    <td class="slider-container">
-                        <input type="range"
-                               id="charge_dc_limit"
-                               name="charge_dc_limit"
-                               value="100"
-                               min="50"
-                               max="100"
-                               step="10"
-                               oninput="onChargeDcInput(this.value)">
-                        <span id="charge_dc_value">Reading from car...</span>%
-                    </td>
-                </tr>
-                <tr>
-                    <td></td>
-                    <td><input id="charge_apply_button" type="button" onclick="applyChargeLimit()" value="Apply Limits (no reboot)" />
-                        <input id="charge_refresh_button" type="button" onclick="refreshChargeLimit()" value="Refresh from Car" /></td>
-                </tr>
-                <tr id="charge_asleep_row" style="display:none">
-                    <td></td>
-                    <td><span style="color:#991b1b; font-size:0.9rem;">Car is asleep: charge limits cannot be sent until it wakes. The controls unlock automatically once it does.</span></td>
-                </tr>
                 <tr class="can1_row" style="display:none">
                     <td>CAN Connection Mode:</td>
                     <td>
@@ -1531,6 +1537,50 @@
                     </td>
                 </tr>
             </table>
+
+            <div class="car-settings-card">
+                <div class="card-title">Car Settings</div>
+                <table class="form-table">
+                    <tr>
+                        <td>AC Charge Limit:</td>
+                        <td class="slider-container">
+                            <input type="range"
+                                   id="charge_ac_limit"
+                                   name="charge_ac_limit"
+                                   value="100"
+                                   min="50"
+                                   max="100"
+                                   step="10"
+                                   oninput="onChargeAcInput(this.value)">
+                            <span id="charge_ac_value">Reading from car...</span>%
+                        </td>
+                    </tr>
+                    <tr>
+                        <td>DC Charge Limit:</td>
+                        <td class="slider-container">
+                            <input type="range"
+                                   id="charge_dc_limit"
+                                   name="charge_dc_limit"
+                                   value="100"
+                                   min="50"
+                                   max="100"
+                                   step="10"
+                                   oninput="onChargeDcInput(this.value)">
+                            <span id="charge_dc_value">Reading from car...</span>%
+                        </td>
+                    </tr>
+                    <tr>
+                        <td colspan="2"><div class="card-actions">
+                            <input id="charge_apply_button" type="button" onclick="applyChargeLimit()" value="Apply Limits (no reboot)" />
+                            <input id="charge_refresh_button" type="button" onclick="refreshChargeLimit()" value="Refresh from Car" />
+                        </div></td>
+                    </tr>
+                    <tr id="charge_asleep_row" style="display:none">
+                        <td></td>
+                        <td><span style="color:#991b1b; font-size:0.9rem;">Car is asleep: charge limits cannot be sent until it wakes. The controls unlock automatically once it does.</span></td>
+                    </tr>
+                </table>
+            </div>
         </div>
 
         <input id="submit_button" name="submit_button" type="button" onclick="postConfig()" value="Submit Changes" disabled />
