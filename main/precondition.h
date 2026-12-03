@@ -67,6 +67,18 @@ typedef struct {
 
 bool egmp_get_dc_charging_power(egmp_dc_charging_power_t *out);
 
+// Battery heater power, from 0x25D (Charge_Limit_DC_Status_25D) byte 2 (D3) at
+// 0.1 kW per count. The Ioniq 6 CCU-hub remap 0x09425A03 carries the same
+// payload. Measured 0x00 in every non-preconditioning capture and 0x32-0x35
+// (5.0-5.3 kW) while 0x2AD byte 1 reads 0x15, so a zero here is a valid reading
+// outside an active session rather than a missing frame.
+typedef struct {
+    uint16_t deci_kw;       // 0.1 kW per count
+    int64_t updated_at_us;
+} egmp_battery_heater_t;
+
+bool egmp_get_battery_heater_power(egmp_battery_heater_t *out);
+
 // E-GMP model identified from the precondition status frame. The web UI's
 // button filter uses it when the vehicle setting is "auto"; an Ioniq 6 also gets
 // a longer start timeout and its own popup fallback media type.

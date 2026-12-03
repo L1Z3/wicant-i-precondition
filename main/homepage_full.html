@@ -608,6 +608,16 @@
                     <td>DC Charging Power:</td>
                     <td><div id="dc_charging_power_status">Waiting for CAN data&nbsp;</div></td>
                 </tr>
+                <!-- NOTE 2026-12-02: battery_heater_kw is 0x25D byte 2 at 0.1 kW
+                     per count (Battery_Heater_Power in ioniq5-2022.dbc). It reads
+                     0x00 outside preconditioning and ~0x32-0x35 (5.0-5.3 kW) only
+                     while 0x2AD byte 1 reads 0x15, so 0.0 kW is a valid value
+                     rather than a missing frame.
+                     -->
+                <tr>
+                    <td>Battery Heater Power:</td>
+                    <td><div id="battery_heater_status">Waiting for CAN data&nbsp;</div></td>
+                </tr>
                 <tr>
                     <td>Preconditioning Requested:</td>
                     <td><div id="precondition_requested_status">Loading...&nbsp;</div></td>
@@ -2781,6 +2791,11 @@ function loadAutoTable(jsonData) {
 				document.getElementById("dc_charging_power_status").textContent = `${obj.dc_charging_power_kw} kW; (${formatAge(obj.dc_charging_power_age_ms)} ago)`;
 			} else {
 				document.getElementById("dc_charging_power_status").textContent = "Waiting for CAN data";
+			}
+			if (obj.battery_heater_valid) {
+				document.getElementById("battery_heater_status").textContent = `${Number(obj.battery_heater_kw).toFixed(1)} kW; (${formatAge(obj.battery_heater_age_ms)} ago)`;
+			} else {
+				document.getElementById("battery_heater_status").textContent = "Waiting for CAN data";
 			}
 			document.getElementById("precondition_requested_status").textContent = obj.precondition_requested ? "Yes" : "No";
 			document.getElementById("precondition_active_status").textContent = obj.precondition_starting ? "Starting" : (obj.precondition_active ? "Yes" : "No");

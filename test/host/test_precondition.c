@@ -1208,6 +1208,18 @@ static void run_conditioning_mode_check(void) {
     ioniq6_frame[5] = 0x40;
     rx_frame(0x09425A03U, ioniq6_frame, CAN_BUS_0);
     CHECK(platform.conditioning_mode == CONDITIONING_MODE_DISABLED);
+    // D3 of the same frame is the battery heater power, 0.1 kW per count; the
+    // Ioniq 6 remap carries it too.
+    uint8_t heater_frame[8] = {0};
+    heater_frame[2] = 0x35;
+    heater_frame[5] = 0x80;
+    rx_frame(0x25D, heater_frame, CAN_BUS_0);
+    egmp_battery_heater_t heater;
+    CHECK(egmp_get_battery_heater_power(&heater));
+    CHECK(heater.deci_kw == 0x35);
+    rx_frame(0x09425A03U, heater_frame, CAN_BUS_0);
+    CHECK(egmp_get_battery_heater_power(&heater));
+    CHECK(heater.deci_kw == 0x35);
     platform.conditioning_mode = CONDITIONING_MODE_UNKNOWN;  // back to the unknown case
 
     // Unknown means "not confirmed enabled": the enable burst goes out first,

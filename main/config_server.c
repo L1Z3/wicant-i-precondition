@@ -1329,6 +1329,24 @@ char *config_server_get_status_json(bool remove_sensitive_info)
         cJSON_AddBoolToObject(root, "dc_charging_power_valid", false);
 	}
 
+	// 0x25D byte 2, 0.1 kW per count: battery heater power. Zero is a valid
+	// reading outside an active session, so this needs no staleness gate.
+	egmp_battery_heater_t battery_heater;
+
+	if (egmp_get_battery_heater_power(&battery_heater)) {
+        int64_t age_us = esp_timer_get_time() - battery_heater.updated_at_us;
+
+        cJSON_AddBoolToObject(root, "battery_heater_valid", true);
+        cJSON_AddNumberToObject(root, "battery_heater_kw", battery_heater.deci_kw / 10.0);
+        cJSON_AddNumberToObject(
+            root,
+            "battery_heater_age_ms",
+            age_us >= 0 ? age_us / 1000 : 0
+        );
+	} else {
+        cJSON_AddBoolToObject(root, "battery_heater_valid", false);
+	}
+
 	precondition_state_t pstate;
 	if (precondition_get_state(&pstate)) {
         cJSON_AddBoolToObject(root, "precondition_requested", pstate.requested);

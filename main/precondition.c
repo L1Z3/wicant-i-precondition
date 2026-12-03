@@ -240,6 +240,10 @@ static bool is_utility_request(const twai_message_t *frame) {
 #define IS_CONDITIONING_MODE_FRAME(frame_id) \
     ((frame_id) == CONDITIONING_MODE_FRAME_ID || (frame_id) == CONDITIONING_MODE_FRAME_ID_IONIQ6)
 
+// Battery heater power, 0x25D D3 (and the Ioniq 6 0x09425A03 remap) at 0.1 kW
+// per count: 0x00 outside preconditioning, ~0x32-0x35 while 0x2AD reads 0x15.
+#define BATTERY_HEATER_POWER_INDEX 2U
+
 // Charging power: 0x3B7 (OBC_02_200ms_2) byte 3, 0.1 kW per count. Measured, not
 // a negotiated limit: 0x60 = 9.6 kW, 0x5F = 9.5 kW and 0x0E = 1.4 kW across
 // three captures whose real draw differs by 6.9x, and it ramps 0 -> 95 over ~14 s
@@ -536,6 +540,7 @@ static QueueHandle_t battery_temperature_queue = NULL;
 static QueueHandle_t battery_soc_queue = NULL;
 static QueueHandle_t ac_charging_power_queue = NULL;
 static QueueHandle_t dc_charging_power_queue = NULL;
+static QueueHandle_t battery_heater_queue = NULL;
 static QueueHandle_t car_model_queue = NULL;
 static QueueHandle_t car_power_queue = NULL;
 static QueueHandle_t precondition_state_queue = NULL;
@@ -1763,6 +1768,13 @@ static void precondition_global_rx(sm_t *sm, const twai_message_t *to_push, can_
             PRECONDITION_BLOCK_CONDITIONING_MODE_OFF,
             platform.conditioning_mode == CONDITIONING_MODE_DISABLED
         );
+
+        egmp_battery_heater_t battery_heater = {
+            .deci_kw = to_push->data[BATTERY_HEATER_POWER_INDEX],
+            .updated_at_us = sm_now(sm),
+        };
+
+        xQueueOverwrite(battery_heater_queue, &battery_heater);
     }
 
     if (IS_AC_CHARGING_POWER_FRAME(to_push->identifier)
@@ -1884,6 +1896,8 @@ void precondition_init(void) {
     configASSERT(ac_charging_power_queue != NULL);
     dc_charging_power_queue = xQueueCreate(1, sizeof(egmp_dc_charging_power_t));
     configASSERT(dc_charging_power_queue != NULL);
+    battery_heater_queue = xQueueCreate(1, sizeof(egmp_battery_heater_t));
+    configASSERT(battery_heater_queue != NULL);
     car_model_queue = xQueueCreate(1, sizeof(egmp_car_model_t));
     configASSERT(car_model_queue != NULL);
     car_power_queue = xQueueCreate(1, sizeof(egmp_car_power_t));
@@ -1945,6 +1959,14 @@ bool egmp_get_dc_charging_power(egmp_dc_charging_power_t *out) {
     }
 
     return xQueuePeek(dc_charging_power_queue, out, 0) == pdTRUE;
+}
+
+bool egmp_get_battery_heater_power(egmp_battery_heater_t *out) {
+    if (out == NULL || battery_heater_queue == NULL) {
+        return false;
+    }
+
+    return xQueuePeek(battery_heater_queue, out, 0) == pdTRUE;
 }
 
 bool egmp_get_car_power(egmp_car_power_t *out) {
