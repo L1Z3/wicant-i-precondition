@@ -173,15 +173,10 @@ static bool is_utility_request(const twai_message_t *frame) {
 #define POWER_STATUS_MASK 0x0FU
 #define POWER_STATUS_READY(power_status_byte) \
     (((power_status_byte) & POWER_STATUS_MASK) == 0x04U)
-// Byte 1 disambiguates the low nibble's 0x06, which is either "charging/plugged
-// in" or "remotely woken up": 0x8D means the charge cable is connected (whether
-// charging or not), 0xAB is the 1-6 frame VCU boot/wake transient after a
-// remote wake. The 0x06 nibble alone cannot tell those apart.
+// Byte 0's low nibble 0x06 means "plugged in or remotely woken up", and byte 1
+// does not cleanly separate those two cases. Dropped as a result.
 #define POWER_STATUS_CHARGING_OR_WAKE(power_status_byte) \
     (((power_status_byte) & POWER_STATUS_MASK) == 0x06U)
-#define POWER_STATUS_BYTE1_PLUGGED_IN 0x8DU
-#define POWER_STATUS_PLUGGED_IN(power_status_byte1) \
-    ((power_status_byte1) == POWER_STATUS_BYTE1_PLUGGED_IN)
 
 #define PRECONDITION_DEBOUNCE_US 1000000U  // 1 second
 #define PRECONDITION_LONG_PRESS_US 1000000U  // short/long press threshold: 1 second
@@ -245,13 +240,62 @@ static bool is_utility_request(const twai_message_t *frame) {
 #define IS_CONDITIONING_MODE_FRAME(frame_id) \
     ((frame_id) == CONDITIONING_MODE_FRAME_ID || (frame_id) == CONDITIONING_MODE_FRAME_ID_IONIQ6)
 
-// Charging power: byte 6 is kW on 0x30E (Ioniq 5/EV6). The Ioniq 6 uses the
-// CCU-hub remap 0x0C030A04 (family base 0x30A, index 4), seen in its captures
-// and defined in gv60-2024.dbc; ioniq6-2024.dbc does not list the frame.
-#define CHARGING_POWER_INDEX 6U
-#define CHARGING_POWER_DATA_LENGTH 7U
-#define IS_CHARGING_POWER_FRAME(frame_id) \
+// Charging power: 0x3B7 (OBC_02_200ms_2) byte 3, 0.1 kW per count. Measured, not
+// a negotiated limit: 0x60 = 9.6 kW, 0x5F = 9.5 kW and 0x0E = 1.4 kW across
+// three captures whose real draw differs by 6.9x, and it ramps 0 -> 95 over ~14 s
+// at session start. On the Ioniq 6 CCU hub the frame is re-addressed to the
+// 29-bit 0x0EC3B502 (family base 0x3B5, index 2); same payload.
+#define AC_CHARGING_POWER_INDEX 3U
+#define AC_CHARGING_POWER_DATA_LENGTH 4U  // index 3 + 1
+#define IS_AC_CHARGING_POWER_FRAME(frame_id) \
+    ((frame_id) == 0x3B7U || (frame_id) == 0x0EC3B502U)
+
+// DC charging power: 0x30E (VCMS_02_100ms_4) byte 6, 1 kW per count. A separate
+// field from the measured AC power above. The Ioniq 6 / GV60 CCU hub remaps it
+// to 0x0C030A04 (family base 0x30A, index 4); same payload.
+#define DC_CHARGING_POWER_INDEX 6U
+#define DC_CHARGING_POWER_DATA_LENGTH 7U  // index 6 + 1
+#define IS_DC_CHARGING_POWER_FRAME(frame_id) \
     ((frame_id) == 0x30EU || (frame_id) == 0x0C030A04U)
+
+// Is a charge-power sample fresh? A clock reading older than the sample means
+// the clock was reset (or the sample predates the caller's epoch), which is
+// treated as stale.
+static bool power_sample_is_live(int64_t updated_at_us, int64_t now_us) {
+    int64_t age_us = now_us - updated_at_us;
+
+    return age_us >= 0 && age_us <= CHARGING_POWER_STALE_US;
+}
+
+// Is either charge-power source reporting right now? AC (0x3B7) and DC (0x30E)
+// are independent frames sent by different modules, so either one being fresh
+// means power is flowing; a car that only ever sends one of them still reads as
+// charging.
+static bool charging_power_is_live(int64_t now_us) {
+    egmp_ac_charging_power_t ac_power;
+    egmp_dc_charging_power_t dc_power;
+
+    if (egmp_get_ac_charging_power(&ac_power)
+            && power_sample_is_live(ac_power.updated_at_us, now_us)) {
+        return true;
+    }
+
+    if (egmp_get_dc_charging_power(&dc_power)
+            && power_sample_is_live(dc_power.updated_at_us, now_us)) {
+        return true;
+    }
+
+    return false;
+}
+
+// A charging session is 0x038 byte 0's 0x06 with the OBC reporting a charge
+// power. Byte 1 is not consulted: its 0x8D/0xAB split does not separate a
+// session from a remote wake, because 0x8D also occurs at 0 kW and 0xAB covers
+// both the boot/wake transient and a 120 V Level 1 charge.
+static bool charging_session_active(uint16_t power_status, int64_t now_us) {
+    return POWER_STATUS_CHARGING_OR_WAKE(power_status)
+           && charging_power_is_live(now_us);
+}
 
 #define CAR_BUS CAN_BUS_0
 #if CAN_BUS_COUNT > 1
@@ -277,7 +321,7 @@ static int64_t ts_elapsed(int64_t now, int64_t old) {
 // frames) this is the default; if it latches mid-countdown the display jumps up.
 static int64_t started_timeout_us(void) {
     egmp_car_model_t model;
-    if (precondition_get_car_model(&model) && model == EGMP_CAR_IONIQ6) {
+    if (egmp_get_car_model(&model) && model == EGMP_CAR_IONIQ6) {
         return PRECONDITION_STARTED_TIMEOUT_IONIQ6_US;
     }
     return PRECONDITION_STARTED_TIMEOUT_US;
@@ -450,6 +494,12 @@ static struct {
     // readers; relaxed accesses suffice because this value does not signal that
     // other shared data is ready to read.
     _Atomic ready_status_t ready_status;
+    // raw bytes behind ready_status, kept for egmp_car_power_state() and
+    // car_in_ready_or_above(): byte 0's low nibble in the low byte, byte 1 in
+    // the high byte. Packed so a reader cannot mix bytes from two frames;
+    // power_status_valid latches on the first frame that has byte 0.
+    _Atomic uint16_t power_status;
+    _Atomic bool power_status_valid;
     bool car_in_utility;
     // most recent battery conditioning mode reported by the car
     conditioning_mode_t conditioning_mode;
@@ -484,7 +534,8 @@ static struct {
 
 static QueueHandle_t battery_temperature_queue = NULL;
 static QueueHandle_t battery_soc_queue = NULL;
-static QueueHandle_t charging_power_queue = NULL;
+static QueueHandle_t ac_charging_power_queue = NULL;
+static QueueHandle_t dc_charging_power_queue = NULL;
 static QueueHandle_t car_model_queue = NULL;
 static QueueHandle_t car_power_queue = NULL;
 static QueueHandle_t precondition_state_queue = NULL;
@@ -601,8 +652,8 @@ static void show_once_blocker_notice(precondition_blockers_t blocker) {
     }
 
     if (blocker == PRECONDITION_BLOCK_BATTERY_LOW_SOC) {
-        precondition_soc_t soc;
-        if (precondition_get_battery_soc(&soc)) {
+        egmp_soc_t soc;
+        if (egmp_get_battery_soc(&soc)) {
             snprintf(message, sizeof(message),
                      "Once: SoC too low: %u%s%% < %u%%",
                      soc.raw / 2U, soc.raw % 2U ? ".5" : "",
@@ -617,11 +668,11 @@ static void show_once_blocker_notice(precondition_blockers_t blocker) {
     }
 
     if (blocker == PRECONDITION_BLOCK_BATTERY_WARM) {
-        precondition_temperature_t temperature;
+        egmp_temperature_t temperature;
         char current[TEMPERATURE_TEXT_SIZE];
         char target[TEMPERATURE_TEXT_SIZE];
         format_temperature(PRECONDITION_BATTERY_TEMPERATURE_CUTOFF_C, target);
-        if (precondition_get_battery_temperature(&temperature)) {
+        if (egmp_get_battery_temperature(&temperature)) {
             snprintf(message, sizeof(message),
                      "Once: temp too high: %s ≥ %s",
                      format_temperature(temperature.min_c, current), target);
@@ -650,12 +701,12 @@ static void show_repeating_utility_notice(void) {
 }
 
 static void show_repeating_maintaining_notice(void) {
-    precondition_temperature_t temperature;
+    egmp_temperature_t temperature;
     char message[64];
     char current[TEMPERATURE_TEXT_SIZE];
     char target[TEMPERATURE_TEXT_SIZE];
     format_temperature(PRECONDITION_BATTERY_TEMPERATURE_CUTOFF_C, target);
-    if (precondition_get_battery_temperature(&temperature)) {
+    if (egmp_get_battery_temperature(&temperature)) {
         snprintf(message, sizeof(message),
                  "%s: maintaining %s (%s now)",
                  precondition_mode_name(true), target,
@@ -677,9 +728,9 @@ static void show_request_started_notice(void) {
     precondition_blockers_t blocker = primary_precon_blocker();
     if (precon_config.mode == ONCE) {
         if (blocker == PRECONDITION_BLOCK_NONE) {
-            precondition_temperature_t temperature;
+            egmp_temperature_t temperature;
             char message[48];
-            if (precondition_get_battery_temperature(&temperature)) {
+            if (egmp_get_battery_temperature(&temperature)) {
                 char current[TEMPERATURE_TEXT_SIZE];
                 snprintf(message, sizeof(message),
                          "Once: starting (%s now)",
@@ -1066,16 +1117,16 @@ static bool abort_start_if_blocked(sm_t *sm) {
     }
 
     if (blocker == PRECONDITION_BLOCK_BATTERY_LOW_SOC) {
-        precondition_soc_t soc;
-        if (precondition_get_battery_soc(&soc)) {
+        egmp_soc_t soc;
+        if (egmp_get_battery_soc(&soc)) {
             ESP_LOGI(TAG, "Attempt blocked: HV battery SoC is %u.%u%%",
                      soc.raw / 2U, (soc.raw % 2U) * 5U);
         }
     } else if (blocker == PRECONDITION_BLOCK_UTILITY_MODE) {
         ESP_LOGI(TAG, "Attempt blocked: car is in utility mode");
     } else {
-        precondition_temperature_t temperature;
-        if (precondition_get_battery_temperature(&temperature)) {
+        egmp_temperature_t temperature;
+        if (egmp_get_battery_temperature(&temperature)) {
             ESP_LOGI(TAG, "Attempt blocked: battery minimum temperature is %d C", temperature.min_c);
         }
     }
@@ -1552,13 +1603,27 @@ static void precondition_global_rx(sm_t *sm, const twai_message_t *to_push, can_
     if (IS_POWER_STATUS_FRAME(to_push->identifier)
             && rx_bus == CAR_BUS
             && to_push->data_length_code >= 1U) {
-        // byte 1 carries the plug state; a frame too short to have it is not
-        // enough to decode, so leave the last published value alone.
+        // Keep the raw bytes too, for egmp_car_power_state() and
+        // car_in_ready_or_above(). A frame with only byte 0 still updates the
+        // state; byte 1 stays zero when the frame is too short to carry it.
+        uint16_t power_status = (uint16_t)(to_push->data[0] & POWER_STATUS_MASK);
         if (to_push->data_length_code >= 2U) {
-            precondition_power_t power = {
-                .plugged_in = POWER_STATUS_CHARGING_OR_WAKE(to_push->data[0])
-                              && POWER_STATUS_PLUGGED_IN(to_push->data[1]),
-                .updated_at_us = sm_now(sm),
+            power_status |= (uint16_t)to_push->data[1] << 8U;
+        }
+        atomic_store_explicit(
+            &platform.power_status, power_status, memory_order_relaxed
+        );
+        atomic_store_explicit(
+            &platform.power_status_valid, true, memory_order_release
+        );
+
+        // A charging session is byte 0's 0x06 plus a live AC charge-power
+        // sample (0x3B7 / 0x0EC3B502).
+        if (to_push->data_length_code >= 1U) {
+            int64_t now_us = sm_now(sm);
+            egmp_car_power_t power = {
+                .charging_session = charging_session_active(power_status, now_us),
+                .updated_at_us = now_us,
             };
             xQueueOverwrite(car_power_queue, &power);
         }
@@ -1650,7 +1715,7 @@ static void precondition_global_rx(sm_t *sm, const twai_message_t *to_push, can_
     if (IS_BATTERY_TEMPERATURE_FRAME(to_push->identifier)
             && rx_bus == CAR_BUS
             && to_push->data_length_code >= BATTERY_TEMPERATURE_DATA_LENGTH) {
-        precondition_temperature_t temperature = {
+        egmp_temperature_t temperature = {
             .min_c = to_push->data[BATTERY_TEMPERATURE_MIN_INDEX],
             .max_c = to_push->data[BATTERY_TEMPERATURE_MAX_INDEX],
             .updated_at_us = sm_now(sm),
@@ -1667,7 +1732,7 @@ static void precondition_global_rx(sm_t *sm, const twai_message_t *to_push, can_
     if (IS_BATTERY_SOC_FRAME(to_push->identifier)
             && rx_bus == CAR_BUS
             && to_push->data_length_code >= BATTERY_SOC_DATA_LENGTH) {
-        precondition_soc_t soc = {
+        egmp_soc_t soc = {
             .raw = to_push->data[BATTERY_SOC_INDEX],
             .updated_at_us = sm_now(sm),
         };
@@ -1700,15 +1765,26 @@ static void precondition_global_rx(sm_t *sm, const twai_message_t *to_push, can_
         );
     }
 
-    if (IS_CHARGING_POWER_FRAME(to_push->identifier)
+    if (IS_AC_CHARGING_POWER_FRAME(to_push->identifier)
             && rx_bus == CAR_BUS
-            && to_push->data_length_code >= CHARGING_POWER_DATA_LENGTH) {
-        precondition_charging_power_t charging_power = {
-            .kw = to_push->data[CHARGING_POWER_INDEX],
+            && to_push->data_length_code >= AC_CHARGING_POWER_DATA_LENGTH) {
+        egmp_ac_charging_power_t ac_charging_power = {
+            .deci_kw = to_push->data[AC_CHARGING_POWER_INDEX],
             .updated_at_us = sm_now(sm),
         };
 
-        xQueueOverwrite(charging_power_queue, &charging_power);
+        xQueueOverwrite(ac_charging_power_queue, &ac_charging_power);
+    }
+
+    if (IS_DC_CHARGING_POWER_FRAME(to_push->identifier)
+            && rx_bus == CAR_BUS
+            && to_push->data_length_code >= DC_CHARGING_POWER_DATA_LENGTH) {
+        egmp_dc_charging_power_t dc_charging_power = {
+            .kw = to_push->data[DC_CHARGING_POWER_INDEX],
+            .updated_at_us = sm_now(sm),
+        };
+
+        xQueueOverwrite(dc_charging_power_queue, &dc_charging_power);
     }
 
     int8_t precon_button_type = precon_config.button_type;
@@ -1800,15 +1876,17 @@ void precondition_init(void) {
         persistent_settings_init();
     }
 
-    battery_temperature_queue = xQueueCreate(1, sizeof(precondition_temperature_t));
+    battery_temperature_queue = xQueueCreate(1, sizeof(egmp_temperature_t));
     configASSERT(battery_temperature_queue != NULL);
-    battery_soc_queue = xQueueCreate(1, sizeof(precondition_soc_t));
+    battery_soc_queue = xQueueCreate(1, sizeof(egmp_soc_t));
     configASSERT(battery_soc_queue != NULL);
-    charging_power_queue = xQueueCreate(1, sizeof(precondition_charging_power_t));
-    configASSERT(charging_power_queue != NULL);
+    ac_charging_power_queue = xQueueCreate(1, sizeof(egmp_ac_charging_power_t));
+    configASSERT(ac_charging_power_queue != NULL);
+    dc_charging_power_queue = xQueueCreate(1, sizeof(egmp_dc_charging_power_t));
+    configASSERT(dc_charging_power_queue != NULL);
     car_model_queue = xQueueCreate(1, sizeof(egmp_car_model_t));
     configASSERT(car_model_queue != NULL);
-    car_power_queue = xQueueCreate(1, sizeof(precondition_power_t));
+    car_power_queue = xQueueCreate(1, sizeof(egmp_car_power_t));
     configASSERT(car_power_queue != NULL);
     precondition_state_queue = xQueueCreate(1, sizeof(precondition_state_t));
     configASSERT(precondition_state_queue != NULL);
@@ -1837,7 +1915,7 @@ fwd_result_t precondition_fwd_hook(twai_message_t *to_send, can_bus_t fwd_bus) {
     return sm_fwd(&precon_sm, to_send, fwd_bus);
 }
 
-bool precondition_get_battery_temperature(precondition_temperature_t *out) {
+bool egmp_get_battery_temperature(egmp_temperature_t *out) {
     if (out == NULL || battery_temperature_queue == NULL) {
         return false;
     }
@@ -1845,7 +1923,7 @@ bool precondition_get_battery_temperature(precondition_temperature_t *out) {
     return xQueuePeek(battery_temperature_queue, out, 0) == pdTRUE;
 }
 
-bool precondition_get_battery_soc(precondition_soc_t *out) {
+bool egmp_get_battery_soc(egmp_soc_t *out) {
     if (out == NULL || battery_soc_queue == NULL) {
         return false;
     }
@@ -1853,15 +1931,23 @@ bool precondition_get_battery_soc(precondition_soc_t *out) {
     return xQueuePeek(battery_soc_queue, out, 0) == pdTRUE;
 }
 
-bool precondition_get_charging_power(precondition_charging_power_t *out) {
-    if (out == NULL || charging_power_queue == NULL) {
+bool egmp_get_ac_charging_power(egmp_ac_charging_power_t *out) {
+    if (out == NULL || ac_charging_power_queue == NULL) {
         return false;
     }
 
-    return xQueuePeek(charging_power_queue, out, 0) == pdTRUE;
+    return xQueuePeek(ac_charging_power_queue, out, 0) == pdTRUE;
 }
 
-bool precondition_get_car_power(precondition_power_t *out) {
+bool egmp_get_dc_charging_power(egmp_dc_charging_power_t *out) {
+    if (out == NULL || dc_charging_power_queue == NULL) {
+        return false;
+    }
+
+    return xQueuePeek(dc_charging_power_queue, out, 0) == pdTRUE;
+}
+
+bool egmp_get_car_power(egmp_car_power_t *out) {
     if (out == NULL || car_power_queue == NULL) {
         return false;
     }
@@ -1869,7 +1955,7 @@ bool precondition_get_car_power(precondition_power_t *out) {
     return xQueuePeek(car_power_queue, out, 0) == pdTRUE;
 }
 
-bool precondition_get_car_model(egmp_car_model_t *out) {
+bool egmp_get_car_model(egmp_car_model_t *out) {
     if (out == NULL || car_model_queue == NULL) {
         return false;
     }
@@ -1880,4 +1966,54 @@ bool precondition_get_car_model(egmp_car_model_t *out) {
 bool car_in_ready(void) {
     return atomic_load_explicit(&platform.ready_status, memory_order_relaxed)
            == READY_STATUS_READY;
+}
+
+// Read the packed power-status bytes. The acquire pairs with the release store
+// in precondition_global_rx, so a reader that sees valid also sees the bytes it
+// was set with.
+static bool load_power_status(uint16_t *out) {
+    if (!atomic_load_explicit(&platform.power_status_valid, memory_order_acquire)) {
+        return false;
+    }
+
+    *out = atomic_load_explicit(&platform.power_status, memory_order_relaxed);
+    return true;
+}
+
+bool car_in_ready_or_above(void) {
+    uint16_t power_status;
+
+    if (!load_power_status(&power_status)) {
+        return false;
+    }
+
+    return (power_status & POWER_STATUS_MASK) >= 0x04U;
+}
+
+int egmp_car_power_state(void) {
+    uint16_t power_status;
+
+    if (!load_power_status(&power_status)) {
+        return CAR_POWER_STATE_UNKNOWN;
+    }
+
+    uint8_t state = (uint8_t)(power_status & POWER_STATUS_MASK);
+
+    switch (state) {
+    case 0x00U:
+        return CAR_POWER_STATE_OFF_ASLEEP;
+    case 0x01U:
+        return CAR_POWER_STATE_OFF_AWAKE;
+    case 0x02U:
+        return CAR_POWER_STATE_ON_NOT_READY;
+    case 0x04U:
+        return CAR_POWER_STATE_READY;
+    case 0x06U:
+        // 0x06 is "plugged in or remotely woken up". The OBC's charge power is
+        // what separates the two; byte 1 does not.
+        return charging_session_active(power_status, esp_timer_get_time())
+               ? CAR_POWER_STATE_CHARGING_SESSION : CAR_POWER_STATE_REMOTE_WAKE;
+    default:
+        return CAR_POWER_STATE_UNDOCUMENTED;
+    }
 }
