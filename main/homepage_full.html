@@ -472,6 +472,31 @@
                 border-radius: 4px;
             }
         }
+
+        dialog {
+            border: 1px solid var(--gray-300);
+            border-radius: 8px;
+            padding: 1.25rem 1.5rem;
+            max-width: 22rem;
+            box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);
+        }
+
+        dialog h3 {
+            margin: 0 0 0.5rem 0;
+            color: var(--primary-color);
+        }
+
+        .dialog-error {
+            color: #b00020;
+            min-height: 1.2em;
+            margin: 0.25rem 0 0.5rem 0;
+        }
+
+        .dialog-actions {
+            display: flex;
+            gap: 0.75rem;
+            justify-content: flex-end;
+        }
     </style>
 </head>
 
@@ -857,6 +882,41 @@
                         </div>
                         <div style="color: #78350f; font-size: 13px; line-height: 1.4;">
                             When BLE connects, WiFi AP is disabled. To restore WiFi AP: disconnect BLE and power cycle device.
+                        </div>
+                    </div>
+                </div>
+                <div class="divider"></div>
+                <div class="section-title">Remote Unlock</div>
+                <table class="form-table">
+                    <tr>
+                        <td>Unlock PIN:</td>
+                        <td><span id="pin_state">Checking...</span></td>
+                    </tr>
+                    <tr>
+                        <td>Current PIN:</td>
+                        <td><input type="password" id="pin_old" autocomplete="current-password" placeholder="letmeatem (default)" /></td>
+                    </tr>
+                    <tr>
+                        <td>New PIN:</td>
+                        <td><input type="password" id="pin_new" autocomplete="new-password" placeholder="6 to 32 characters" /></td>
+                    </tr>
+                    <tr>
+                        <td>Confirm PIN:</td>
+                        <td><input type="password" id="pin_confirm" autocomplete="new-password" placeholder="Repeat the new PIN" /></td>
+                    </tr>
+                    <tr>
+                        <td></td>
+                        <td><button type="button" id="pin_set_button" onclick="setUnlockPin()">Set PIN</button></td>
+                    </tr>
+                </table>
+                <div style="margin: 8px 0;">
+                    <div style="background: linear-gradient(135deg, #fef3c7 0%, #fde68a 100%); border: 1px solid #f59e0b; border-radius: 8px; padding: 12px; box-shadow: 0 2px 4px rgba(0,0,0,0.1);">
+                        <div style="display: flex; align-items: center; margin-bottom: 6px;">
+                            <span data-lucide="alert-triangle" style="font-size: 16px; margin-right: 8px;"></span>
+                            <strong style="color: #92400e; font-size: 14px;">Write this PIN down</strong>
+                        </div>
+                        <div style="color: #78350f; font-size: 13px; line-height: 1.4;">
+                            The PIN is not stored in readable form and cannot be recovered from the device. Write it down in more than one place. The default PIN has to be changed before remote unlock will work.
                         </div>
                     </div>
                 </div>
@@ -2762,6 +2822,8 @@ function loadAutoTable(jsonData) {
 		const xhttp = new XMLHttpRequest();
 		xhttp.onload = function() {
 			var obj = JSON.parse(this.responseText);
+			pinConfigured = !!obj.pin_configured;
+			updatePinState();
 			if(obj.wifi_mode == "APStation") {
 				document.getElementById("wifi_mode_current").innerHTML = "AP+Station";
 			} else if(obj.wifi_mode == "AP") {
@@ -3279,6 +3341,10 @@ function loadAutoTable(jsonData) {
 	}
 
 	function remoteCommand(command) {
+		if (command === 3) {
+			requestUnlockPin();
+			return;
+		}
 		const xhttp = new XMLHttpRequest();
 		setRemoteCommandButtonsDisabled(true);
 		xhttp.onload = function() {
@@ -3293,6 +3359,128 @@ function loadAutoTable(jsonData) {
         };
 		xhttp.open("POST", remoteCommandQuery(command));
 		xhttp.send();
+	}
+
+
+	var pinConfigured = false;
+
+	// The unlock command is the only remote command with a PIN. The page asks
+	// for it every time instead of caching it, and the device is the one that
+	// decides (401 wrong PIN, 409 no PIN set, 429 locked out).
+	function sendUnlockPin(pin, showError) {
+		const xhttp = new XMLHttpRequest();
+		xhttp.open("POST", remoteCommandQuery(3));
+		xhttp.setRequestHeader("X-Remote-Pin", pin);
+		xhttp.onload = function() {
+			if (xhttp.status === 200) {
+				const dialog = document.getElementById("unlock_pin_dialog");
+				if (dialog && dialog.open) {
+					dialog.close();
+				}
+				setRemoteCommandButtonsDisabled(true);
+				setTimeout(checkStatus, 200);
+				showNotification(this.responseText, "green");
+				return;
+			}
+			let message = "Unlock failed";
+			try { message = JSON.parse(this.responseText).error || message; } catch (e) {}
+			if (xhttp.status === 401 && showError) {
+				showError(message);
+				return;
+			}
+			showNotification(message, "red", 8000);
+		};
+		xhttp.onerror = function() {
+			if (showError) {
+				showError("Failed to reach the device");
+			} else {
+				showNotification("Failed to reach the device", "red");
+			}
+		};
+		xhttp.send();
+	}
+
+	function requestUnlockPin() {
+		if (!pinConfigured) {
+			showNotification("Set a remote unlock PIN in the Settings tab first", "red", 8000);
+			return;
+		}
+		const dialog = document.getElementById("unlock_pin_dialog");
+		if (dialog && typeof dialog.showModal === "function") {
+			document.getElementById("unlock_pin_error").textContent = "";
+			document.getElementById("unlock_pin_input").value = "";
+			dialog.showModal();
+			document.getElementById("unlock_pin_input").focus();
+			return;
+		}
+		const pin = window.prompt("Remote unlock PIN");
+		if (pin) {
+			sendUnlockPin(pin, null);
+		}
+	}
+
+	function submitUnlockPin(event) {
+		event.preventDefault();
+		const input = document.getElementById("unlock_pin_input");
+		const error = document.getElementById("unlock_pin_error");
+		if (input.value.length === 0) {
+			error.textContent = "Enter the PIN";
+			return;
+		}
+		error.textContent = "";
+		sendUnlockPin(input.value, function (message) {
+			error.textContent = message;
+			if (input.select) {
+				input.select();
+			}
+		});
+	}
+
+	function updatePinState() {
+		const state = document.getElementById("pin_state");
+		if (!state) {
+			return;
+		}
+		state.textContent = pinConfigured
+			? "A PIN is set. Unlock asks for it."
+			: "Not set: the default PIN must be changed before the car can be unlocked.";
+		state.style.color = pinConfigured ? "" : "#b00020";
+		state.style.fontWeight = pinConfigured ? "" : "600";
+	}
+
+	function setUnlockPin() {
+		const oldPin = document.getElementById("pin_old").value;
+		const newPin = document.getElementById("pin_new").value;
+		const confirmPin = document.getElementById("pin_confirm").value;
+		if (newPin.length < 6 || newPin.length > 32) {
+			showNotification("The new PIN must be 6 to 32 characters", "red");
+			return;
+		}
+		if (newPin !== confirmPin) {
+			showNotification("The two new PIN entries do not match", "red");
+			return;
+		}
+		const xhttp = new XMLHttpRequest();
+		xhttp.open("POST", "/remote_pin");
+		xhttp.setRequestHeader("Content-Type", "application/json");
+		xhttp.onload = function() {
+			if (xhttp.status === 200) {
+				document.getElementById("pin_old").value = "";
+				document.getElementById("pin_new").value = "";
+				document.getElementById("pin_confirm").value = "";
+				pinConfigured = true;
+				updatePinState();
+				showNotification("Unlock PIN set. Write it down in more than one place: it cannot be recovered from the device.", "yellow", 10000);
+				return;
+			}
+			let message = "Could not set the PIN";
+			try { message = JSON.parse(this.responseText).error || message; } catch (e) {}
+			showNotification(message, "red", 8000);
+		};
+		xhttp.onerror = function() {
+			showNotification("Failed to reach the device", "red");
+		};
+		xhttp.send(JSON.stringify({ old: oldPin, new: newPin }));
 	}
 
 	function showTrackPopup() {
@@ -3999,6 +4187,18 @@ function loadAutoTable(jsonData) {
 		document.getElementById("store_canflt_button").disabled = true;
 	}
     </script>
+    <dialog id="unlock_pin_dialog">
+        <h3>Remote unlock</h3>
+        <p style="margin: 0 0 0.25rem 0;">Enter the remote-unlock PIN to unlock the car.</p>
+        <form onsubmit="submitUnlockPin(event)">
+            <input type="password" id="unlock_pin_input" autocomplete="current-password" />
+            <div id="unlock_pin_error" class="dialog-error"></div>
+            <div class="dialog-actions">
+                <button type="button" onclick="document.getElementById('unlock_pin_dialog').close()">Cancel</button>
+                <button type="submit" id="unlock_pin_submit">Unlock</button>
+            </div>
+        </form>
+    </dialog>
 </body>
 
 </html>

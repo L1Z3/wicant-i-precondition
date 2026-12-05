@@ -61,6 +61,9 @@
 #include "esp_netif.h"
 #include "esp_eth.h"
 #include "lwip/sockets.h"
+#include "mbedtls/sha256.h"
+#include "esp_random.h"
+#include "nvs.h"
 
 #include "esp_http_server.h"
 #include "comm_server.h"
@@ -518,6 +521,368 @@ static void config_redact_secrets(cJSON *obj)
 			cJSON_Delete(blank);
 		}
 	}
+}
+
+
+// Remote unlock PIN. The PIN itself is never stored: pin_hash is the hex
+// SHA-256 of pin_salt (16 random hex characters) followed by the PIN. Both
+// live in NVS, not in the settings file, so no config response can hand the
+// credential out and a config save cannot touch it. The compiled-in default
+// has to be replaced before the car can be unlocked, and the device refuses
+// to unlock until it has been.
+#define PIN_DEFAULT "letmeatem"
+#define PIN_MIN_LEN 6
+#define PIN_MAX_LEN 32
+#define PIN_SALT_BYTES 8
+#define PIN_SALT_HEX (PIN_SALT_BYTES * 2 + 1)
+#define PIN_HASH_HEX (32 * 2 + 1)
+#define PIN_MAX_FAILURES 3
+#define PIN_LOCKOUT_US (60LL * 1000 * 1000)
+
+static uint32_t pin_failures;
+static int64_t pin_locked_until_us;
+
+#define PIN_NS "remote_pin"
+#define PIN_KEY_SALT "salt"
+#define PIN_KEY_HASH "hash"
+
+// Read once at boot; only the settings handler writes it.
+static struct {
+	char salt[PIN_SALT_HEX];
+	char hash[PIN_HASH_HEX];
+} remote_pin_state;
+static portMUX_TYPE remote_pin_lock = portMUX_INITIALIZER_UNLOCKED;
+
+static void pin_load(void)
+{
+	nvs_handle_t handle;
+
+	if (nvs_open(PIN_NS, NVS_READONLY, &handle) != ESP_OK)
+	{
+		return; // nothing stored yet, so the default is active
+	}
+	size_t len = sizeof(remote_pin_state.salt);
+	(void)nvs_get_str(handle, PIN_KEY_SALT, remote_pin_state.salt, &len);
+	len = sizeof(remote_pin_state.hash);
+	(void)nvs_get_str(handle, PIN_KEY_HASH, remote_pin_state.hash, &len);
+	nvs_close(handle);
+}
+
+static esp_err_t pin_store(void)
+{
+	nvs_handle_t handle;
+	esp_err_t err = nvs_open(PIN_NS, NVS_READWRITE, &handle);
+
+	if (err != ESP_OK)
+	{
+		ESP_LOGE(TAG, "Unlock PIN not saved: %s", esp_err_to_name(err));
+		return err;
+	}
+	nvs_set_str(handle, PIN_KEY_SALT, remote_pin_state.salt);
+	nvs_set_str(handle, PIN_KEY_HASH, remote_pin_state.hash);
+	err = nvs_commit(handle);
+	if (err != ESP_OK)
+	{
+		ESP_LOGE(TAG, "Unlock PIN not saved: %s", esp_err_to_name(err));
+	}
+	nvs_close(handle);
+	return err;
+}
+
+static bool pin_is_default(void)
+{
+	return remote_pin_state.hash[0] == 0 || remote_pin_state.salt[0] == 0;
+}
+
+static void sha256_hex(const char *in, char out[PIN_HASH_HEX])
+{
+	unsigned char digest[32];
+	mbedtls_sha256_context ctx;
+
+	mbedtls_sha256_init(&ctx);
+	(void)mbedtls_sha256_starts(&ctx, 0);
+	(void)mbedtls_sha256_update(&ctx, (const unsigned char *)in, strlen(in));
+	(void)mbedtls_sha256_finish(&ctx, digest);
+	mbedtls_sha256_free(&ctx);
+
+	for (int i = 0; i < 32; i++)
+	{
+		snprintf(out + (i * 2), 3, "%02x", digest[i]);
+	}
+	out[PIN_HASH_HEX - 1] = 0;
+}
+
+static bool pin_well_formed(const char *pin)
+{
+	size_t len = strlen(pin);
+
+	if (len < PIN_MIN_LEN || len > PIN_MAX_LEN)
+	{
+		return false;
+	}
+	for (size_t i = 0; i < len; i++)
+	{
+		if (pin[i] < 33 || pin[i] > 126)
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+// Both sides are a fixed 64 characters, so the compare does not leak how much
+// of the hash matched.
+static bool pin_matches(const char *pin)
+{
+	char salt[PIN_SALT_HEX];
+	char hash[PIN_HASH_HEX];
+	char want[PIN_HASH_HEX];
+	char buf[PIN_SALT_HEX + PIN_MAX_LEN];
+	uint8_t diff = 0;
+
+	if (pin == NULL)
+	{
+		return false;
+	}
+	taskENTER_CRITICAL(&remote_pin_lock);
+	memcpy(salt, remote_pin_state.salt, sizeof(salt));
+	memcpy(hash, remote_pin_state.hash, sizeof(hash));
+	taskEXIT_CRITICAL(&remote_pin_lock);
+	if (salt[0] == 0 || hash[0] == 0)
+	{
+		return false;
+	}
+	int n = snprintf(buf, sizeof(buf), "%s%s", salt, pin);
+	if (n <= 0 || (size_t)n >= sizeof(buf))
+	{
+		return false;
+	}
+	sha256_hex(buf, want);
+	for (size_t i = 0; i < PIN_HASH_HEX - 1; i++)
+	{
+		diff |= (uint8_t)(want[i] ^ hash[i]);
+	}
+	return diff == 0;
+}
+
+static esp_err_t pin_set(const char *pin)
+{
+	uint8_t raw[PIN_SALT_BYTES];
+	char salt[PIN_SALT_HEX];
+	char hash[PIN_HASH_HEX];
+	char buf[PIN_SALT_HEX + PIN_MAX_LEN];
+
+	esp_fill_random(raw, sizeof(raw));
+	for (size_t i = 0; i < PIN_SALT_BYTES; i++)
+	{
+		snprintf(salt + (i * 2), 3, "%02x", raw[i]);
+	}
+	salt[PIN_SALT_HEX - 1] = 0;
+	snprintf(buf, sizeof(buf), "%s%s", salt, pin);
+	sha256_hex(buf, hash);
+	taskENTER_CRITICAL(&remote_pin_lock);
+	memcpy(remote_pin_state.salt, salt, sizeof(salt));
+	memcpy(remote_pin_state.hash, hash, sizeof(hash));
+	taskEXIT_CRITICAL(&remote_pin_lock);
+	return pin_store();
+}
+
+static void request_ip(httpd_req_t *req, char *out, size_t out_len)
+{
+	struct sockaddr_storage ss;
+	socklen_t ss_len = sizeof(ss);
+	int fd = httpd_req_to_sockfd(req);
+
+	out[0] = 0;
+	if (fd >= 0 && getpeername(fd, (struct sockaddr *)&ss, &ss_len) == 0
+			&& ss.ss_family == AF_INET)
+	{
+		struct sockaddr_in *sin = (struct sockaddr_in *)&ss;
+		snprintf(out, out_len, "%s", inet_ntoa(sin->sin_addr));
+	}
+	if (out[0] == 0)
+	{
+		snprintf(out, out_len, "unknown");
+	}
+}
+
+// Send a JSON refusal; the caller returns its result so the handler stops.
+static esp_err_t send_pin_refusal(httpd_req_t *req, const char *status, const char *message)
+{
+	cJSON *root = cJSON_CreateObject();
+	if (root == NULL)
+	{
+		return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Out of memory");
+	}
+	cJSON_AddStringToObject(root, "error", message);
+	char *body = cJSON_PrintUnformatted(root);
+	cJSON_Delete(root);
+	if (body == NULL)
+	{
+		return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Out of memory");
+	}
+	httpd_resp_set_status(req, status);
+	httpd_resp_set_type(req, "application/json");
+	esp_err_t err = httpd_resp_send(req, body, HTTPD_RESP_USE_STRLEN);
+	free(body);
+	return err;
+}
+
+static bool pin_locked_out(char *message, size_t message_len)
+{
+	int64_t now = esp_timer_get_time();
+
+	if (pin_locked_until_us > now)
+	{
+		int seconds = (int)((pin_locked_until_us - now + 999999) / 1000000);
+		snprintf(message, message_len, "Too many attempts; try again in %d s", seconds);
+		return true;
+	}
+	pin_locked_until_us = 0;
+	return false;
+}
+
+static void pin_note_failure(void)
+{
+	if (++pin_failures >= PIN_MAX_FAILURES)
+	{
+		pin_failures = 0;
+		pin_locked_until_us = esp_timer_get_time() + PIN_LOCKOUT_US;
+		ESP_LOGW(TAG, "Too many wrong remote PINs; locked out for %d s", (int)(PIN_LOCKOUT_US / 1000000));
+	}
+}
+
+static void pin_note_success(void)
+{
+	pin_failures = 0;
+	pin_locked_until_us = 0;
+}
+
+// Returns ESP_OK when the request may unlock the car; otherwise sends the
+// refusal and returns its result.
+static esp_err_t pin_authorize_unlock(httpd_req_t *req)
+{
+	char ip[32];
+	char message[96];
+	char header[PIN_MAX_LEN + 1];
+
+	request_ip(req, ip, sizeof(ip));
+
+	if (pin_locked_out(message, sizeof(message)))
+	{
+		ESP_LOGW(TAG, "Remote unlock from %s refused: locked out", ip);
+		httpd_resp_set_hdr(req, "Retry-After", "60");
+		return send_pin_refusal(req, "429 Too Many Requests", message);
+	}
+	if (pin_is_default())
+	{
+		ESP_LOGW(TAG, "Remote unlock from %s refused: PIN is still the default", ip);
+		return send_pin_refusal(req, "409 Conflict",
+			"Set a remote-unlock PIN in Settings before unlocking");
+	}
+
+	header[0] = 0;
+	if (httpd_req_get_hdr_value_str(req, "X-Remote-Pin", header, sizeof(header)) != ESP_OK
+			|| header[0] == 0)
+	{
+		// A missing header is a broken client, not a guess: it does not count
+		// towards the lockout, which would otherwise let anyone silence
+		// unlock with three empty requests.
+		ESP_LOGW(TAG, "Remote unlock from %s refused: no PIN", ip);
+		return send_pin_refusal(req, "401 Unauthorized", "Remote unlock PIN required");
+	}
+	if (!pin_matches(header))
+	{
+		pin_note_failure();
+		ESP_LOGW(TAG, "Remote unlock from %s refused: wrong PIN", ip);
+		return send_pin_refusal(req, "401 Unauthorized", "Incorrect PIN");
+	}
+
+	pin_note_success();
+	ESP_LOGW(TAG, "Remote unlock from %s accepted", ip);
+	return ESP_OK;
+}
+
+#define PIN_BODY_MAX 256
+
+// Settings -> "Set PIN". Changing the PIN needs the current one, and while the
+// default is still active it needs exactly that default, so nobody on the
+// network can claim the car before the owner does.
+static esp_err_t remote_pin_handler(httpd_req_t *req)
+{
+	char body[PIN_BODY_MAX + 1];
+	char ip[32];
+	char message[96];
+
+	request_ip(req, ip, sizeof(ip));
+	if (pin_locked_out(message, sizeof(message)))
+	{
+		httpd_resp_set_hdr(req, "Retry-After", "60");
+		return send_pin_refusal(req, "429 Too Many Requests", message);
+	}
+	if (req->content_len == 0 || req->content_len > PIN_BODY_MAX)
+	{
+		return send_pin_refusal(req, "400 Bad Request", "PIN change body too large");
+	}
+	// The body can arrive in several pieces; read all of it before parsing.
+	size_t received = 0;
+	int timeouts = 0;
+	while (received < (size_t)req->content_len)
+	{
+		int ret = httpd_req_recv(req, body + received, (size_t)req->content_len - received);
+		if (ret == HTTPD_SOCK_ERR_TIMEOUT && ++timeouts < 5)
+		{
+			continue;
+		}
+		if (ret <= 0)
+		{
+			return send_pin_refusal(req, "400 Bad Request", "PIN change body missing");
+		}
+		timeouts = 0;
+		received += (size_t)ret;
+	}
+	body[received] = 0;
+
+	cJSON *root = cJSON_Parse(body);
+	if (root == NULL)
+	{
+		return send_pin_refusal(req, "400 Bad Request", "Invalid JSON");
+	}
+	cJSON *old_item = cJSON_GetObjectItem(root, "old");
+	cJSON *new_item = cJSON_GetObjectItem(root, "new");
+	const char *old_pin = cJSON_IsString(old_item) ? old_item->valuestring : "";
+	const char *new_pin = cJSON_IsString(new_item) ? new_item->valuestring : "";
+
+	if (!pin_well_formed(new_pin))
+	{
+		cJSON_Delete(root);
+		return send_pin_refusal(req, "400 Bad Request",
+			"The new PIN must be 6 to 32 printable characters");
+	}
+
+	bool old_ok = pin_is_default() ? (strcmp(old_pin, PIN_DEFAULT) == 0) : pin_matches(old_pin);
+	if (!old_ok)
+	{
+		pin_note_failure();
+		cJSON_Delete(root);
+		ESP_LOGW(TAG, "Remote PIN change from %s refused: wrong current PIN", ip);
+		return send_pin_refusal(req, "401 Unauthorized", "Current PIN is incorrect");
+	}
+
+	esp_err_t err = pin_set(new_pin);
+	if (err != ESP_OK)
+	{
+		cJSON_Delete(root);
+		ESP_LOGE(TAG, "Failed to store the remote PIN: %s", esp_err_to_name(err));
+		return send_pin_refusal(req, "500 Internal Server Error", "Could not store the PIN");
+	}
+
+	pin_note_success();
+	cJSON_Delete(root);
+	ESP_LOGW(TAG, "Remote unlock PIN changed from %s", ip);
+	httpd_resp_set_type(req, "application/json");
+	httpd_resp_sendstr(req, "{\"ok\":true}");
+	return ESP_OK;
 }
 
 // Put the stored value back for any secret the body sent as "". Returns 0 and
@@ -1016,6 +1381,13 @@ static esp_err_t precondition_climate_start_handler(httpd_req_t *req)
 		// defrost, 4 steering-wheel heat. climate.c ignores anything else.
 		if (httpd_query_key_value(query, "o", value, sizeof(value)) == ESP_OK) {
 			options = (unsigned)strtoul(value, NULL, 10);
+		}
+	}
+
+	if (command == CLIMATE_CMD_UNLOCK) {
+		esp_err_t pin_err = pin_authorize_unlock(req);
+		if (pin_err != ESP_OK) {
+			return pin_err;
 		}
 	}
 
@@ -1568,6 +1940,8 @@ char *config_server_get_status_json(bool remove_sensitive_info)
 		time(&now);
 		cJSON_AddNumberToObject(root, "timestamp", (double)now);
 	}
+
+	cJSON_AddBoolToObject(root, "pin_configured", !pin_is_default());
 
 	// Blanked even when the caller passed remove_sensitive_info=false: that
 	// flag still hides the SSIDs and URLs, but passwords never leave the
@@ -2314,6 +2688,12 @@ static const httpd_uri_t precondition_climate_start = {
     .uri       = "/precondition_climate_start",
     .method    = HTTP_POST,
     .handler   = precondition_climate_start_handler,
+    .user_ctx  = NULL
+};
+static const httpd_uri_t remote_pin = {
+    .uri       = "/remote_pin",
+    .method    = HTTP_POST,
+    .handler   = remote_pin_handler,
     .user_ctx  = NULL
 };
 static const httpd_uri_t track_popup = {
@@ -3159,6 +3539,7 @@ static httpd_handle_t config_server_init(void)
 		httpd_register_uri_handler(server, &system_reboot);
 		httpd_register_uri_handler(server, &precondition_toggle);
 		httpd_register_uri_handler(server, &precondition_climate_start);
+		httpd_register_uri_handler(server, &remote_pin);
 		httpd_register_uri_handler(server, &track_popup);
 		httpd_register_uri_handler(server, &store_canflt_uri);
 		httpd_register_uri_handler(server, &load_canflt_uri);
@@ -3202,6 +3583,7 @@ void config_server_restart(void)
 		httpd_register_uri_handler(server, &system_reboot);
 		httpd_register_uri_handler(server, &precondition_toggle);
 		httpd_register_uri_handler(server, &precondition_climate_start);
+		httpd_register_uri_handler(server, &remote_pin);
 		httpd_register_uri_handler(server, &track_popup);
 		httpd_register_uri_handler(server, &store_canflt_uri);
 		httpd_register_uri_handler(server, &load_canflt_uri);
@@ -3277,6 +3659,7 @@ void config_server_start(QueueHandle_t *xTXp_Queue, QueueHandle_t *xRXp_Queue, u
     	xTX_Queue = xTXp_Queue;
     	xRX_Queue = xRXp_Queue;
         ESP_LOGI(TAG, "Starting webserver");
+        pin_load();
         server = config_server_init();
 
         xTaskCreate(websocket_task, "ws_task", 4096, (void*)AF_INET, 5, &xwebsocket_handle);
