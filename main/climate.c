@@ -11,6 +11,10 @@
 #define TAG "climate"
 
 #if HW_HAS_MCP2515
+// todo: 
+// - gate remote commands on changed pwd
+// - gate I-CAN-dependent commands on "Independent Busses" selection
+// - raise error if no I-CAN responses are received
 
 // ********************* what is replayed *********************
 //
