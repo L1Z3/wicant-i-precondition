@@ -1391,17 +1391,33 @@ static esp_err_t precondition_climate_start_handler(httpd_req_t *req)
 		}
 	}
 
-	char resp_str[96];
+	char resp_str[128];
 	// range-check before the cast: c=256 would otherwise wrap to a valid start
 	esp_err_t err = command < climate_command_count()
 		? climate_request_start_temp((uint8_t)command, setpoint, (uint16_t)options)
 		: ESP_ERR_INVALID_ARG;
 	if (err == ESP_ERR_NOT_SUPPORTED) {
-		snprintf(resp_str, sizeof(resp_str), "Remote commands need the head-unit bus");
+		// single-bus build, or can_fwd_mode is not independent: start and stop
+		// replay the car's I-CAN heartbeat and need both buses as separate
+		// channels instead of the bridge
+		httpd_resp_set_status(req, "409 Conflict");
+		snprintf(resp_str, sizeof(resp_str),
+				 "Climate start/stop need Independent Bus Mode (Settings: CAN Connection Mode)");
+	} else if (err == ESP_ERR_NOT_FOUND) {
+		// nothing on the I-CAN bus since boot: the second bus is not wired, or
+		// the car is not transmitting on it
+		httpd_resp_set_status(req, "409 Conflict");
+		snprintf(resp_str, sizeof(resp_str),
+				 "No I-CAN heartbeat (0x39B) received yet; check the second bus wiring");
 	} else if (err == ESP_ERR_INVALID_ARG) {
+		httpd_resp_set_status(req, "400 Bad Request");
 		snprintf(resp_str, sizeof(resp_str), "Unknown remote command %u", command);
-	} else if (err != ESP_OK) {
+	} else if (err == ESP_ERR_INVALID_STATE) {
+		httpd_resp_set_status(req, "409 Conflict");
 		snprintf(resp_str, sizeof(resp_str), "Remote command already running");
+	} else if (err != ESP_OK) {
+		httpd_resp_set_status(req, "500 Internal Server Error");
+		snprintf(resp_str, sizeof(resp_str), "Remote command failed");
 	} else if (command == CLIMATE_CMD_START) {
 		snprintf(resp_str, sizeof(resp_str),
 				 "Remote command requested: start at %u.%u C%s%s%s",
@@ -1835,6 +1851,9 @@ char *config_server_get_status_json(bool remove_sensitive_info)
 	// the UI disables the remote-command buttons while a replay is queued or
 	// running, and shows the short status line next to the preconditioning rows
 	cJSON_AddBoolToObject(root, "remote_climate_active", climate_is_active());
+	// start and stop replay the car's I-CAN heartbeat; the page only enables
+	// them when the bus mode is independent and one has been heard
+	cJSON_AddBoolToObject(root, "climate_ican_heartbeat", climate_ican_heartbeat_seen());
 	char climate_status[192] = {0};
 	if (climate_get_status(climate_status, sizeof(climate_status))) {
 		cJSON_AddStringToObject(root, "remote_climate_status", climate_status);

@@ -56,6 +56,11 @@ const char *climate_command_label(uint8_t command);
 // True while a command is queued or running; the web UI disables its buttons.
 bool climate_is_active(void);
 
+// True once the car's I-CAN heartbeat (0x39B) has been received since boot.
+// Start and stop replay that heartbeat alongside the M-CAN burst, so they are
+// refused until at least one has been heard on the I-CAN bus.
+bool climate_ican_heartbeat_seen(void);
+
 // Called from the precondition tick (40 ms) and from the CAN receive path.
 void climate_tick(void);
 void climate_rx_hook(const twai_message_t *msg, can_bus_t rx_bus);

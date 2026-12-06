@@ -5,11 +5,12 @@
 #include <string.h>
 #include "can.h"
 #include "climate.h"
+#include "config_server.h"
 #include "support/test_support.h"
 
 // ********************* recording can_send *********************
 
-#define MAX_SENT 1600U
+#define MAX_SENT 2048U
 
 typedef struct {
     uint32_t id;
@@ -35,6 +36,11 @@ esp_err_t can_send(can_bus_t bus, twai_message_t *message, TickType_t ticks_to_w
     }
     return ESP_OK;
 }
+
+// can_fwd_mode, as config_server.c reports it; the climate gate reads it
+static int8_t stub_fwd_mode = FWD_MODE_MITM;
+
+int8_t config_server_get_fwd_mode(void) { return stub_fwd_mode; }
 
 // ********************* expected payloads *********************
 
@@ -98,6 +104,45 @@ static void run_current_sequence(void) {
 
 // ********************* suites *********************
 
+// Start and stop replay the car's I-CAN heartbeat, so they are refused unless
+// the buses are independent and a 0x39B has been heard since boot. Lock and
+// unlock are M-CAN only and stay available. This suite runs second, right
+// after suite_logging(): the heartbeat is sticky, so "never seen" can only be
+// tested before anything feeds one. It ends by feeding the heartbeat, which
+// opens the gate for every later suite.
+static void suite_ican_refusals(void) {
+    const size_t before = sent_count;
+
+    // mitm mode: start and stop never queue, nothing is sent
+    CHECK(!climate_ican_heartbeat_seen());
+    CHECK(climate_request_start(0) == ESP_ERR_NOT_SUPPORTED);
+    CHECK(climate_request_start(1) == ESP_ERR_NOT_SUPPORTED);
+    CHECK(!climate_is_active());
+    CHECK(sent_count == before);
+
+    // independent mode, but the I-CAN bus has been silent since boot
+    stub_fwd_mode = FWD_MODE_INDEPENDENT;
+    CHECK(climate_request_start(0) == ESP_ERR_NOT_FOUND);
+    CHECK(climate_request_start(1) == ESP_ERR_NOT_FOUND);
+    CHECK(!climate_is_active());
+
+    // a 0x39B on the head-unit bus is not the car's heartbeat
+    twai_message_t heartbeat = {0};
+    heartbeat.identifier = 0x39BU;
+    heartbeat.data_length_code = 8U;
+    heartbeat.data[1] = 0x28U;
+    climate_rx_hook(&heartbeat, CAN_BUS_1);
+    CHECK(!climate_ican_heartbeat_seen());
+    CHECK(climate_request_start(0) == ESP_ERR_NOT_FOUND);
+
+    // on the I-CAN bus it is: the gate opens and a start queues and runs
+    climate_rx_hook(&heartbeat, CAN_BUS_0);
+    CHECK(climate_ican_heartbeat_seen());
+    CHECK(climate_request_start(0) == ESP_OK);
+    run_current_sequence();
+    CHECK(sent_count > before);
+}
+
 // The car's answers are only interesting as edges, and they are reported as one
 // short line the Status tab can show.
 static void suite_logging(void) {
@@ -152,11 +197,13 @@ static void suite_logging(void) {
 // the way to the car (and only to the car) before the tick picks it up.
 static void suite_blocking_window(void) {
     twai_message_t frame = {0};
+    const size_t before = sent_count;
 
     for (int i = 0; i < 10; i++) {
         climate_tick();
     }
-    CHECK(sent_count == 0);
+    // idle ticks send nothing (relative: the gating suite ran a replay before)
+    CHECK(sent_count == before);
     CHECK(!climate_is_active());
     frame.identifier = 0x4A2U;
     CHECK(climate_fwd_hook(&frame, CAN_BUS_1) == FWD_PASSTHROUGH);
@@ -579,6 +626,7 @@ static void suite_retry(void) {
 
 int main(void) {
     suite_logging();
+    suite_ican_refusals();
     suite_blocking_window();
     suite_start_sleeping();
     suite_start_awake();

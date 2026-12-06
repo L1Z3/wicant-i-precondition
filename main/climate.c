@@ -6,15 +6,17 @@
 #include "esp_log.h"
 #include "can.h"
 #include "climate.h"
+#include "config_server.h"
 #include "hw_config.h"
 
 #define TAG "climate"
 
 #if HW_HAS_MCP2515
-// todo: 
-// - gate remote commands on changed pwd
-// - gate I-CAN-dependent commands on "Independent Busses" selection
-// - raise error if no I-CAN responses are received
+// Start and stop replay the I-CAN heartbeat as well as the M-CAN burst, so
+// they are refused unless the buses are independent and a 0x39B has been heard
+// (see climate_request_start_temp); lock and unlock are M-CAN only. The unlock
+// PIN is enforced by the web handler in config_server.c, before a command is
+// ever queued.
 
 // ********************* what is replayed *********************
 //
@@ -224,6 +226,9 @@ typedef struct {
     // now_tick of the last head-unit 0x4F1 frame seen, from either bus.
     _Atomic uint32_t hu_4f1_last_tick;
     _Atomic bool hu_4f1_seen;
+    // 0x39B was received on the I-CAN bus at least once since boot. Start and
+    // stop replay that heartbeat, so the UI refuses them without it.
+    _Atomic bool tmu_seen;
     // Last climate state the car reported on 0x2AD: 0 unknown since the
     // sequence started, 1 on, 2 off. A sequence that ends with the car
     // disagreeing is retried once (see the end of climate_tick).
@@ -654,6 +659,11 @@ void climate_rx_hook(const twai_message_t *msg, can_bus_t rx_bus) {
                               memory_order_relaxed);
         atomic_store_explicit(&climate.hu_4f1_seen, true, memory_order_relaxed);
     }
+    if (msg->identifier == CLIMATE_TMU_FRAME_ID && rx_bus == CLIMATE_TMU_BUS) {
+        // The I-CAN heartbeat. In independent bus mode this is the only proof
+        // that the second bus is wired and awake, so remember the first one.
+        atomic_store_explicit(&climate.tmu_seen, true, memory_order_relaxed);
+    }
     if (msg->data_length_code < 8U) {
         return;
     }
@@ -738,6 +748,19 @@ esp_err_t climate_request_start_temp(uint8_t command, int16_t setpoint_tenths,
     if (command >= CLIMATE_CMD_COUNT) {
         return ESP_ERR_INVALID_ARG;
     }
+    // Start and stop replay the I-CAN heartbeat as well as the M-CAN burst, so
+    // they only work when both buses are wired as independent channels; lock
+    // and unlock are M-CAN only and run in any mode. Without a heartbeat the
+    // I-CAN telegram would go out with nothing to answer it, which is what the
+    // kit uses to tell a missing second bus from a sleeping car.
+    if (command == CLIMATE_CMD_START || command == CLIMATE_CMD_STOP) {
+        if (config_server_get_fwd_mode() != FWD_MODE_INDEPENDENT) {
+            return ESP_ERR_NOT_SUPPORTED;
+        }
+        if (!atomic_load_explicit(&climate.tmu_seen, memory_order_relaxed)) {
+            return ESP_ERR_NOT_FOUND;
+        }
+    }
     // A request that is still waiting for the tick to pick it up counts as
     // busy too: the UI disables its buttons on climate_is_active(), which is
     // exactly this condition.
@@ -796,6 +819,10 @@ const char *climate_command_label(uint8_t command) {
 
 bool climate_is_active(void) {
     return climate_blocking();
+}
+
+bool climate_ican_heartbeat_seen(void) {
+    return atomic_load_explicit(&climate.tmu_seen, memory_order_relaxed);
 }
 
 bool climate_get_status(char *out, size_t len) {
@@ -866,6 +893,10 @@ fwd_result_t climate_fwd_hook(twai_message_t *msg, can_bus_t fwd_bus) {
 void climate_rx_hook(const twai_message_t *msg, can_bus_t rx_bus) {
     (void)msg;
     (void)rx_bus;
+}
+
+bool climate_ican_heartbeat_seen(void) {
+    return false;
 }
 
 esp_err_t climate_request_start(uint8_t command) {

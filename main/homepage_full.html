@@ -1539,6 +1539,8 @@
                             onclick="remoteCommand(2)" title="Door lock" value="Lock" />
                         <input id="remote_command_3" name="remote_command_3" type="button"
                             onclick="remoteCommand(3)" title="Door unlock" value="Unlock" />
+                        <div id="climate_gate_hint"
+                            style="display: none; margin-top: 6px; font-weight: normal; color: #b8860b;"></div>
                     </td>
                 </tr>
                 <tr class="can1_row" style="display:none">
@@ -2911,8 +2913,12 @@ function loadAutoTable(jsonData) {
 			// what the replay is doing, and the last frame the car answered with
 			document.getElementById("remote_climate_status").textContent =
 				obj.remote_climate_status || "Not available";
-			// hidden on single-bus boards, and disabled while one runs
-			setRemoteCommandButtonsDisabled(!!obj.remote_climate_active);
+			// start/stop replay the car's I-CAN heartbeat, so they only work
+			// in independent bus mode and once a heartbeat has been heard
+			climateGateMode = obj.can_fwd_mode || "mitm";
+			climateCommandsAvailable = climateGateMode === "independent"
+				&& obj.climate_ican_heartbeat === true;
+			updateClimateControls(!!obj.remote_climate_active);
 			// car identified from CAN; the button filter uses it when the
 			// vehicle setting is "auto"
 			const carSelect = document.getElementById("egmp_car_model");
@@ -3331,12 +3337,41 @@ function loadAutoTable(jsonData) {
 			+ "&t=" + (tenths / 10).toFixed(1) + "&o=" + options;
 	}
 
-	function setRemoteCommandButtonsDisabled(disabled) {
-		for (const id of remoteCommandButtons) {
+	// Whether the I-CAN-dependent commands can run: independent bus mode plus
+	// at least one 0x39B heartbeat since the device booted. Lock and Unlock do
+	// not use the I-CAN and stay available in every mode.
+	var climateGateMode = "mitm";
+	var climateCommandsAvailable = false;
+
+	function updateClimateControls(active) {
+		const gated = active || !climateCommandsAvailable;
+		// start/stop, the options and the setpoint all belong to the same
+		// I-CAN replay
+		for (const id of ["remote_command_0", "remote_command_1",
+			"climate_option_front", "climate_option_rear", "climate_option_wheel",
+			"climate_temp"]) {
+			const control = document.getElementById(id);
+			if (control) {
+				control.disabled = gated;
+			}
+		}
+		// lock/unlock are M-CAN only; disabled only while a replay runs
+		for (const id of ["remote_command_2", "remote_command_3"]) {
 			const button = document.getElementById(id);
 			if (button) {
-				button.disabled = disabled;
+				button.disabled = active;
 			}
+		}
+		const hint = document.getElementById("climate_gate_hint");
+		if (hint) {
+			let text = "";
+			if (!active && !climateCommandsAvailable) {
+				text = climateGateMode === "independent"
+					? "No I-CAN heartbeat (0x39B) received yet. Check that the second bus is wired to the car's I-CAN."
+					: "Climate start/stop replay the car's I-CAN heartbeat and need CAN Connection Mode set to Independent.";
+			}
+			hint.textContent = text;
+			hint.style.display = text ? "block" : "none";
 		}
 	}
 
@@ -3346,16 +3381,21 @@ function loadAutoTable(jsonData) {
 			return;
 		}
 		const xhttp = new XMLHttpRequest();
-		setRemoteCommandButtonsDisabled(true);
+		updateClimateControls(true);
 		xhttp.onload = function() {
-            showNotification(this.responseText, "green");
+            if (this.status === 200) {
+                showNotification(this.responseText, "green");
+            } else {
+                // 409: not in independent mode, or no I-CAN heartbeat yet
+                showNotification(this.responseText || "Remote command failed", "red", 8000);
+            }
             // the sequence takes a few seconds; checkStatus re-enables the
-            // buttons once the device reports it finished
+            // buttons once the device reports it finished (or not available)
             setTimeout(checkStatus, 200);
 		};
         xhttp.onerror = function() {
-            setRemoteCommandButtonsDisabled(false);
             showNotification("Failed to send the remote command", "red");
+            setTimeout(checkStatus, 200);
         };
 		xhttp.open("POST", remoteCommandQuery(command));
 		xhttp.send();
@@ -3377,7 +3417,7 @@ function loadAutoTable(jsonData) {
 				if (dialog && dialog.open) {
 					dialog.close();
 				}
-				setRemoteCommandButtonsDisabled(true);
+				updateClimateControls(true);
 				setTimeout(checkStatus, 200);
 				showNotification(this.responseText, "green");
 				return;
