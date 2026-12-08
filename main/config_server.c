@@ -1157,9 +1157,11 @@ static esp_err_t check_status_handler(httpd_req_t *req)
 	return ESP_OK;
 }
 
-// Name for the DBC's Power_Status_Ready codes. Byte 1 splits the 0x06 code
-// into an active charging session and remote wake; anything else decodes as
-// undocumented.
+// Name for the DBC's Power_Status_Ready codes. 
+// Active charging power splits the 0x06 code into an active charging 
+// session and remote wake; anything else decodes as undocumented.
+// Unknown means no car power frame seen; undocumented means byte we 
+// don't know how to decode. 
 static const char *car_power_state_name(int state)
 {
 	switch (state) {

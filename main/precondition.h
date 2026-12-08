@@ -59,7 +59,7 @@ bool egmp_get_ac_charging_power(egmp_ac_charging_power_t *out);
 // DC charging power, from 0x30E (VCMS_02_100ms_4) byte 6 at 1 kW per count.
 //
 // The Ioniq 6 CCU-hub remap 0x0C030A04 is matched as well; that id comes 
-// from the remap table, and should be checked before merging.
+// from the remap table.
 typedef struct {
     uint8_t kw;
     int64_t updated_at_us;

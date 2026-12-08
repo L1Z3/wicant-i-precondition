@@ -275,6 +275,9 @@ static bool power_sample_is_live(int64_t updated_at_us, int64_t now_us) {
 // are independent frames sent by different modules, so either one being fresh
 // means power is flowing; a car that only ever sends one of them still reads as
 // charging.
+// This is a little bit of a hack to cover for our lack of understanding of `0x038`.
+// It might be possible to use `0x038` or other nearby frames to disambiguate the two
+// byte 0 == `0x06` meanings, but that's not done yet and this works. 
 static bool charging_power_is_live(int64_t now_us) {
     egmp_ac_charging_power_t ac_power;
     egmp_dc_charging_power_t dc_power;
@@ -296,6 +299,8 @@ static bool charging_power_is_live(int64_t now_us) {
 // power. Byte 1 is not consulted: its 0x8D/0xAB split does not separate a
 // session from a remote wake, because 0x8D also occurs at 0 kW and 0xAB covers
 // both the boot/wake transient and a 120 V Level 1 charge.
+// charging_power_is_live() might be sufficient for this, but the idea is to
+// disambiguate the `0x038` byte 0 signal.
 static bool charging_session_active(uint16_t power_status, int64_t now_us) {
     return POWER_STATUS_CHARGING_OR_WAKE(power_status)
            && charging_power_is_live(now_us);
@@ -2033,6 +2038,7 @@ int egmp_car_power_state(void) {
     case 0x06U:
         // 0x06 is "plugged in or remotely woken up". The OBC's charge power is
         // what separates the two; byte 1 does not.
+        // A little hacky, but this works.
         return charging_session_active(power_status, esp_timer_get_time())
                ? CAR_POWER_STATE_CHARGING_SESSION : CAR_POWER_STATE_REMOTE_WAKE;
     default:
