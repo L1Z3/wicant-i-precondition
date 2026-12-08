@@ -1157,6 +1157,33 @@ static esp_err_t check_status_handler(httpd_req_t *req)
 	return ESP_OK;
 }
 
+// Name for the DBC's Power_Status_Ready codes. 
+// Active charging power splits the 0x06 code into an active charging 
+// session and remote wake; anything else decodes as undocumented.
+// Unknown means no car power frame seen; undocumented means byte we 
+// don't know how to decode. 
+static const char *car_power_state_name(int state)
+{
+	switch (state) {
+	case CAR_POWER_STATE_OFF_ASLEEP:
+		return "Off (Asleep)";
+	case CAR_POWER_STATE_OFF_AWAKE:
+		return "Off (Awake)";
+	case CAR_POWER_STATE_ON_NOT_READY:
+		return "ON (Not Ready)";
+	case CAR_POWER_STATE_READY:
+		return "Ready";
+	case CAR_POWER_STATE_CHARGING_SESSION:
+		return "Charging Session";
+	case CAR_POWER_STATE_REMOTE_WAKE:
+		return "Remote Wake";
+	case CAR_POWER_STATE_UNDOCUMENTED:
+		return "Undocumented";
+	default:
+		return "Unknown";
+	}
+}
+
 char *config_server_get_status_json(bool remove_sensitive_info)
 {
 	char ip_str[20] = {0};
@@ -1239,9 +1266,9 @@ char *config_server_get_status_json(bool remove_sensitive_info)
     cJSON_AddStringToObject(root, "battery_temp_unit",
                             config_server_temperature_fahrenheit() ? "f" : "c");
 
-	precondition_temperature_t temperature;
+	egmp_temperature_t temperature;
 	
-	if (precondition_get_battery_temperature(&temperature)) {
+	if (egmp_get_battery_temperature(&temperature)) {
         cJSON_AddBoolToObject(root, "battery_temp_valid", true);
         cJSON_AddNumberToObject(root, "battery_temp_min_c", temperature.min_c);
         cJSON_AddNumberToObject(root, "battery_temp_max_c", temperature.max_c);
@@ -1254,18 +1281,72 @@ char *config_server_get_status_json(bool remove_sensitive_info)
         cJSON_AddBoolToObject(root, "battery_temp_valid", false);
 	}
 
-	precondition_charging_power_t charging_power;
+	// 0x3B7 byte 3, 0.1 kW per count: the measured AC charge power (9.6 kW reads
+	// 0x60, 1.4 kW reads 0x0E). The frame is sent only while a session is
+	// running, so an old sample means charging stopped rather than that a frame
+	// was missed - report it as invalid instead of showing the last rate
+	// forever.
+	egmp_ac_charging_power_t ac_charging_power;
 
-	if (precondition_get_charging_power(&charging_power)) {
-        cJSON_AddBoolToObject(root, "charging_power_valid", true);
-        cJSON_AddNumberToObject(root, "charging_power_kw", charging_power.kw);
+	if (egmp_get_ac_charging_power(&ac_charging_power)) {
+        int64_t age_us = esp_timer_get_time() - ac_charging_power.updated_at_us;
+
+        if (age_us >= 0 && age_us <= CHARGING_POWER_STALE_US) {
+            cJSON_AddBoolToObject(root, "ac_charging_power_valid", true);
+            cJSON_AddNumberToObject(
+                root,
+                "ac_charging_power_kw",
+                ac_charging_power.deci_kw / 10.0
+            );
+            cJSON_AddNumberToObject(
+                root,
+                "ac_charging_power_age_ms",
+                age_us / 1000
+            );
+        } else {
+            cJSON_AddBoolToObject(root, "ac_charging_power_valid", false);
+        }
+	} else {
+        cJSON_AddBoolToObject(root, "ac_charging_power_valid", false);
+	}
+
+	// 0x30E byte 6, 1 kW per count: DC charging power. Correctly shows 0 during AC charging.
+	egmp_dc_charging_power_t dc_charging_power;
+
+	if (egmp_get_dc_charging_power(&dc_charging_power)) {
+        int64_t age_us = esp_timer_get_time() - dc_charging_power.updated_at_us;
+
+        if (age_us >= 0 && age_us <= CHARGING_POWER_STALE_US) {
+            cJSON_AddBoolToObject(root, "dc_charging_power_valid", true);
+            cJSON_AddNumberToObject(root, "dc_charging_power_kw", dc_charging_power.kw);
+            cJSON_AddNumberToObject(
+                root,
+                "dc_charging_power_age_ms",
+                age_us / 1000
+            );
+        } else {
+            cJSON_AddBoolToObject(root, "dc_charging_power_valid", false);
+        }
+	} else {
+        cJSON_AddBoolToObject(root, "dc_charging_power_valid", false);
+	}
+
+	// 0x25D byte 2, 0.1 kW per count: battery heater power. Zero is a valid
+	// reading outside an active session, so this needs no staleness gate.
+	egmp_battery_heater_t battery_heater;
+
+	if (egmp_get_battery_heater_power(&battery_heater)) {
+        int64_t age_us = esp_timer_get_time() - battery_heater.updated_at_us;
+
+        cJSON_AddBoolToObject(root, "battery_heater_valid", true);
+        cJSON_AddNumberToObject(root, "battery_heater_kw", battery_heater.deci_kw / 10.0);
         cJSON_AddNumberToObject(
             root,
-            "charging_power_age_ms",
-            (esp_timer_get_time() - charging_power.updated_at_us) / 1000
+            "battery_heater_age_ms",
+            age_us >= 0 ? age_us / 1000 : 0
         );
 	} else {
-        cJSON_AddBoolToObject(root, "charging_power_valid", false);
+        cJSON_AddBoolToObject(root, "battery_heater_valid", false);
 	}
 
 	precondition_state_t pstate;
@@ -1278,15 +1359,15 @@ char *config_server_get_status_json(bool remove_sensitive_info)
 	// car identified from CAN this session; the web UI filters the buttons
 	// by it when the vehicle setting is "auto"
 	egmp_car_model_t car_model;
-	if (precondition_get_car_model(&car_model)) {
+	if (egmp_get_car_model(&car_model)) {
 		cJSON_AddStringToObject(root, "egmp_car_model_detected",
 				car_model == EGMP_CAR_IONIQ6 ? "ioniq6"
 				: car_model == EGMP_CAR_EV6 ? "ev6" : "ioniq5");
 	}
 
-	precondition_soc_t soc;
+	egmp_soc_t soc;
 
-	if (precondition_get_battery_soc(&soc)) {
+	if (egmp_get_battery_soc(&soc)) {
         cJSON_AddBoolToObject(root, "battery_soc_valid", true);
         cJSON_AddNumberToObject(root, "battery_soc_pct", soc.raw * BATTERY_SOC_SCALE);
         cJSON_AddNumberToObject(
@@ -1318,16 +1399,21 @@ char *config_server_get_status_json(bool remove_sensitive_info)
 		cJSON_AddStringToObject(root, "car_on_sense_voltage", car_on_sense_voltage_str);
 	}
 
-	// CAN-derived READY state (0x038 power status, 0x00C03503 on Ioniq 6);
+	// CAN-derived power state (0x038 power status, 0x00C03503 on Ioniq 6);
 	// shown by the web UI in place of the car-on sense voltage on boards
 	// without the sense pin.
-	cJSON_AddStringToObject(root, "can_ready_state", car_in_ready() ? "Ready" : "Not Ready");
+	cJSON_AddStringToObject(root, "can_ready_state", car_power_state_name(egmp_car_power_state()));
 
-	precondition_power_t car_power;
+	egmp_car_power_t car_power;
 
-	if (precondition_get_car_power(&car_power)) {
+	if (egmp_get_car_power(&car_power)) {
         cJSON_AddBoolToObject(root, "car_power_valid", true);
-        cJSON_AddBoolToObject(root, "plugged_in", car_power.plugged_in);
+        // A charging session is active: 0x038 byte 0 = 0x06 plus a live AC
+        // (0x3B7) or DC (0x30E) charge-power sample. Byte 1 meaning is not
+        // totally clear and not used. `plugged_in` is the old name, kept for a
+        // release so external pages/scripts reading it do not break.
+        cJSON_AddBoolToObject(root, "charging_session", car_power.charging_session);
+        cJSON_AddBoolToObject(root, "plugged_in", car_power.charging_session);
         cJSON_AddNumberToObject(
             root,
             "car_power_age_ms",
