@@ -728,14 +728,14 @@ static void run_ioniq6_battery_frames(void) {
 }
 
 // The power-status frame is published on every car-side frame from either
-// identifier. Byte 0's ambiguous 0x06 nibble ("plugged in or remotely woken
-// up") is split on the OBC, not on byte 1: a fresh 0x3B7 charge-power sample
-// means a charging session, no sample means a remote wake. Byte 1 is ignored
-// entirely, because 0x8D also occurs at 0 kW and 0xAB is both the boot/wake
-// transient and what a 120 V Level 1 charge reports. The same latched bytes back
-// egmp_car_power_state() (the DBC VAL_ codes, with 0x06 split as above and every
-// other nibble undocumented) and car_in_ready_or_above() (byte 0 >= 0x04),
-// which car-off sleep uses.
+// identifier. 0x06 is the remote-wake transient (a plugged-in, not-charging car
+// reads 0x01), split into a charging session by a fresh AC (0x3B7) or DC (0x30E,
+// at least DC_POWER_THRESHOLD) charge-power sample; no sample is a remote wake.
+// Byte 1 is ignored: 0x8D is the plugged-in idle state (0x01), and 0xAB is both
+// the boot/wake transient and what a 120 V Level 1 charge reports. The same
+// latched bytes back egmp_car_power_state() (the DBC VAL_ codes, with 0x06 split
+// as above and every other nibble undocumented) and car_in_ready_or_above()
+// (byte 0 >= 0x04), which car-off sleep uses.
 static void run_car_power_state(void) {
     precondition_init();
     egmp_car_power_t power;
@@ -883,6 +883,15 @@ static void run_car_power_state(void) {
     CHECK(!power.charging_session);
     CHECK(egmp_car_power_state() == CAR_POWER_STATE_REMOTE_WAKE);
 
+    // A 0 kW DC sample is not a session: 0x30E reads 0 while the VCMS is awake,
+    // so the DC field has to clear DC_POWER_THRESHOLD.
+    uint8_t dc[8] = {0};
+    rx_frame(0x30E, dc, CAN_BUS_0);
+    rx_frame(0x038, d, CAN_BUS_0);
+    CHECK(egmp_get_car_power(&power));
+    CHECK(!power.charging_session);
+    CHECK(egmp_car_power_state() == CAR_POWER_STATE_REMOTE_WAKE);
+
     // Byte 1 0xAB is both the boot/wake transient and what a 120 V Level 1
     // session reports (1.3-1.4 kW), so it cannot decide; the sample does.
     rx_frame(0x3B7, p, CAN_BUS_0);
@@ -916,7 +925,7 @@ static void run_car_power_state(void) {
 
     // A DC sample (0x30E byte 6) is power too: the AC sample above has already
     // aged out, so this one alone has to keep 0x06 a charging session.
-    uint8_t dc[8] = {0};
+    advance_us(CHARGING_POWER_STALE_US + 1);
     dc[6] = 0x2F;                      // 47 kW
     tick1();                           // let the state machine's clock catch up
     rx_frame(0x30E, dc, CAN_BUS_0);

@@ -261,6 +261,7 @@ static bool is_utility_request(const twai_message_t *frame) {
 #define DC_CHARGING_POWER_DATA_LENGTH 7U  // index 6 + 1
 #define IS_DC_CHARGING_POWER_FRAME(frame_id) \
     ((frame_id) == 0x30EU || (frame_id) == 0x0C030A04U)
+#define DC_POWER_THRESHOLD 1U  // kW; 0 is a normal awake reading
 
 // Is a charge-power sample fresh? A clock reading older than the sample means
 // the clock was reset (or the sample predates the caller's epoch), which is
@@ -271,10 +272,10 @@ static bool power_sample_is_live(int64_t updated_at_us, int64_t now_us) {
     return age_us >= 0 && age_us <= CHARGING_POWER_STALE_US;
 }
 
-// Is either charge-power source reporting right now? AC (0x3B7) and DC (0x30E)
-// are independent frames sent by different modules, so either one being fresh
-// means power is flowing; a car that only ever sends one of them still reads as
-// charging.
+// Is either charge-power source reporting right now? A fresh AC sample is
+// enough: 0x3B7 only exists while a session runs. 0x30E also reads 0 while the
+// VCMS is awake, so the DC field needs at least DC_POWER_THRESHOLD kW. 
+// True for AC or DC charging.
 // This is a little bit of a hack to cover for our lack of understanding of `0x038`.
 // It might be possible to use `0x038` or other nearby frames to disambiguate the two
 // byte 0 == `0x06` meanings, but that's not done yet and this works. 
@@ -288,19 +289,17 @@ static bool charging_power_is_live(int64_t now_us) {
     }
 
     if (egmp_get_dc_charging_power(&dc_power)
-            && power_sample_is_live(dc_power.updated_at_us, now_us)) {
+            && power_sample_is_live(dc_power.updated_at_us, now_us)
+            && dc_power.kw >= DC_POWER_THRESHOLD) {
         return true;
     }
 
     return false;
 }
 
-// A charging session is 0x038 byte 0's 0x06 with the OBC reporting a charge
-// power. Byte 1 is not consulted: its 0x8D/0xAB split does not separate a
-// session from a remote wake, because 0x8D also occurs at 0 kW and 0xAB covers
-// both the boot/wake transient and a 120 V Level 1 charge.
-// charging_power_is_live() might be sufficient for this, but the idea is to
-// disambiguate the `0x038` byte 0 signal.
+// A charging session is 0x038 byte 0's 0x06 with a live charge-power sample.
+// A plugged-in, not-charging car reads 0x01, not 0x06, so it never reaches
+// here. 
 static bool charging_session_active(uint16_t power_status, int64_t now_us) {
     return POWER_STATUS_CHARGING_OR_WAKE(power_status)
            && charging_power_is_live(now_us);
@@ -1627,16 +1626,14 @@ static void precondition_global_rx(sm_t *sm, const twai_message_t *to_push, can_
             &platform.power_status_valid, true, memory_order_release
         );
 
-        // A charging session is byte 0's 0x06 plus a live AC charge-power
-        // sample (0x3B7 / 0x0EC3B502).
-        if (to_push->data_length_code >= 1U) {
-            int64_t now_us = sm_now(sm);
-            egmp_car_power_t power = {
-                .charging_session = charging_session_active(power_status, now_us),
-                .updated_at_us = now_us,
-            };
-            xQueueOverwrite(car_power_queue, &power);
-        }
+        // A charging session is byte 0's 0x06 plus a live AC (0x3B7 /
+        // 0x0EC3B502) or DC (0x30E / 0x0C030A04) charge-power sample.
+        int64_t now_us = sm_now(sm);
+        egmp_car_power_t power = {
+            .charging_session = charging_session_active(power_status, now_us),
+            .updated_at_us = now_us,
+        };
+        xQueueOverwrite(car_power_queue, &power);
 
         ready_status_t ready = POWER_STATUS_READY(to_push->data[0])
                                ? READY_STATUS_READY : READY_STATUS_NOT_READY;
@@ -2036,9 +2033,8 @@ int egmp_car_power_state(void) {
     case 0x04U:
         return CAR_POWER_STATE_READY;
     case 0x06U:
-        // 0x06 is "plugged in or remotely woken up". The OBC's charge power is
-        // what separates the two; byte 1 does not.
-        // A little hacky, but this works.
+        // 0x06 is the remote-wake transient (a plugged-in, idle car reads
+        // 0x01). The charge power separates a session from the transient.
         return charging_session_active(power_status, esp_timer_get_time())
                ? CAR_POWER_STATE_CHARGING_SESSION : CAR_POWER_STATE_REMOTE_WAKE;
     default:

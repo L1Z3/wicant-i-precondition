@@ -410,7 +410,8 @@ static void adc_task(void *pvParameters)
         // car looks on if either the hot-when-on sense pin is above the fixed
         // CAR_ON_THRESHOLD_V (pin-equipped boards only), or the CAN-derived
         // power state (0x038, or the 29-bit 0x00C03503 on Ioniq 6) is READY or
-        // above.
+        // above: a charging session or the remote-wake transient. A plugged-in,
+        // idle car reads 0x01 and stays sleepable.
         //
         // NOTE: neither signal is guaranteed to be reachable today, so this
         // condition may never fire on some setups. Without the sense pin the

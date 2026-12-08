@@ -1408,10 +1408,10 @@ char *config_server_get_status_json(bool remove_sensitive_info)
 
 	if (egmp_get_car_power(&car_power)) {
         cJSON_AddBoolToObject(root, "car_power_valid", true);
-        // A charging session is active: 0x038 byte 0 = 0x06 plus a live 0x3B7
-        // charge-power sample. Byte 1 meaning is not totally clear and not used. `plugged_in` is
-        // the old name, kept for a release so external pages/scripts reading it
-        // do not break.
+        // A charging session is active: 0x038 byte 0 = 0x06 plus a live AC
+        // (0x3B7) or DC (0x30E) charge-power sample. Byte 1 meaning is not
+        // totally clear and not used. `plugged_in` is the old name, kept for a
+        // release so external pages/scripts reading it do not break.
         cJSON_AddBoolToObject(root, "charging_session", car_power.charging_session);
         cJSON_AddBoolToObject(root, "plugged_in", car_power.charging_session);
         cJSON_AddNumberToObject(

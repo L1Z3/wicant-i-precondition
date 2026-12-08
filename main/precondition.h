@@ -98,16 +98,17 @@ bool car_in_ready(void);
 
 // True when the car is in READY or a higher power state: byte 0's low nibble
 // (the DBC's Power_Status_Ready signal) is >= 0x04, i.e. READY, an active
-// charging session, or the remote-wake transient. False until a power-status
-// frame is seen. Car-off sleep uses this instead of car_in_ready() so a
-// charging or remotely woken car is not mistaken for a sleeping one.
+// charging session, or the remote-wake transient. A plugged-in, not-charging
+// car reads 0x01 and is not included. False until a power-status frame is seen.
+// Car-off sleep uses this instead of car_in_ready() so a charging or remotely
+// woken car is not mistaken for a sleeping one.
 bool car_in_ready_or_above(void);
 
 // Decoded 0x038/0x00C03503 power state. 0x00/0x01/0x02/0x04/0x06 are the DBC's
-// Power_Status_Ready codes. 0x06 ("plugged in or remotely woken up") is split on
-// the OBC, not on byte 1: a fresh 0x3B7 charge-power sample makes it
-// CHARGING_SESSION, no sample is the synthetic REMOTE_WAKE. Any other nibble is
-// UNDOCUMENTED.
+// Power_Status_Ready codes. 0x06 is the remote-wake transient (the DBC calls it
+// "plugged in or remotely woken up", but a plugged-in, not-charging car reads
+// 0x01). A fresh AC or DC charge-power sample makes it CHARGING_SESSION; no
+// sample is the synthetic REMOTE_WAKE. Any other nibble is UNDOCUMENTED.
 typedef enum {
     CAR_POWER_STATE_UNKNOWN = -1,           // no power-status frame seen yet
     CAR_POWER_STATE_UNDOCUMENTED = -2,      // nibble not in the DBC VAL_ table
@@ -116,7 +117,7 @@ typedef enum {
     CAR_POWER_STATE_ON_NOT_READY = 0x02,    // 2 "ON_Not_Ready"
     CAR_POWER_STATE_READY = 0x04,           // 4 "READY"
     CAR_POWER_STATE_CHARGING_SESSION = 0x06, // 6 with a live charge power (AC or DC)
-    CAR_POWER_STATE_REMOTE_WAKE = 0x07,     // 6 without one: plugged or woken, idle
+    CAR_POWER_STATE_REMOTE_WAKE = -3,       // 6 without a charge sample: remote-wake transient
 } egmp_car_power_state_t;
 
 // Latest decoded power state, for display. CAR_POWER_STATE_UNKNOWN until the
