@@ -70,6 +70,10 @@ int8_t config_server_precon_button(void) { return cfg_button; }
 int8_t config_server_precon_mode(void) { return cfg_mode; }
 int8_t config_server_precon_press(void) { return cfg_press; }
 int8_t config_server_get_fwd_mode(void) { return FWD_MODE_MITM; }
+// climate.c asks for the bus roles even when the suite never arms it; the
+// rig's defaults keep the calls harmless.
+uint8_t config_server_get_ican_bus(void) { return 0; }
+uint8_t config_server_get_mcan_bus(void) { return 1; }
 
 // Track popup behavior has its own suite. These stubs keep this test focused
 // on precondition behavior while still exercising the global-hook delegation.

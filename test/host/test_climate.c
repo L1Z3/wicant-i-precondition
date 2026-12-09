@@ -42,6 +42,11 @@ static int8_t stub_fwd_mode = FWD_MODE_MITM;
 
 int8_t config_server_get_fwd_mode(void) { return stub_fwd_mode; }
 
+// Bus roles: the rig's defaults, I-CAN on bus 0 and M-CAN on bus 1. The same
+// mapping the device uses unless the user swaps the two ports.
+uint8_t config_server_get_ican_bus(void) { return 0; }
+uint8_t config_server_get_mcan_bus(void) { return 1; }
+
 // ********************* expected payloads *********************
 
 // 0x4F1 byte 1 bit 4: the head unit's session bit, which is what brings the

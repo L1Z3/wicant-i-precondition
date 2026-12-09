@@ -1582,10 +1582,28 @@
                 <tr class="can1_row" style="display:none">
                     <td>CAN Connection Mode:</td>
                     <td>
-                        <select id="can_fwd_mode" name="can_fwd_mode" onchange="submit_enable();">
+                        <select id="can_fwd_mode" name="can_fwd_mode" onchange="submit_enable(); updateCanRoleRows();">
                             <option value="mitm">MITM (forward between buses)</option>
                             <option value="parallel">Parallel (no forwarding)</option>
                             <option value="independent">Independent (both buses Rx/Tx)</option>
+                        </select>
+                    </td>
+                </tr>
+                <tr class="can1_row" style="display:none" id="can_role_row_0">
+                    <td>Bus 1 Assignment:</td>
+                    <td>
+                        <select id="can_role_bus0" name="can_role_bus0" onchange="canRoleChanged(this);">
+                            <option value="ican" selected>I-CAN</option>
+                            <option value="mcan">M-CAN</option>
+                        </select>
+                    </td>
+                </tr>
+                <tr class="can1_row" style="display:none" id="can_role_row_1">
+                    <td>Bus 2 Assignment:</td>
+                    <td>
+                        <select id="can_role_bus1" name="can_role_bus1" onchange="canRoleChanged(this);">
+                            <option value="ican">I-CAN</option>
+                            <option value="mcan" selected>M-CAN</option>
                         </select>
                     </td>
                 </tr>
@@ -2858,6 +2876,16 @@ function loadAutoTable(jsonData) {
 				if (obj.can_fwd_mode) {
 					document.getElementById("can_fwd_mode").value = obj.can_fwd_mode;
 				}
+				// Bus assignment only matters (and is only shown) in
+				// Independent mode; the generic can1_row loop above already
+				// revealed the rows, so this hides them again when needed.
+				if (obj.can_role_bus0) {
+					document.getElementById("can_role_bus0").value = obj.can_role_bus0;
+				}
+				if (obj.can_role_bus1) {
+					document.getElementById("can_role_bus1").value = obj.can_role_bus1;
+				}
+				updateCanRoleRows();
 			}
             // The CAN-derived READY state is shown on every board: it is the
             // only car-on signal without the sense pin, and a useful
@@ -3197,6 +3225,8 @@ function loadAutoTable(jsonData) {
 		obj["can1_mode"] = document.getElementById("can1_mode").value;
 		obj["can1_en"] = document.getElementById("can1_en").value;
 		obj["can_fwd_mode"] = document.getElementById("can_fwd_mode").value;
+		obj["can_role_bus0"] = document.getElementById("can_role_bus0").value;
+		obj["can_role_bus1"] = document.getElementById("can_role_bus1").value;
 		obj["port_type"] = document.getElementById("port_type").value;
 		obj["port"] = document.getElementById("tcp_port_value").value;
 		obj["ap_pass"] = document.getElementById("ap_pass_value").value;
@@ -3373,6 +3403,40 @@ function loadAutoTable(jsonData) {
 			hint.textContent = text;
 			hint.style.display = text ? "block" : "none";
 		}
+	}
+
+	// Bus assignment is only meaningful in Independent mode, where each port is
+	// one of the two car buses. The rows live with the other can1_row entries,
+	// so the multi-bus check has already run; this adds the mode check on top.
+	function updateCanRoleRows() {
+		const mode = document.getElementById("can_fwd_mode");
+		const independent = !!mode && mode.value === "independent";
+		for (const index of [0, 1]) {
+			const row = document.getElementById("can_role_row_" + index);
+			if (!row) {
+				continue;
+			}
+			row.style.display = independent ? "" : "none";
+			const select = document.getElementById("can_role_bus" + index);
+			if (select) {
+				select.disabled = !independent;
+			}
+		}
+	}
+
+	// One bus must be I-CAN and the other M-CAN. Rather than refuse the change,
+	// flip the other select: the user just said which bus this one is.
+	function canRoleChanged(changed) {
+		const index = changed.id === "can_role_bus0" ? 0 : 1;
+		const other = document.getElementById("can_role_bus" + (1 - index));
+		if (!other || other.value !== changed.value) {
+			return;
+		}
+		other.value = changed.value === "ican" ? "mcan" : "ican";
+		const otherName = other.id === "can_role_bus0" ? "Bus 1" : "Bus 2";
+		showNotification(otherName + " is now " +
+			(other.value === "ican" ? "I-CAN" : "M-CAN") +
+			": one bus must be I-CAN and the other M-CAN.", "yellow");
 	}
 
 	function remoteCommand(command) {

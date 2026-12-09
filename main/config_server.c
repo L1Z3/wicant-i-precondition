@@ -140,6 +140,8 @@ const char device_config_default[] = R"json({
 "can1_mode":"normal",
 "can1_en":"enable",
 "can_fwd_mode":"mitm",
+"can_role_bus0":"ican",
+"can_role_bus1":"mcan",
 "port_type":"tcp",
 "port":"3333",
 "ap_pass":"@meatpi#",
@@ -432,6 +434,19 @@ int8_t config_server_get_fwd_mode(void)
 int8_t config_server_get_fwd_en(void)
 {
 	return (config_server_get_fwd_mode() == FWD_MODE_MITM) ? 1 : 0;
+}
+
+// Which bus carries the I-CAN in Independent mode. Bus 0's stored role is the
+// source of truth; bus 1 always takes the opposite role, so a half-written or
+// duplicated pair still resolves to a usable mapping.
+uint8_t config_server_get_ican_bus(void)
+{
+	return (strcmp(device_config.can_role_bus0, "mcan") == 0) ? 1 : 0;
+}
+
+uint8_t config_server_get_mcan_bus(void)
+{
+	return (config_server_get_ican_bus() == 0) ? 1 : 0;
 }
 
 int8_t config_server_get_port_type(void)
@@ -1724,6 +1739,8 @@ char *config_server_get_status_json(bool remove_sensitive_info)
 	cJSON_AddStringToObject(root, "can1_mode", device_config.can1_mode);
 	cJSON_AddStringToObject(root, "can1_en", device_config.can1_en);
 	cJSON_AddStringToObject(root, "can_fwd_mode", device_config.can_fwd_mode);
+	cJSON_AddStringToObject(root, "can_role_bus0", device_config.can_role_bus0);
+	cJSON_AddStringToObject(root, "can_role_bus1", device_config.can_role_bus1);
 #endif
 	cJSON_AddStringToObject(root, "port_type", device_config.port_type);
 	cJSON_AddStringToObject(root, "port", device_config.port);
@@ -3301,6 +3318,38 @@ static void config_server_load_cfg(char *cfg)
 		strlcpy(device_config.can_fwd_mode, key->valuestring, sizeof(device_config.can_fwd_mode));
 	}
 	ESP_LOGI(TAG, "device_config.can_fwd_mode: %s", device_config.can_fwd_mode);
+	//*****
+
+	//*****
+	// Per-port bus role for Independent mode. Optional (older config files do
+	// not have it); the pair is kept consistent, so a missing or malformed
+	// entry cannot leave both ports claiming the same bus.
+	key = cJSON_GetObjectItem(root,"can_role_bus0");
+	if(key == 0 || !cJSON_IsString(key) ||
+	   (strcmp(key->valuestring, "ican") != 0 &&
+	    strcmp(key->valuestring, "mcan") != 0))
+	{
+		strcpy(device_config.can_role_bus0, "ican");
+	}
+	else
+	{
+		strlcpy(device_config.can_role_bus0, key->valuestring, sizeof(device_config.can_role_bus0));
+	}
+	key = cJSON_GetObjectItem(root,"can_role_bus1");
+	if(key == 0 || !cJSON_IsString(key) ||
+	   (strcmp(key->valuestring, "ican") != 0 &&
+	    strcmp(key->valuestring, "mcan") != 0) ||
+	   strcmp(key->valuestring, device_config.can_role_bus0) == 0)
+	{
+		strcpy(device_config.can_role_bus1,
+		       (strcmp(device_config.can_role_bus0, "ican") == 0) ? "mcan" : "ican");
+	}
+	else
+	{
+		strlcpy(device_config.can_role_bus1, key->valuestring, sizeof(device_config.can_role_bus1));
+	}
+	ESP_LOGI(TAG, "device_config.can_role_bus0: %s, can_role_bus1: %s",
+	         device_config.can_role_bus0, device_config.can_role_bus1);
 	//*****
 
 	//*****

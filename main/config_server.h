@@ -103,6 +103,11 @@ typedef struct _device_config
 	char can1_mode[65];
 	char can1_en[10];
 	char can_fwd_mode[16];
+	// What each physical CAN port carries in Independent mode: "ican" or
+	// "mcan". The two are always kept different (see
+	// config_server_get_ican_bus()).
+	char can_role_bus0[8];
+	char can_role_bus1[8];
 	char port_type[65];
 	char port[65];
 	char ap_pass[65];
@@ -173,6 +178,11 @@ typedef enum {
 
 int8_t config_server_get_fwd_mode(void);
 int8_t config_server_get_fwd_en(void);
+// WHICH bus carries the I-CAN and the M-CAN (0 or 1), from the per-port role
+// set in Independent mode. Bus 0's role decides; the other bus takes the
+// opposite role, so the two never collide.
+uint8_t config_server_get_ican_bus(void);
+uint8_t config_server_get_mcan_bus(void);
 int8_t config_server_get_port_type(void);
 int32_t config_server_get_port(void);
 //void config_server_wifi_connected(bool flag);

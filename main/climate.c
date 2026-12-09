@@ -90,17 +90,18 @@
 // ********************* bus wiring *********************
 //
 // The command frames are M-CAN and the heartbeat is I-CAN, so they go out on
-// opposite buses. The defaults match the two-bus test rig (I-CAN on CAN_BUS_0,
-// M-CAN on CAN_BUS_1); override either define at build time if the harness is
-// wired the other way round.
-#ifndef CLIMATE_MCAN_BUS
-#define CLIMATE_MCAN_BUS CAN_BUS_1
-#endif
-#ifndef CLIMATE_ICAN_BUS
-#define CLIMATE_ICAN_BUS CAN_BUS_0
-#endif
-#define CLIMATE_CAR_BUS CLIMATE_MCAN_BUS
-#define CLIMATE_TMU_BUS CLIMATE_ICAN_BUS
+// opposite buses. Which firmware bus carries which is a per-device setting
+// ("Bus 1 / Bus 2 Assignment" in Independent mode); the defaults put I-CAN on
+// bus 0 and M-CAN on bus 1.
+static can_bus_t climate_car_bus(void)
+{
+    return (can_bus_t)config_server_get_mcan_bus();
+}
+
+static can_bus_t climate_tmu_bus(void)
+{
+    return (can_bus_t)config_server_get_ican_bus();
+}
 
 #define CLIMATE_WAKE_FRAME_ID 0x4F1U
 #define CLIMATE_REQUEST_FRAME_ID 0x4A2U
@@ -276,7 +277,7 @@ static void send_frame_on(can_bus_t bus, uint32_t identifier,
 }
 
 static void send_climate_frame(uint32_t identifier, const uint8_t data[8]) {
-    send_frame_on(CLIMATE_CAR_BUS, identifier, data);
+    send_frame_on(climate_car_bus(), identifier, data);
 }
 
 // raw = 2T - 28, expressed in tenths of a degree so the half-degree steps the
@@ -358,7 +359,7 @@ static void send_tmu(uint8_t state, uint8_t setpoint, uint8_t command_class,
     uint8_t data[8] = {state, setpoint, 0x00U, climate.session_counter, 0x00U,
                        command_class, phase, 0x00U};
     climate.session_counter = (uint8_t)((climate.session_counter + 4U) & 0x3FU);
-    send_frame_on(CLIMATE_TMU_BUS, CLIMATE_TMU_FRAME_ID, data);
+    send_frame_on(climate_tmu_bus(), CLIMATE_TMU_FRAME_ID, data);
 }
 
 // The session announce. With the head unit talking the car is already in a
@@ -458,7 +459,7 @@ static const climate_watch_t climate_watch[] = {
 static uint32_t pack_event(uint32_t id, uint8_t first, uint8_t second,
                            can_bus_t bus) {
     return id | ((uint32_t)first << 16) | ((uint32_t)second << 24)
-           | (bus == CLIMATE_CAR_BUS ? 0U : CLIMATE_EVENT_HU);
+           | (bus == climate_car_bus() ? 0U : CLIMATE_EVENT_HU);
 }
 
 static void log_event(uint32_t event) {
@@ -659,7 +660,7 @@ void climate_rx_hook(const twai_message_t *msg, can_bus_t rx_bus) {
                               memory_order_relaxed);
         atomic_store_explicit(&climate.hu_4f1_seen, true, memory_order_relaxed);
     }
-    if (msg->identifier == CLIMATE_TMU_FRAME_ID && rx_bus == CLIMATE_TMU_BUS) {
+    if (msg->identifier == CLIMATE_TMU_FRAME_ID && rx_bus == climate_tmu_bus()) {
         // The I-CAN heartbeat. In independent bus mode this is the only proof
         // that the second bus is wired and awake, so remember the first one.
         atomic_store_explicit(&climate.tmu_seen, true, memory_order_relaxed);
@@ -688,7 +689,7 @@ void climate_rx_hook(const twai_message_t *msg, can_bus_t rx_bus) {
 }
 
 fwd_result_t climate_fwd_hook(twai_message_t *msg, can_bus_t fwd_bus) {
-    if (fwd_bus != CLIMATE_CAR_BUS) {
+    if (fwd_bus != climate_car_bus()) {
         return FWD_PASSTHROUGH;
     }
     if (!climate_blocking()) {
