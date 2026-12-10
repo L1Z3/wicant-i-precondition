@@ -1577,7 +1577,7 @@
                     </tr>
                     <tr id="charge_asleep_row" style="display:none">
                         <td></td>
-                        <td><span style="color:#991b1b; font-size:0.9rem;">Car is asleep: charge limits cannot be sent until it wakes. The controls unlock automatically once it does.</span></td>
+                        <td><span style="color:#991b1b; font-size:0.9rem;">Car is asleep: Apply sends the M-CAN wake preamble, then the limits. The car's echo confirms when it took them.</span></td>
                     </tr>
                 </table>
             </div>
@@ -2855,6 +2855,7 @@ function loadAutoTable(jsonData) {
             has_car_on_sense = !!obj.has_car_on_sense;
             document.getElementById("can_ready_state").innerHTML = obj.can_ready_state;
             carPowerState = (typeof obj.car_power_state === "number") ? obj.car_power_state : null;
+            chargeApplyPending = !!obj.charge_apply_pending;
             updateChargeLimitGate();
             if(has_car_on_sense) {
                 document.getElementById("car_on_sense_voltage_row").style.display = "";
@@ -3341,22 +3342,23 @@ function loadAutoTable(jsonData) {
 	// Latest car power state from /check_status (CAR_POWER_STATE_* in
 	// precondition.h); null until the first reply arrives.
 	var carPowerState = null;
+	// True while an Apply is queued or being delivered (the server wakes the
+	// car first if needed); disables a second Apply until the burst finishes.
+	var chargeApplyPending = false;
 	const CAR_POWER_STATE_OFF_ASLEEP = 0;
 
-	// The car sleeps with its buses off, so an injected 0x4C5 is never heard and
-	// the server rejects an Apply with 409. Grey the controls out while the car
-	// is asleep and re-check until it wakes, so they unlock without a reload.
+	// Applying while the car sleeps is allowed: the server sends the car-side
+	// wake preamble first, then the limits. Only an in-flight apply disables
+	// the button; the note explains what Apply will do in that state.
 	function updateChargeLimitGate() {
 		const asleep = carPowerState === CAR_POWER_STATE_OFF_ASLEEP;
-		const ac = document.getElementById("charge_ac_limit");
-		const dc = document.getElementById("charge_dc_limit");
 		const apply = document.getElementById("charge_apply_button");
 		const row = document.getElementById("charge_asleep_row");
-		if (!ac || !dc || !apply || !row) return;
-		ac.disabled = asleep;
-		dc.disabled = asleep;
-		apply.disabled = asleep;
+		if (!apply || !row) return;
+		apply.disabled = chargeApplyPending;
 		row.style.display = asleep ? "" : "none";
+		// Keep the note in sync while the car is asleep; the controls stay
+		// usable, so this is only a status refresh.
 		if (asleep && !window._chargeAsleepPoll) {
 			window._chargeAsleepPoll = setTimeout(function () {
 				window._chargeAsleepPoll = null;
@@ -3412,16 +3414,25 @@ function loadAutoTable(jsonData) {
 				throw err;
 			});
 		}).then(obj => {
-			showNotification('Charge limits applied: AC ' + obj.ac + '% DC ' + obj.dc + '%', 'green');
+			if (obj.waking) {
+				showNotification('Waking the car, then applying AC ' + obj.ac + '% DC ' + obj.dc + '%', 'yellow');
+			} else {
+				showNotification('Charge limits applied: AC ' + obj.ac + '% DC ' + obj.dc + '%', 'green');
+			}
+			// Both paths are queued work now: the preamble (asleep) or the
+			// burst (awake) runs in the 40 ms tick. Hold a second Apply until
+			// the burst and the car's echo have caught up.
+			chargeApplyPending = true;
+			updateChargeLimitGate();
 			// Committed target: don't let a lagging car echo snap the slider
 			// back to the old value after a successful apply.
 			chargeLimitEdited = true;
-			setTimeout(checkStatus, 200);
-		}).catch(e => {
-			if (e.status === 409) {
-				carPowerState = CAR_POWER_STATE_OFF_ASLEEP;
+			setTimeout(checkStatus, 1500);
+			setTimeout(function () {
+				chargeApplyPending = false;
 				updateChargeLimitGate();
-			}
+			}, 4000);
+		}).catch(e => {
 			showNotification('Failed to apply charge limits: ' + e.message, 'red');
 			revertChargeLimitToCar();
 		});

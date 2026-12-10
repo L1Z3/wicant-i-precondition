@@ -24,7 +24,7 @@ MAIN := ../../main
 FW_FILES := utf8_utf16_converter.c utf8_utf16_converter.h hsm.c hsm.h beep.c beep.h \
 	isotp_tx.c isotp_tx.h track_popup.c track_popup.h \
 	precondition.c precondition.h persistent_settings.c persistent_settings.h \
-	slcan.c slcan.h car_settings.c car_settings.h
+	slcan.c slcan.h car_settings.c car_settings.h car_wake.c car_wake.h
 # firmware sources linked into every test binary (tests that #include a
 # source instead, for introspection, don't list it here)
 LINK_SRCS := build/src/hsm.c
@@ -66,7 +66,8 @@ build/test_beep_single_bus: test_beep.c $(FW_COPIES) $(HEADERS) | build/src
 build/test_%: test_%.c $(FW_COPIES) $(HEADERS) | build/src
 	$(CC) $(CFLAGS) $(CPPFLAGS) -DEXPECT_CAN_BUS_COUNT=2 -o $@ $< $(LINK_SRCS) \
 		$(if $(filter test_isotp_tx.c test_track_popup.c,$<),build/src/isotp_tx.c) \
-		$(if $(filter test_track_popup.c,$<),build/src/utf8_utf16_converter.c)
+		$(if $(filter test_track_popup.c,$<),build/src/utf8_utf16_converter.c) \
+		$(if $(filter test_car_settings.c,$<),build/src/car_wake.c)
 
 # Explicit rules, so they win over the build/test_% pattern above: the same
 # suites with the one-bus board's CAN_BUS_COUNT. The stub in stubs/can.h is
@@ -75,7 +76,7 @@ build/test_precondition_1bus: test_precondition.c $(FW_COPIES) $(HEADERS) | buil
 	$(CC) $(CFLAGS) $(CPPFLAGS) -DCAN_BUS_COUNT=1 -DEXPECT_CAN_BUS_COUNT=1 -o $@ $< $(LINK_SRCS)
 
 build/test_car_settings_1bus: test_car_settings.c $(FW_COPIES) $(HEADERS) | build/src
-	$(CC) $(CFLAGS) $(CPPFLAGS) -DCAN_BUS_COUNT=1 -DEXPECT_CAN_BUS_COUNT=1 -o $@ $< $(LINK_SRCS)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -DCAN_BUS_COUNT=1 -DEXPECT_CAN_BUS_COUNT=1 -o $@ $< $(LINK_SRCS) build/src/car_wake.c
 
 clean:
 	rm -rf build

@@ -53,6 +53,24 @@ charge_limit_pair_t charge_limit_get_reported(void);
 // and is still fresh; *out is filled either way.
 bool charge_limit_get_reply(charge_limit_reply_t *out);
 
+// Result of charge_limit_apply(): bad target, queued for an awake car, or
+// queued behind the wake preamble because the car is asleep.
+typedef enum {
+    CHARGE_LIMIT_APPLY_INVALID = 0,
+    CHARGE_LIMIT_APPLY_SENDING,
+    CHARGE_LIMIT_APPLY_WAKING,
+} charge_limit_apply_result_t;
+
+// Set the target and queue its delivery. An awake car gets the usual 0x4C5
+// active burst; a sleeping (or not-yet-seen) car gets the car-side wake
+// preamble first, then the same burst. Timing stays in car_settings_tick().
+charge_limit_apply_result_t charge_limit_apply(charge_limit_pair_t target);
+
+// True from charge_limit_apply() until the delivery burst (and its wake
+// preamble, if any) finishes. For the status page.
+bool charge_limit_apply_busy(void);
+bool charge_limit_apply_waking(void);
+
 void car_settings_can_rx_hook(twai_message_t *to_push, can_bus_t rx_bus);
 
 #endif

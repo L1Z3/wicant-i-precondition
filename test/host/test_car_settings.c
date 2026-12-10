@@ -16,6 +16,7 @@
 #include "freertos/semphr.h"
 #include "can.h"
 #include "config_server.h"
+#include "precondition.h"
 #include "car_settings.h"
 
 // ---- stubs ----
@@ -23,11 +24,13 @@ static int cfg_ac = CHARGE_LIMIT_DEFAULT;
 static int cfg_dc = CHARGE_LIMIT_DEFAULT;
 static int persisted_ac = -1;
 static int persisted_dc = -1;
+static int fake_power_state = CAR_POWER_STATE_READY;
 
 int config_server_get_charge_ac_limit(void) { return cfg_ac; }
 int config_server_get_charge_dc_limit(void) { return cfg_dc; }
 void config_server_set_charge_ac_limit(uint8_t percent) { persisted_ac = percent; }
 void config_server_set_charge_dc_limit(uint8_t percent) { persisted_dc = percent; }
+int egmp_car_power_state(void) { return fake_power_state; }
 
 typedef struct {
     can_bus_t bus;
@@ -59,6 +62,8 @@ static void start(int ac_percent, int dc_percent) {
     persisted_dc = -1;
     sent_count = 0;
     send_fail = false;
+    // most suites exercise the awake path; the wake tests override this
+    fake_power_state = CAR_POWER_STATE_READY;
     // non-zero so a reply at "t = 0" cannot collide with the never-answered
     // sentinel in the conflict latch
     fake_now = 1000000;
@@ -78,7 +83,9 @@ static void rx_frame(uint32_t id, const uint8_t *data, uint8_t dlc, can_bus_t bu
 // template the firmware is expected to replay
 static const uint8_t CMD_TMPL[8] = {0x11, 0x22, 0x33, 0x44, 0x00, 0x00, 0x77, 0x88};
 static const uint8_t CMD_TMPL_B[8] = {0xA1, 0xB2, 0xC3, 0xD4, 0x00, 0x00, 0xE7, 0xF8};
-static const uint8_t NO_TMPL[8] = {0};
+// Active frames with no observed 0x4C5 replay the measured canonical shape;
+// only D5/D6 are replaced by the target.
+static const uint8_t CANONICAL_TMPL[8] = {0xFF, 0xFF, 0x3F, 0xFF, 0, 0, 0xFF, 0xFF};
 
 static void rx_cmd(uint8_t d5, uint8_t d6, can_bus_t bus) {
     uint8_t d[8];
@@ -241,8 +248,8 @@ static void run_bus_filtering(void) {
     int ticks = tick_until_sent(130); // ~125 ticks = 5 s left of the 10 s
     CHECK(ticks <= 130);
     CHECK(sent_count == 1);
-    // no template was learned: replay bytes are zero
-    check_cmd_frame(0, false, NO_TMPL, 0xC8, 0xC8);
+    // no template was learned: the measured canonical shape is replayed
+    check_cmd_frame(0, false, CANONICAL_TMPL, 0xC8, 0xC8);
 #else
     // single-bus board: HEAD_UNIT_BUS falls back to the car bus, so both IDs
     // are accepted on CAN_BUS_0
@@ -280,8 +287,8 @@ static void run_quiet_fallback_burst(void) {
 
     advance_ticks(3); // passive tail, all 0xFF
     CHECK(sent_count == 6);
-    check_cmd_frame(3, true, NO_TMPL, 0, 0);
-    check_cmd_frame(5, true, NO_TMPL, 0, 0);
+    check_cmd_frame(3, true, CANONICAL_TMPL, 0, 0);
+    check_cmd_frame(5, true, CANONICAL_TMPL, 0, 0);
 
     // one burst per quiet episode: no re-arm while the bus stays quiet
     advance_ticks(50);
@@ -310,11 +317,11 @@ static void run_quiet_fallback_without_template(void) {
     sent_count = 0;
 
     // no 0x4C5 ever seen: the timeout runs from bus-up and the active frame
-    // carries the target with no template to replay
+    // carries the target on the measured canonical shape
     int ticks = tick_until_sent(300);
     CHECK(ticks > 0 && ticks <= 260);
     CHECK(sent_count == 1);
-    check_cmd_frame(0, false, NO_TMPL, 0xC8, 0xC8);
+    check_cmd_frame(0, false, CANONICAL_TMPL, 0xC8, 0xC8);
 }
 
 static void run_quiet_fallback_ignores_short_command(void) {
@@ -332,7 +339,7 @@ static void run_quiet_fallback_ignores_short_command(void) {
     int ticks = tick_until_sent(130);
     CHECK(ticks <= 130);
     CHECK(sent_count == 1);
-    check_cmd_frame(0, false, NO_TMPL, 0xC8, 0xC8);
+    check_cmd_frame(0, false, CANONICAL_TMPL, 0xC8, 0xC8);
 }
 
 static void run_short_template_dlc(void) {
@@ -367,7 +374,7 @@ static void run_conflict_burst_and_latch(void) {
     advance_ticks(1); // +120 ms
     CHECK(sent_count == 1);
     // no 0x4C5 was ever seen, so only D5/D6 are set
-    check_cmd_frame(0, false, NO_TMPL, 0xC8, 0xC8);
+    check_cmd_frame(0, false, CANONICAL_TMPL, 0xC8, 0xC8);
 
     advance_ticks(2);
     CHECK(sent_count == 3);
@@ -401,7 +408,7 @@ static void run_conflict_burst_and_latch(void) {
     sent_count = 0;
     tick_until_sent(10);
     CHECK(sent_count == 1);
-    check_cmd_frame(0, false, NO_TMPL, charge_limit_percent_to_raw(70),
+    check_cmd_frame(0, false, CANONICAL_TMPL, charge_limit_percent_to_raw(70),
                     charge_limit_percent_to_raw(70));
 }
 
@@ -422,10 +429,10 @@ static void run_probe_burst_and_adoption(void) {
     car_settings_bus_up();
     tick1();
     CHECK(sent_count == 1);
-    check_cmd_frame(0, true, NO_TMPL, 0, 0);
+    check_cmd_frame(0, true, CANONICAL_TMPL, 0, 0);
     advance_ticks(2);
     CHECK(sent_count == 3); // passive burst only, no active frames
-    check_cmd_frame(2, true, NO_TMPL, 0, 0);
+    check_cmd_frame(2, true, CANONICAL_TMPL, 0, 0);
     advance_ticks(5);
     CHECK(sent_count == 3);
 
@@ -495,6 +502,102 @@ static void run_passive_inject_failure_ends_burst(void) {
     CHECK(sent_count == 1); // no retries, no remaining passive frames
 }
 
+static void check_wake_frame(int idx, int step) {
+    CHECK_MSG(idx < sent_count, "wake frame %d missing", idx);
+    if (idx >= sent_count) {
+        return;
+    }
+    CHECK(sent[idx].bus == CAN_BUS_0);
+    if (step < 3) {
+        CHECK(sent[idx].msg.identifier == 0x4F1);
+        CHECK(sent[idx].msg.data_length_code == 2);
+        CHECK(sent[idx].msg.data[0] == 0x00);
+        CHECK(sent[idx].msg.data[1] == 0xD0);
+    } else {
+        CHECK(sent[idx].msg.identifier == 0x4A2);
+        CHECK(sent[idx].msg.data_length_code == 8);
+        CHECK(sent[idx].msg.data[0] == 0 && sent[idx].msg.data[1] == 0);
+        CHECK(sent[idx].msg.data[2] == 0xF3);
+        CHECK(sent[idx].msg.data[3] == (step < 6 ? 0x43 : 0xC3));
+        for (int i = 4; i < 8; i++) {
+            CHECK(sent[idx].msg.data[i] == 0);
+        }
+    }
+}
+
+static void run_apply_asleep_wakes_first(void) {
+    start(100, 100);
+    fake_power_state = CAR_POWER_STATE_OFF_ASLEEP;
+    sent_count = 0;
+
+    charge_limit_apply_result_t r =
+        charge_limit_apply((charge_limit_pair_t){.ac_percent = 90, .dc_percent = 70});
+    CHECK(r == CHARGE_LIMIT_APPLY_WAKING);
+    CHECK(charge_limit_apply_busy());
+    CHECK(charge_limit_get_target().ac_percent == 90);
+    CHECK(charge_limit_get_target().dc_percent == 70);
+
+    // Nine preamble frames, one per tick: 0x4F1 D0 x3, F3 43 x3, F3 C3 x3.
+    for (int step = 0; step < 9; step++) {
+        tick1();
+        CHECK(sent_count == step + 1);
+        check_wake_frame(step, step);
+    }
+    CHECK(!charge_limit_apply_waking()); // handover to the 0x4C5 burst
+
+    // Then the normal active burst with the canonical no-template shape.
+    for (int i = 0; i < 3; i++) {
+        tick1();
+        check_cmd_frame(9 + i, false, CANONICAL_TMPL, 0xB4, 0x8C);
+    }
+    tick1(); // one idle tick between phases
+    CHECK(sent_count == 12);
+    for (int i = 0; i < 3; i++) {
+        tick1();
+        check_cmd_frame(12 + i, true, CANONICAL_TMPL, 0, 0);
+    }
+    CHECK(!charge_limit_apply_busy());
+}
+
+static void run_apply_awake_skips_wake(void) {
+    start(100, 100);
+    fake_power_state = CAR_POWER_STATE_READY;
+    sent_count = 0;
+
+    charge_limit_apply_result_t r =
+        charge_limit_apply((charge_limit_pair_t){.ac_percent = 90, .dc_percent = 70});
+    CHECK(r == CHARGE_LIMIT_APPLY_SENDING);
+    CHECK(charge_limit_apply_busy());
+
+    tick1();
+    check_cmd_frame(0, false, CANONICAL_TMPL, 0xB4, 0x8C);
+    CHECK(sent[0].msg.identifier == 0x4C5); // no 0x4F1 on the awake path
+    advance_ticks(2);
+    tick1(); // gap
+    for (int i = 0; i < 3; i++) {
+        tick1();
+        check_cmd_frame(3 + i, true, CANONICAL_TMPL, 0, 0);
+    }
+    CHECK(!charge_limit_apply_busy());
+}
+
+static void run_apply_invalid_target(void) {
+    start(100, 100);
+    CHECK(charge_limit_apply((charge_limit_pair_t){.ac_percent = 40, .dc_percent = 70})
+          == CHARGE_LIMIT_APPLY_INVALID);
+    CHECK(!charge_limit_apply_busy());
+}
+
+static void run_apply_send_failure_clears(void) {
+    start(100, 100);
+    fake_power_state = CAR_POWER_STATE_READY;
+    send_fail = true;
+    CHECK(charge_limit_apply((charge_limit_pair_t){.ac_percent = 90, .dc_percent = 70})
+          == CHARGE_LIMIT_APPLY_SENDING);
+    tick1();
+    CHECK(!charge_limit_apply_busy()); // aborted burst must not stay pending
+}
+
 // ---- suite table ----
 // each suite runs in its own forked process: the module's state is all
 // process statics
@@ -516,6 +619,10 @@ static const suite_t suites[] = {
     {"probe burst and adoption", run_probe_burst_and_adoption},
     {"inject failure ends the active burst", run_inject_failure_ends_burst},
     {"inject failure ends the passive burst", run_passive_inject_failure_ends_burst},
+    {"apply to an asleep car wakes first", run_apply_asleep_wakes_first},
+    {"apply to an awake car skips the wake", run_apply_awake_skips_wake},
+    {"apply rejects a bad target", run_apply_invalid_target},
+    {"apply send failure clears pending", run_apply_send_failure_clears},
 };
 #define NUM_SUITES (sizeof(suites) / sizeof(suites[0]))
 

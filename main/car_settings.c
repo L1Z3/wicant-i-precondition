@@ -8,9 +8,11 @@
 // Pure-inject design: forwarded 0x4C5 frames are never touched; our limits
 // are enforced with our own frames only.
 #include "car_settings.h"
+#include "car_wake.h"
 #include "config_server.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "precondition.h"
 #include <string.h>
 #include "freertos/semphr.h"
 
@@ -46,6 +48,13 @@
 #define CHARGE_LIMIT_RAW_OFF 0xFFU
 #define CHARGE_LIMIT_RAW_MIN (CHARGE_LIMIT_MIN * 2U)
 #define CHARGE_LIMIT_RAW_MAX (CHARGE_LIMIT_MAX * 2U)
+
+// Shape to use before any 0x4C5 has been observed. A real head-unit frame is
+// `FF FF 3F FF <ac> <dc> FF FF`; only D5/D6 vary with the limits, so the
+// other bytes are the measured values instead of zeros.
+static const uint8_t s_default_cmd[8] = {
+    0xFF, 0xFF, 0x3F, 0xFF, 0x00, 0x00, 0xFF, 0xFF,
+};
 
 // Inject our limits when no 0x4C5 is seen on the bus for this long (one
 // burst per quiet episode; re-arms once traffic reappears).
@@ -136,6 +145,12 @@ static bool s_probe_await_reply;
 // Last answered conflict (reported, target) pair, see conflict_latch_t.
 static conflict_latch_t s_conflict;
 
+// Request queued by charge_limit_apply() and the wake phase it may be
+// running. s_apply_pending stays set until the delivery burst's passive tail
+// finishes (or the burst aborts), so the status page can show progress.
+static bool s_apply_pending;
+static bool s_apply_waking;
+
 // ---------------------------------------------------------------------------
 // Burst sequencing state: touched only by the precondition task (through
 // car_settings_tick), so no locking is needed or wanted here.
@@ -144,6 +159,9 @@ static burst_phase_t s_burst_phase = BURST_IDLE;
 static uint8_t s_burst_frames_left = 0U;
 static int64_t s_answered_reply_us = 0;
 static bool s_quiet_injected = false;
+static bool s_burst_from_apply;
+static bool s_wake_active;
+static uint8_t s_wake_step;
 
 // All shared state is accessed through these. s_mutex is a plain
 // (non-recursive) mutex created by car_settings_init(): never nest cs_lock().
@@ -198,8 +216,15 @@ void car_settings_init(void) {
     s_target.ac_percent = (uint8_t)config_server_get_charge_ac_limit();
     s_target.dc_percent = (uint8_t)config_server_get_charge_dc_limit();
     cs_latch_conflict(s_reported, s_target);
+    s_apply_pending = false;
+    s_apply_waking = false;
     charge_limit_pair_t target = s_target;
     cs_unlock();
+
+    s_burst_phase = BURST_IDLE;
+    s_burst_from_apply = false;
+    s_wake_active = false;
+    s_wake_step = 0;
 
     ESP_LOGI(TAG, "charge limits init AC %u%% (0x%02X) DC %u%% (0x%02X)",
              target.ac_percent, charge_limit_percent_to_raw(target.ac_percent),
@@ -280,6 +305,39 @@ bool charge_limit_get_reply(charge_limit_reply_t *out) {
         valid = false;
     }
     return valid;
+}
+
+charge_limit_apply_result_t charge_limit_apply(charge_limit_pair_t target) {
+    if (!charge_limit_set_target(target)) {
+        return CHARGE_LIMIT_APPLY_INVALID;
+    }
+
+    cs_lock();
+    s_apply_pending = true;
+    cs_unlock();
+
+    // The tick re-checks the live state; this return only tells the caller
+    // whether to show the wake notice. OFF_AWAKE already has the bus up, so
+    // only a sleeping or not-yet-seen car needs the preamble.
+    int state = egmp_car_power_state();
+    if (state == CAR_POWER_STATE_OFF_ASLEEP || state == CAR_POWER_STATE_UNKNOWN) {
+        return CHARGE_LIMIT_APPLY_WAKING;
+    }
+    return CHARGE_LIMIT_APPLY_SENDING;
+}
+
+bool charge_limit_apply_busy(void) {
+    cs_lock();
+    bool busy = s_apply_pending;
+    cs_unlock();
+    return busy;
+}
+
+bool charge_limit_apply_waking(void) {
+    cs_lock();
+    bool waking = s_apply_waking;
+    cs_unlock();
+    return waking;
 }
 
 // 0x4C5 seen on the head-unit bus: refresh the quiet timer and the injection
@@ -366,18 +424,21 @@ void car_settings_can_rx_hook(twai_message_t *to_push, can_bus_t rx_bus) {
 
 // Build and transmit a 0x4C5. Active frames carry our target in D5/D6 with
 // the other bytes replayed from the last observed frame (the DBC only defines
-// those two); with no observation yet, the rest are zero. Passive frames
-// carry 0xFF on every byte (rest state). Returns true when queued.
+// those two); with no observation yet, the measured canonical shape is used.
+// Passive frames carry 0xFF on every byte (rest state). Returns true when
+// queued.
 static bool car_settings_inject(bool passive) {
     charge_limit_pair_t target;
     uint8_t dlc = 8U;
-    uint8_t data[8] = {0};
+    uint8_t data[8];
 
     cs_lock();
     target = s_target;
     if (s_has_template) {
         dlc = s_template_dlc;
         memcpy(data, s_template_data, sizeof(data));
+    } else {
+        memcpy(data, s_default_cmd, sizeof(data));
     }
     cs_unlock();
 
@@ -418,6 +479,7 @@ typedef struct {
     int64_t quiet_ref_us;
     bool bus_up;
     bool probe_pending;
+    bool apply_pending;
     int64_t now;
 } cs_tick_view_t;
 
@@ -435,6 +497,7 @@ static cs_tick_view_t cs_take_view(void) {
     v.quiet_ref_us = s_quiet_ref_us;
     v.bus_up = s_bus_up;
     v.probe_pending = s_probe_pending;
+    v.apply_pending = s_apply_pending;
     cs_unlock();
     return v;
 }
@@ -449,11 +512,71 @@ static void burst_arm(burst_phase_t phase) {
     s_burst_frames_left = CAR_SETTINGS_BURST_COUNT;
 }
 
+// The apply's delivery (and its wake preamble, if any) is over.
+static void cs_finish_apply(void) {
+    cs_lock();
+    s_apply_pending = false;
+    s_apply_waking = false;
+    cs_unlock();
+}
+
 // can_send() failed (bus down/wedged): drop the rest of the sequence rather
 // than re-attempting every 40 ms and spamming the log. A later conflict/quiet
 // re-arm re-establishes the limits once the bus recovers.
 static void burst_abort(void) {
     s_burst_phase = BURST_IDLE;
+    if (s_burst_from_apply) {
+        s_burst_from_apply = false;
+        cs_finish_apply();
+    }
+}
+
+// A sleeping car needs the preamble; UNKNOWN covers a cold boot where no
+// 0x038 has been decoded yet.
+static bool cs_car_needs_wake(void) {
+    int state = egmp_car_power_state();
+    return state == CAR_POWER_STATE_OFF_ASLEEP || state == CAR_POWER_STATE_UNKNOWN;
+}
+
+// Queue the apply's delivery. A sleeping car gets the M-CAN wake preamble
+// first; an awake car goes straight to the 0x4C5 burst. Returns true when the
+// wake started, so the caller sends its first frame this tick.
+static bool cs_start_apply(const cs_tick_view_t *v) {
+    if (!v->apply_pending || !burst_idle() || s_wake_active) {
+        return false;
+    }
+    if (cs_car_needs_wake()) {
+        s_wake_active = true;
+        s_wake_step = 0;
+        cs_lock();
+        s_apply_waking = true;
+        cs_unlock();
+        return true;
+    }
+    s_burst_from_apply = true;
+    burst_arm(BURST_ACTIVE);
+    return false;
+}
+
+// One preamble frame per tick; then hand over to the normal active burst.
+static void cs_step_wake(void) {
+    twai_message_t frame;
+    if (!car_wake_frame(s_wake_step, &frame)
+            || can_send(CAR_BUS, &frame, 1) != ESP_OK) {
+        ESP_LOGW(TAG, "wake preamble send failed");
+        s_wake_active = false;
+        cs_finish_apply();
+        return;
+    }
+    s_wake_step++;
+    if (s_wake_step >= CAR_WAKE_STEP_COUNT) {
+        s_wake_active = false;
+        cs_lock();
+        s_apply_waking = false;
+        cs_unlock();
+        s_burst_from_apply = true;
+        burst_arm(BURST_ACTIVE);
+    }
 }
 
 // One-shot startup probe: becomes a passive burst once the machine is idle.
@@ -480,6 +603,9 @@ static void cs_arm_probe(const cs_tick_view_t *v) {
 // ~200 ms reply forever, each distinct disagreeing (reported, target) pair is
 // answered at most once.
 static void cs_arm_on_trigger(const cs_tick_view_t *v) {
+    if (v->apply_pending) {
+        return; // the apply path owns the next sequence
+    }
     int64_t cmd_last = v->cmd_seen ? v->cmd_seen_us : v->quiet_ref_us;
     bool cmd_quiet = (v->now - cmd_last) >= CAR_SETTINGS_INJECTION_TIMEOUT_US;
     bool reply_live = v->reply_seen
@@ -555,6 +681,10 @@ static void cs_step_burst(void) {
             burst_abort();
         } else if (--s_burst_frames_left == 0U) {
             s_burst_phase = BURST_IDLE;
+            if (s_burst_from_apply) {
+                s_burst_from_apply = false;
+                cs_finish_apply();
+            }
         }
         break;
     case BURST_IDLE:
@@ -571,11 +701,24 @@ static void cs_step_burst(void) {
 // never seen) gets one burst to establish the limits.
 void car_settings_tick(void) {
     cs_tick_view_t v = cs_take_view();
-    cs_arm_probe(&v);
-    cs_arm_on_trigger(&v);
     // can_send() fails fast while the bus is down; skip until bus-up so the
-    // probe/quiet fallback don't spin on an unconfigured driver.
-    if (v.bus_up) {
-        cs_step_burst();
+    // probe/quiet fallback/apply don't spin on an unconfigured driver. A
+    // pending apply stays queued and goes out once the bus comes up.
+    if (!v.bus_up) {
+        return;
     }
+    if (s_wake_active) {
+        cs_step_wake();
+        return;
+    }
+    if (v.apply_pending) {
+        if (cs_start_apply(&v)) {
+            cs_step_wake();
+            return;
+        }
+    } else {
+        cs_arm_probe(&v);
+    }
+    cs_arm_on_trigger(&v);
+    cs_step_burst();
 }

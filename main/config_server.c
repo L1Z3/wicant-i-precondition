@@ -1091,24 +1091,15 @@ static esp_err_t car_settings_set_handler(httpd_req_t *req)
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "ac/dc must be 50-100");
         return ESP_FAIL;
     }
-    // A sleeping car has its buses off, so an injected 0x4C5 is never heard.
-    // Reject instead of storing a target that cannot be delivered until the
-    // car wakes. The page greys its controls out on the same state and keeps
-    // re-checking, so no client has to poll this itself.
-    if (egmp_car_power_state() == CAR_POWER_STATE_OFF_ASLEEP) {
-        httpd_resp_set_status(req, "409 Conflict");
-        httpd_resp_set_type(req, "application/json");
-        httpd_resp_send(req,
-                        "{\"error\":\"Car is asleep; charge limits cannot be sent "
-                        "until it wakes.\"}",
-                        HTTPD_RESP_USE_STRLEN);
-        return ESP_FAIL;
-    }
     charge_limit_pair_t target = {
         .ac_percent = (uint8_t)new_ac,
         .dc_percent = (uint8_t)new_dc,
     };
-    if (!charge_limit_set_target(target)) {
+    // A sleeping car never hears a bare 0x4C5, so charge_limit_apply() queues
+    // the car-side wake preamble ahead of the usual burst. The tick runs in
+    // the precondition task, so this returns as soon as the work is queued.
+    charge_limit_apply_result_t result = charge_limit_apply(target);
+    if (result == CHARGE_LIMIT_APPLY_INVALID) {
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to set");
         return ESP_FAIL;
     }
@@ -1123,8 +1114,14 @@ static esp_err_t car_settings_set_handler(httpd_req_t *req)
     cJSON_AddNumberToObject(resp, "actual_dc", reported.dc_percent);
     cJSON_AddNumberToObject(resp, "actual_ac_raw", charge_limit_percent_to_raw(reported.ac_percent));
     cJSON_AddNumberToObject(resp, "actual_dc_raw", charge_limit_percent_to_raw(reported.dc_percent));
+    cJSON_AddBoolToObject(resp, "waking", result == CHARGE_LIMIT_APPLY_WAKING);
     char *out = cJSON_PrintUnformatted(resp);
     cJSON_Delete(resp);
+    if (result == CHARGE_LIMIT_APPLY_WAKING) {
+        // 202: queued, not yet on the bus. The page polls the status for the
+        // echo, which is the real confirmation.
+        httpd_resp_set_status(req, "202 Accepted");
+    }
     httpd_resp_set_type(req, "application/json");
     httpd_resp_send(req, out, HTTPD_RESP_USE_STRLEN);
     free(out);
@@ -1606,6 +1603,8 @@ char *config_server_get_status_json(bool remove_sensitive_info)
 		cJSON_AddNumberToObject(root, "charge_dc_limit", target.dc_percent);
 		cJSON_AddNumberToObject(root, "charge_ac_raw", charge_limit_percent_to_raw(target.ac_percent));
 		cJSON_AddNumberToObject(root, "charge_dc_raw", charge_limit_percent_to_raw(target.dc_percent));
+		cJSON_AddBoolToObject(root, "charge_apply_pending", charge_limit_apply_busy());
+		cJSON_AddBoolToObject(root, "charge_apply_waking", charge_limit_apply_waking());
 		charge_limit_reply_t reply = {0};
 		if (charge_limit_get_reply(&reply)) {
 			cJSON_AddBoolToObject(root, "charge_last_valid", true);
