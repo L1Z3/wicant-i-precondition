@@ -1570,6 +1570,13 @@
                         </td>
                     </tr>
                     <tr>
+                        <td><label for="charge_snap_10">Snap to 10% increments:</label></td>
+                        <td><input type="checkbox"
+                                   id="charge_snap_10"
+                                   checked
+                                   onchange="onChargeSnapChange(this.checked)"></td>
+                    </tr>
+                    <tr>
                         <td colspan="2"><div class="card-actions">
                             <input id="charge_apply_button" type="button" onclick="applyChargeLimit()" value="Apply Limits (no reboot)" />
                             <input id="charge_refresh_button" type="button" onclick="refreshChargeLimit()" value="Refresh from Car" />
@@ -3382,6 +3389,22 @@ function loadAutoTable(jsonData) {
 		setChargeLimitDisplay('charge_dc_', val);
 		chargeLimitEdited = true;
 		submit_enable();
+	}
+	// The sliders default to the car's 10% granularity. Unchecking allows any
+	// integer percent; checking snaps whatever is shown back onto the 10% grid.
+	function onChargeSnapChange(checked) {
+		const pairs = [['charge_ac_limit', 'charge_ac_'], ['charge_dc_limit', 'charge_dc_']];
+		pairs.forEach(function (pair) {
+			const el = document.getElementById(pair[0]);
+			if (!el) return;
+			el.step = checked ? 10 : 1;
+			if (checked) {
+				const snapped = Math.round(el.value / 10) * 10;
+				el.value = snapped;
+				setChargeLimitDisplay(pair[1], snapped);
+			}
+		});
+		chargeLimitEdited = true;
 	}
 	function applyChargeLimit() {
 		const ac = parseInt(document.getElementById('charge_ac_limit').value);
