@@ -94,12 +94,6 @@ static char s_last_addr[18];
 
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
 
-/* The identifier the user reported for the specific button.  It is only a
- * fast-path hint: association is still by service UUID.  Both byte orders are
- * accepted because the scan result and phone apps differ on display order. */
-static const uint8_t s_hint_a[6] = {0xff, 0xff, 0x12, 0xb9, 0xe9, 0x10};
-static const uint8_t s_hint_b[6] = {0x10, 0xe9, 0xb9, 0x12, 0xff, 0xff};
-
 static void addr_to_str(const uint8_t bda[6], char out[18])
 {
     snprintf(out, 18, "%02x:%02x:%02x:%02x:%02x:%02x",
@@ -184,9 +178,8 @@ static void scan_cb(const ble_scan_report_t *r, void *ctx)
 {
     (void)ctx;
     bool addr_match = s_have_bound && memcmp(r->bda, s_bound_bda, 6) == 0;
-    bool hint_match = memcmp(r->bda, s_hint_a, 6) == 0 || memcmp(r->bda, s_hint_b, 6) == 0;
     bool uuid_match = uuid_text_has_button_service(r->uuid);
-    if (!addr_match && !hint_match && !uuid_match) {
+    if (!addr_match && !uuid_match) {
         return;
     }
 
@@ -194,7 +187,6 @@ static void scan_cb(const ble_scan_report_t *r, void *ctx)
     char astr[18];
     addr_to_str(r->bda, astr);
     s_last_seen_us = now;
-    s_found_flag = true;
 
     portENTER_CRITICAL(&s_mux);
     memcpy(s_found.bda, r->bda, 6);
@@ -219,7 +211,7 @@ static void scan_cb(const ble_scan_report_t *r, void *ctx)
 
     /* A different 0xFFE0/0xFFE3 device is only adopted after a full round in
      * which the learned address was absent. */
-    if (!addr_match && !hint_match) {
+    if (!addr_match) {
         if (s_scan_round == 0) {
             return;
         }
@@ -227,6 +219,8 @@ static void scan_cb(const ble_scan_report_t *r, void *ctx)
         s_scan_round = 0;
         ESP_LOGI(TAG, "re-associated %s", astr);
     }
+
+    s_found_flag = true;
 }
 
 static void disconnect_now(void)
