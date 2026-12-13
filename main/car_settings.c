@@ -1,4 +1,5 @@
-// Charge-limit bridging for E-GMP cars.
+// Currently only used for charging limits, but can be exanded to
+// management of other E-GMP car settings.
 //
 // The Gen5W head unit commands its charge limits on 0x4C5; the car echoes the
 // limits it accepted on 0x1F9 (~200 ms periodic). This module mirrors the
@@ -17,15 +18,6 @@
 #include "freertos/semphr.h"
 
 #define TAG __func__
-
-// fallback for v300
-// note: never use `!= HEAD_UNIT_BUS` as the fallback breaks this
-#define CAR_BUS CAN_BUS_0
-#if CAN_BUS_COUNT > 1
-#define HEAD_UNIT_BUS CAN_BUS_1
-#else
-#define HEAD_UNIT_BUS CAN_BUS_0
-#endif
 
 // Head-unit charge-limit command (D5 = AC limit, D6 = DC limit, same factor
 // 0.5): only ever seen on the head-unit bus.

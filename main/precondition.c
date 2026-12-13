@@ -305,13 +305,6 @@ static bool charging_session_active(uint16_t power_status, int64_t now_us) {
            && charging_power_is_live(now_us);
 }
 
-#define CAR_BUS CAN_BUS_0
-#if CAN_BUS_COUNT > 1
-#define HEAD_UNIT_BUS CAN_BUS_1
-#else
-#define HEAD_UNIT_BUS CAN_BUS_0
-#endif
-
 #define SECONDS_UNTIL_START(elapsed, timeout) \
     (((elapsed) >= (timeout)) ? 0U : \
      (((timeout) - (elapsed)) / 1000000U))

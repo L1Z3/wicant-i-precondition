@@ -5,6 +5,15 @@
 #include <stdint.h>
 #include "hsm.h"
 
+// fallback for v300
+// note: never use `!= HEAD_UNIT_BUS` as the fallback breaks this
+#define CAR_BUS CAN_BUS_0
+#if CAN_BUS_COUNT > 1
+#define HEAD_UNIT_BUS CAN_BUS_1
+#else
+#define HEAD_UNIT_BUS CAN_BUS_0
+#endif
+
 void precondition_init(void);
 void precondition_can_rx_hook(twai_message_t *to_push, can_bus_t rx_bus);
 fwd_result_t precondition_fwd_hook(twai_message_t *to_send, can_bus_t fwd_bus);
