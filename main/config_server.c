@@ -1684,7 +1684,7 @@ static esp_err_t upload_post_handler(httpd_req_t *req)
     char filepath[FILE_PATH_MAX];
     uint32_t total_size = 0;
 
-    if(config_server_get_ble_config())
+    if(config_server_get_ble_config() && config_server_get_ble_peripherals() != 1)
     {
     	ble_disable();
     }
