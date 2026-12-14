@@ -2861,6 +2861,7 @@ function loadAutoTable(jsonData) {
             // voltage is shown only where that pin exists.
             has_car_on_sense = !!obj.has_car_on_sense;
             document.getElementById("can_ready_state").innerHTML = obj.can_ready_state;
+            // why is this changing here?
             carPowerState = (typeof obj.car_power_state === "number") ? obj.car_power_state : null;
             chargeApplyPending = !!obj.charge_apply_pending;
             updateChargeLimitGate();

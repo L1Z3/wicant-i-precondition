@@ -996,6 +996,7 @@ static esp_err_t track_popup_handler(httpd_req_t *req)
     return httpd_resp_send(req, "Track popup queued", HTTPD_RESP_USE_STRLEN);
 }
 
+// read this more carefully
 static esp_err_t car_settings_get_handler(httpd_req_t *req)
 {
     charge_limit_pair_t target = charge_limit_get_target();
@@ -1005,6 +1006,7 @@ static esp_err_t car_settings_get_handler(httpd_req_t *req)
         httpd_resp_send_500(req);
         return ESP_FAIL;
     }
+    // this seems overly complicated
     cJSON_AddNumberToObject(root, "ac", target.ac_percent);
     cJSON_AddNumberToObject(root, "dc", target.dc_percent);
     cJSON_AddNumberToObject(root, "ac_raw", charge_limit_percent_to_raw(target.ac_percent));
@@ -1036,6 +1038,7 @@ static esp_err_t car_settings_get_handler(httpd_req_t *req)
     return ESP_OK;
 }
 
+// read this more carefully
 static esp_err_t car_settings_set_handler(httpd_req_t *req)
 {
     // Accept either a query string (?ac=80&dc=90) or a JSON body
@@ -1538,6 +1541,7 @@ char *config_server_get_status_json(bool remove_sensitive_info)
 	// shown by the web UI in place of the car-on sense voltage on boards
 	// without the sense pin. The numeric code lets the page gate the charge
 	// limit controls on the car sleeping; the name is for display.
+    // this should be based on the new commits on main
 	const int car_power_state = egmp_car_power_state();
 
 	cJSON_AddStringToObject(root, "can_ready_state", car_power_state_name(car_power_state));
@@ -3861,6 +3865,7 @@ void config_server_set_charge_dc_limit(uint8_t percent)
 	snprintf(device_config.charge_dc_limit, sizeof(device_config.charge_dc_limit), "%u", percent);
 }
 
+// drop this
 void config_server_save_cfg(void)
 {
 	// Serialize device_config to JSON and write to config.json

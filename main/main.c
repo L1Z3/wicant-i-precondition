@@ -799,14 +799,14 @@ void app_main(void)
 	else if(protocol == AUTO_PID)
 	{
 		can_set_bitrate(CAN_BUS_0, can_datarate);
-can_enable(CAN_BUS_0);
+        can_enable(CAN_BUS_0);
 		car_settings_bus_up();
 		xmsg_obd_rx_queue = xQueueCreate(32, sizeof( twai_message_t) );
 		
 		elm327_init(&autopid_parser, &xmsg_obd_rx_queue, NULL);
 		autopid_init((char*)&uid[0]);
 	}
-	
+
 	if(config_server_mqtt_en_config())
 	{
 		can_set_bitrate(CAN_BUS_0, can_datarate);

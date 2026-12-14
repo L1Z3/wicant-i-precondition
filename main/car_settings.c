@@ -20,7 +20,7 @@
 #define TAG __func__
 
 // Head-unit charge-limit command (D5 = AC limit, D6 = DC limit, same factor
-// 0.5): only ever seen on the head-unit bus.
+// 0.5): only ever seen sent from the head unit
 #define CHARGE_LIMIT_CMD_FRAME_ID 0x4C5U
 #define CMD_DLC_MIN 6U
 #define CMD_AC_BYTE 4U
@@ -41,7 +41,7 @@
 #define CHARGE_LIMIT_RAW_MIN (CHARGE_LIMIT_MIN * 2U)
 #define CHARGE_LIMIT_RAW_MAX (CHARGE_LIMIT_MAX * 2U)
 
-// Shape to use before any 0x4C5 has been observed. A real head-unit frame is
+// Full message to use before any 0x4C5 has been observed. A real head-unit frame is
 // `FF FF 3F FF <ac> <dc> FF FF`; only D5/D6 vary with the limits, so the
 // other bytes are the measured values instead of zeros.
 static const uint8_t s_default_cmd[8] = {
