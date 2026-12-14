@@ -3472,8 +3472,8 @@ function loadAutoTable(jsonData) {
 				return r.json();
 			}).then(obj => {
 				if (obj.last_seen_valid) {
-					setChargeLimitDisplay('charge_ac_', obj.actual_ac);
-					setChargeLimitDisplay('charge_dc_', obj.actual_dc);
+					setChargeLimitDisplay('charge_ac_', obj.last_ac_percent);
+					setChargeLimitDisplay('charge_dc_', obj.last_dc_percent);
 				} else {
 					setChargeLimitDisplay('charge_ac_', obj.ac);
 					setChargeLimitDisplay('charge_dc_', obj.dc);
@@ -3494,8 +3494,8 @@ function loadAutoTable(jsonData) {
 					showNotification('No charge limit reply from the car seen yet', 'yellow');
 					return;
 				}
-				const ac = obj.actual_ac;
-				const dc = obj.actual_dc;
+				const ac = obj.last_ac_percent;
+				const dc = obj.last_dc_percent;
 				setChargeLimitDisplay('charge_ac_', ac);
 				setChargeLimitDisplay('charge_dc_', dc);
 				// Explicit "Refresh from Car": resume tracking the live echo.

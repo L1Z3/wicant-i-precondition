@@ -1000,7 +1000,6 @@ static esp_err_t track_popup_handler(httpd_req_t *req)
 static esp_err_t car_settings_get_handler(httpd_req_t *req)
 {
     charge_limit_pair_t target = charge_limit_get_target();
-    charge_limit_pair_t reported = charge_limit_get_reported();
     cJSON *root = cJSON_CreateObject();
     if (!root) {
         httpd_resp_send_500(req);
@@ -1011,10 +1010,6 @@ static esp_err_t car_settings_get_handler(httpd_req_t *req)
     cJSON_AddNumberToObject(root, "dc", target.dc_percent);
     cJSON_AddNumberToObject(root, "ac_raw", charge_limit_percent_to_raw(target.ac_percent));
     cJSON_AddNumberToObject(root, "dc_raw", charge_limit_percent_to_raw(target.dc_percent));
-    cJSON_AddNumberToObject(root, "actual_ac", reported.ac_percent);
-    cJSON_AddNumberToObject(root, "actual_dc", reported.dc_percent);
-    cJSON_AddNumberToObject(root, "actual_ac_raw", charge_limit_percent_to_raw(reported.ac_percent));
-    cJSON_AddNumberToObject(root, "actual_dc_raw", charge_limit_percent_to_raw(reported.dc_percent));
     charge_limit_reply_t reply = {0};
     if (charge_limit_get_reply(&reply)) {
         cJSON_AddNumberToObject(root, "last_ac_raw", reply.ac_raw);
@@ -1106,16 +1101,11 @@ static esp_err_t car_settings_set_handler(httpd_req_t *req)
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to set");
         return ESP_FAIL;
     }
-    charge_limit_pair_t reported = charge_limit_get_reported();
     cJSON *resp = cJSON_CreateObject();
     cJSON_AddNumberToObject(resp, "ac", new_ac);
     cJSON_AddNumberToObject(resp, "dc", new_dc);
     cJSON_AddNumberToObject(resp, "ac_raw", charge_limit_percent_to_raw((uint8_t)new_ac));
     cJSON_AddNumberToObject(resp, "dc_raw", charge_limit_percent_to_raw((uint8_t)new_dc));
-    cJSON_AddNumberToObject(resp, "actual_ac", reported.ac_percent);
-    cJSON_AddNumberToObject(resp, "actual_dc", reported.dc_percent);
-    cJSON_AddNumberToObject(resp, "actual_ac_raw", charge_limit_percent_to_raw(reported.ac_percent));
-    cJSON_AddNumberToObject(resp, "actual_dc_raw", charge_limit_percent_to_raw(reported.dc_percent));
     cJSON_AddBoolToObject(resp, "waking", result == CHARGE_LIMIT_APPLY_WAKING);
     char *out = cJSON_PrintUnformatted(resp);
     cJSON_Delete(resp);
