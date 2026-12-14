@@ -5,15 +5,23 @@
 #include <stdint.h>
 
 /*
- * Runs a blocking BLE GAP scan for `ms` milliseconds and returns a malloc'd
- * JSON string (caller frees). `name` and `uuid` are optional filters; either
- * one (or both) restricts the returned devices.
+ * Runs a blocking BLE GAP scan for `ms` milliseconds. On success, stores a
+ * malloc'd JSON string in `*out` (caller frees). `name` and `uuid` are optional
+ * filters; either one (or both) restricts the returned devices.
  *
  * The module owns the Bluetooth controller + Bluedroid stack. It refuses to
- * start when the WiCAN GATT server is enabled (`ble_status=enable`), because
- * main/ble.c owns the single GAP callback for that stack.
+ * start when the WiCAN GATT server is enabled (`ble_status=enable`) and the
+ * button listener is not the owner (`ble_peripherals != enable`), because
+ * main/ble.c owns the single GAP callback in that mode.
  */
-char *ble_scan_json(uint32_t ms, const char *name, const char *uuid);
+typedef enum {
+    BLE_SCAN_JSON_OK = 0,
+    BLE_SCAN_JSON_BUSY,
+    BLE_SCAN_JSON_ERROR,
+} ble_scan_json_result_t;
+
+ble_scan_json_result_t ble_scan_json(uint32_t ms, const char *name,
+                                     const char *uuid, char **out);
 
 bool ble_scan_stack_ready(void);
 

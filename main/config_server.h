@@ -109,6 +109,7 @@ typedef struct _device_config
 	char protocol[65];
 	char ble_pass[18];
 	char ble_status[32];
+	char ble_peripherals[32];
 	char sleep_status[32];
 	char sleep_volt[10];
 	char wakeup_volt[10];
@@ -172,6 +173,7 @@ int8_t config_server_get_sleep_config(void);
 //void config_server_set_ble_tempfn(char b);
 //char config_server_get_ble_tempfn(void);
 int8_t config_server_get_ble_config(void);
+int8_t config_server_get_ble_peripherals(void);
 void config_server_set_ble_config(uint8_t b);
 void config_server_restart(void);
 bool config_server_ws_connected(void);

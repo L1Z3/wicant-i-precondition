@@ -343,8 +343,10 @@ static bool stack_ensure(void)
         return true;
     }
     /* main.c treats any non-zero value (including -1) as "start the GATT
-     * server", so refuse in that case too: ble.c then owns the GAP callback. */
-    if (config_server_get_ble_config() != 0) {
+     * server", so refuse in that case too unless the button listener has been
+     * selected as the owner (ble_peripherals=enable). */
+    if (config_server_get_ble_config() != 0 &&
+        config_server_get_ble_peripherals() != 1) {
         ESP_LOGW(TAG, "GATT server (ble_status=enable) owns the stack; scan refused");
         return false;
     }
@@ -481,32 +483,37 @@ static bool collect(uint32_t ms)
     return true;
 }
 
-char *ble_scan_json(uint32_t ms, const char *name, const char *uuid)
+ble_scan_json_result_t ble_scan_json(uint32_t ms, const char *name,
+                                     const char *uuid, char **out)
 {
+    if (out == NULL) {
+        return BLE_SCAN_JSON_ERROR;
+    }
+    *out = NULL;
     if (ms < 1000) {
         ms = 1000;
     }
     if (!ensure_scan_lock()) {
-        return NULL;
+        return BLE_SCAN_JSON_ERROR;
     }
     if (xSemaphoreTake(s_scan_lock, 0) != pdTRUE) {
         ESP_LOGW(TAG, "scan busy (button listener is scanning)");
-        return NULL;
+        return BLE_SCAN_JSON_BUSY;
     }
     if (!collect(ms)) {
         xSemaphoreGive(s_scan_lock);
-        return NULL;
+        return BLE_SCAN_JSON_ERROR;
     }
     xSemaphoreGive(s_scan_lock);
 
     cJSON *root = cJSON_CreateObject();
     if (root == NULL) {
-        return NULL;
+        return BLE_SCAN_JSON_ERROR;
     }
     cJSON *arr = cJSON_CreateArray();
     if (arr == NULL) {
         cJSON_Delete(root);
-        return NULL;
+        return BLE_SCAN_JSON_ERROR;
     }
 
     ensure_lock();
@@ -557,7 +564,11 @@ char *ble_scan_json(uint32_t ms, const char *name, const char *uuid)
     }
     cJSON_AddItemToObject(root, "devices", arr);
 
-    char *out = cJSON_PrintUnformatted(root);
+    char *json = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
-    return out;
+    if (json == NULL) {
+        return BLE_SCAN_JSON_ERROR;
+    }
+    *out = json;
+    return BLE_SCAN_JSON_OK;
 }

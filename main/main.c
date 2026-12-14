@@ -835,7 +835,9 @@ void app_main(void)
 		}
 	}
 	
-    if(config_server_get_ble_config())
+    /* ble_peripherals makes the button listener own the stack (central role).
+     * Do not start the GATT server in that mode; the two roles are exclusive. */
+    if(config_server_get_ble_config() && config_server_get_ble_peripherals() != 1)
     {
     	int pass = config_server_ble_pass();
     	xmsg_ble_tx_queue = xQueueCreate(100, sizeof( xdev_buffer) );
