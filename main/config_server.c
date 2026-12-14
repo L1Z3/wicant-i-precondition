@@ -1517,29 +1517,30 @@ char *config_server_get_status_json(bool remove_sensitive_info)
 	// shown by the web UI in place of the car-on sense voltage on boards
 	// without the sense pin. The numeric code lets the page gate the charge
 	// limit controls on the car sleeping; the name is for display.
-    // this should be based on the new commits on main
-	const int car_power_state = egmp_car_power_state();
+	// One snapshot feeds the display name, the numeric state and the charging
+	// flags, so a frame landing between reads cannot mix two states. No
+	// snapshot yet means no power-status frame: UNKNOWN and valid=false.
+	egmp_car_power_t car_power;
+	const bool car_power_valid = egmp_get_car_power(&car_power);
+	const egmp_car_power_state_t car_power_state =
+		car_power_valid ? car_power.state : CAR_POWER_STATE_UNKNOWN;
 
 	cJSON_AddStringToObject(root, "can_ready_state", car_power_state_name(car_power_state));
 	cJSON_AddNumberToObject(root, "car_power_state", car_power_state);
+	cJSON_AddBoolToObject(root, "car_power_valid", car_power_valid);
 
-	egmp_car_power_t car_power;
-
-	if (egmp_get_car_power(&car_power)) {
-        cJSON_AddBoolToObject(root, "car_power_valid", true);
-        // A charging session is active: 0x038 byte 0 = 0x06 plus a live AC
-        // (0x3B7) or DC (0x30E) charge-power sample. Byte 1 meaning is not
-        // totally clear and not used. `plugged_in` is the old name, kept for a
-        // release so external pages/scripts reading it do not break.
-        cJSON_AddBoolToObject(root, "charging_session", car_power.charging_session);
-        cJSON_AddBoolToObject(root, "plugged_in", car_power.charging_session);
-        cJSON_AddNumberToObject(
-            root,
-            "car_power_age_ms",
-            (esp_timer_get_time() - car_power.updated_at_us) / 1000
-        );
-	} else {
-        cJSON_AddBoolToObject(root, "car_power_valid", false);
+	if (car_power_valid) {
+		// A charging session: 0x038 byte 0 = 0x06 plus a live AC (0x3B7) or
+		// DC (0x30E) charge-power sample. `plugged_in` is the old name, kept
+		// for a release so external pages/scripts reading it do not break.
+		const bool charging = car_power.state == CAR_POWER_STATE_CHARGING_SESSION;
+		cJSON_AddBoolToObject(root, "charging_session", charging);
+		cJSON_AddBoolToObject(root, "plugged_in", charging);
+		cJSON_AddNumberToObject(
+			root,
+			"car_power_age_ms",
+			(esp_timer_get_time() - car_power.updated_at_us) / 1000
+		);
 	}
 
 	char uptime_str[32];

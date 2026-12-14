@@ -137,12 +137,10 @@ int egmp_car_power_state(void);
 // READY edges, so a reader can tell a live value from one left behind when the
 // bus went quiet.
 typedef struct {
-    // A charging session is active: byte 0's low nibble is 0x06 and a charge
-    // power sample (AC on 0x3B7 or DC on 0x30E) is fresh
-    // (charging_power_is_live() in precondition.c). 
-    // It tracks the session rather than the connector, so the cable can stay
-    // plugged in with this false.
-    bool charging_session;
+    // Decoded power state (egmp_car_power_state_t) as of updated_at_us. It is
+    // decoded on read, so the 0x06 charging/remote-wake split keeps following
+    // the charge-power samples between frames.
+    egmp_car_power_state_t state;
     int64_t updated_at_us;
 } egmp_car_power_t;
 
