@@ -599,7 +599,7 @@
                     <td>Preconditioning Active:</td>
                     <td><div id="precondition_active_status">Loading...</div></td>
                 </tr>
-                <tr>
+                <tr id="ble_button_status_row" style="display: none;">
                     <td>BLE Button:</td>
                     <td>
                         <div style="display: flex; align-items: center; gap: 1rem;">
@@ -608,7 +608,7 @@
                         </div>
                     </td>
                 </tr>
-                <tr>
+                <tr id="ble_connection_status_row" style="display: none;">
                     <td>BLE Connection:</td>
                     <td><div id="ble_button_connection">Not paired</div></td>
                 </tr>
@@ -822,10 +822,22 @@
                     <tr>
                         <td>BLE Status:</td>
                         <td>
-                            <select name="ble_status" id="ble_status">
+                            <select name="ble_status" id="ble_status" onchange="submit_enable();">
                                 <option value="enable">Enable</option>
                                 <option value="disable">Disable</option>
                             </select>
+                        </td>
+                    </tr>
+                    <tr>
+                        <td>BLE Peripherals:</td>
+                        <td>
+                            <select name="ble_peripherals" id="ble_peripherals" onchange="submit_enable();">
+                                <option value="disable">Disabled (WiCAN GATT server)</option>
+                                <option value="enable">Enabled (BLE button listener)</option>
+                            </select>
+                            <div style="font-size: 0.8rem; color: #555; margin-top: 4px;">
+                                Enabled gives the BLE button listener the radio; the WiCAN GATT server and BLE OTA are off.
+                            </div>
                         </td>
                     </tr>
                 </table>
@@ -1449,7 +1461,7 @@
                             onclick="preconActivate()" value="Toggle" />
                     </td>
                 </tr>
-                <tr>
+                <tr id="ble_button_buttons_row" style="display: none;">
                     <td>BLE Button:</td>
                     <td>
                         <input id="ble_pair_button" name="ble_pair_button" type="button"
@@ -2621,6 +2633,7 @@ function loadAutoTable(jsonData) {
 			document.getElementById("mqtt_en").disabled = false;
 			document.getElementById("batt_alert").disabled = false;
 		}
+		updateBlePeripheralControls();
 		// The device never sends stored passwords: an empty field keeps the stored one.
 		const badPass = (id) => { const n = document.getElementById(id).value.length; return n != 0 && (n < 8 || n > 63); };
 		if(badPass("ap_pass_value") || badPass("pass_value")) {
@@ -3070,6 +3083,8 @@ function loadAutoTable(jsonData) {
 		obj["protocol"] = document.getElementById("protocol").value;
 		obj["ble_pass"] = document.getElementById("ble_pass_value").value;
 		obj["ble_status"] = document.getElementById("ble_status").value;
+		obj["ble_peripherals"] = document.getElementById("ble_status").disabled ?
+			"disable" : document.getElementById("ble_peripherals").value;
 		obj["sleep_status"] = document.getElementById("sleep_status").value;
 		// Save the user's battery cutoff so switching back to low-voltage sleep
 		// restores their choice, including after a save/reload.
@@ -3173,6 +3188,29 @@ function loadAutoTable(jsonData) {
 	// ---- BLE button pairing and status ----
 
 	let blePairTimer = null;
+	let blePairSeconds = 0;
+	let blePairingStarted = false;
+	let blePeripheralsEnabled = false;
+
+	function updateBleButtonVisibility() {
+		['ble_button_status_row', 'ble_connection_status_row', 'ble_button_buttons_row'].forEach(id => {
+			const el = document.getElementById(id);
+			if (el) el.style.display = blePeripheralsEnabled ? '' : 'none';
+		});
+	}
+
+	function updateBlePeripheralControls() {
+		const statusEl = document.getElementById('ble_status');
+		const periphEl = document.getElementById('ble_peripherals');
+		if (!statusEl || !periphEl) return;
+		const bleEnabled = !statusEl.disabled && statusEl.value === 'enable';
+		if (!bleEnabled) {
+			periphEl.value = 'disable';
+		}
+		periphEl.disabled = !bleEnabled;
+		blePeripheralsEnabled = bleEnabled && periphEl.value === 'enable';
+		updateBleButtonVisibility();
+	}
 
 	function bleButtonAge(ms) {
 		const seconds = Math.max(0, Math.floor(ms / 1000));
@@ -3183,6 +3221,7 @@ function loadAutoTable(jsonData) {
 	}
 
 	function refreshBleButtonStatus() {
+		if (!blePeripheralsEnabled) return;
 		fetch('/ble_button?action=status')
 			.then(response => response.ok ? response.json() : null)
 			.then(obj => {
@@ -3232,50 +3271,118 @@ function loadAutoTable(jsonData) {
 			.catch(() => {});
 	}
 
-	function pairBleButton() {
-		const pairBtn = document.getElementById('ble_pair_button');
-		const statusEl = document.getElementById('ble_pair_status');
-		if (!pairBtn || !statusEl) return;
+	function closeBlePairModal() {
+		const modal = document.getElementById('ble_pair_modal');
+		if (modal) modal.style.display = 'none';
+	}
 
+	function pairBleButton() {
+		if (!blePeripheralsEnabled) return;
+		const modal = document.getElementById('ble_pair_modal');
+		const statusEl = document.getElementById('ble_pair_modal_status');
+		const startBtn = document.getElementById('ble_pair_start');
+		if (!modal || !statusEl || !startBtn) return;
 		if (blePairTimer) {
 			clearInterval(blePairTimer);
 			blePairTimer = null;
 		}
-		pairBtn.disabled = true;
-		statusEl.textContent = 'Searching… long-press the button to wake it, then short-press once.';
+		if (blePairingStarted) {
+			fetch('/ble_button?action=cancel', { method: 'POST' }).catch(() => {});
+		}
+		blePairingStarted = false;
+		startBtn.disabled = false;
+		statusEl.textContent = 'Press Start searching, then hold the button down for at least 2 seconds.';
+		modal.style.display = 'flex';
+	}
 
-		fetch('/ble_button?action=learn')
-			.then(response => response.json())
+	function startBlePairing() {
+		if (blePairingStarted) return;
+		const statusEl = document.getElementById('ble_pair_modal_status');
+		const startBtn = document.getElementById('ble_pair_start');
+		if (!statusEl || !startBtn) return;
+
+		blePairingStarted = true;
+		blePairSeconds = 30;
+		startBtn.disabled = true;
+		statusEl.textContent = 'Searching… 30 s remaining';
+
+		fetch('/ble_button?action=learn', { method: 'POST' })
+			.then(response => {
+				if (response.status === 409) throw new Error('busy');
+				if (!response.ok) throw new Error('pairing failed');
+				return response.json();
+			})
 			.then(() => {
-				let elapsed = 0;
 				blePairTimer = setInterval(() => {
-					elapsed += 1;
+					if (blePairSeconds <= 0) {
+						finishBlePairTimeout();
+						return;
+					}
+					blePairSeconds -= 1;
+					statusEl.textContent = `Searching… ${blePairSeconds} s remaining`;
 					fetch('/ble_button?action=status')
 						.then(response => response.json())
 						.then(obj => {
-							if (obj.bound_addr) {
-								clearInterval(blePairTimer);
-								blePairTimer = null;
-								pairBtn.disabled = false;
-								pairBtn.value = 'Re-pair BLE Button';
-								statusEl.textContent =
-									`Paired with ${obj.bound_addr}. Press it again to toggle preconditioning.`;
-								refreshBleButtonStatus();
-							} else if (elapsed >= 30) {
-								clearInterval(blePairTimer);
-								blePairTimer = null;
-								pairBtn.disabled = false;
-								statusEl.textContent =
-									'No button found. Press it once while this is searching, then try again.';
+							if (!obj.learning && obj.bound_addr) {
+								finishBlePairSuccess(obj.bound_addr);
+							} else if (blePairSeconds <= 0) {
+								finishBlePairTimeout();
 							}
 						})
 						.catch(() => {});
 				}, 1000);
 			})
-			.catch(() => {
-				pairBtn.disabled = false;
-				statusEl.textContent = 'Pairing request failed.';
+			.catch(err => {
+				clearInterval(blePairTimer);
+				blePairTimer = null;
+				blePairingStarted = false;
+				startBtn.disabled = false;
+				statusEl.textContent = err.message === 'busy' ?
+					'Scan already in progress.' : 'Pairing request failed.';
+				if (err.message === 'busy') showNotification('Scan already in progress.', 'red');
 			});
+	}
+
+	function finishBlePairSuccess(addr) {
+		clearInterval(blePairTimer);
+		blePairTimer = null;
+		blePairingStarted = false;
+		const startBtn = document.getElementById('ble_pair_start');
+		if (startBtn) startBtn.disabled = false;
+		closeBlePairModal();
+		const statusEl = document.getElementById('ble_pair_status');
+		if (statusEl) statusEl.textContent = `Paired with ${addr}. Press it again to toggle preconditioning.`;
+		showNotification(`BLE button paired: ${addr}`, 'green');
+		refreshBleButtonStatus();
+	}
+
+	function finishBlePairTimeout() {
+		clearInterval(blePairTimer);
+		blePairTimer = null;
+		blePairingStarted = false;
+		const startBtn = document.getElementById('ble_pair_start');
+		if (startBtn) startBtn.disabled = false;
+		closeBlePairModal();
+		const statusEl = document.getElementById('ble_pair_status');
+		if (statusEl) statusEl.textContent =
+			'No button found within 30 seconds. Hold it for 2 seconds, then try again.';
+		showNotification('No BLE button found within 30 seconds.', 'red');
+		refreshBleButtonStatus();
+	}
+
+	function cancelBlePairing() {
+		clearInterval(blePairTimer);
+		blePairTimer = null;
+		if (blePairingStarted) {
+			fetch('/ble_button?action=cancel', { method: 'POST' }).catch(() => {});
+		}
+		blePairingStarted = false;
+		const startBtn = document.getElementById('ble_pair_start');
+		if (startBtn) startBtn.disabled = false;
+		closeBlePairModal();
+		const statusEl = document.getElementById('ble_pair_status');
+		if (statusEl) statusEl.textContent = 'Pairing canceled.';
+		refreshBleButtonStatus();
 	}
 
 	function unpairBleButton() {
@@ -3286,13 +3393,14 @@ function loadAutoTable(jsonData) {
 		}
 		if (unpairBtn) unpairBtn.disabled = true;
 		if (statusEl) statusEl.textContent = 'Unpairing…';
-		fetch('/ble_button?action=forget')
+		fetch('/ble_button?action=forget', { method: 'POST' })
 			.then(response => {
 				if (!response.ok) throw new Error('unpair failed');
 				return response.json();
 			})
 			.then(() => {
 				if (statusEl) statusEl.textContent = 'Unpaired. The listener is paused until you pair again.';
+				if (unpairBtn) unpairBtn.disabled = false;
 				refreshBleButtonStatus();
 			})
 			.catch(() => {
@@ -3640,6 +3748,9 @@ function loadAutoTable(jsonData) {
 				document.getElementById("ble_status").selectedIndex = "1";
                 document.getElementById("ble_warning_div").style.display = "none";
 			}
+			document.getElementById("ble_peripherals").value =
+				obj.ble_peripherals === "enable" ? "enable" : "disable";
+			updateBlePeripheralControls();
 			if(obj.sleep_status == "enable" || obj.sleep_status == "car_off" || obj.sleep_status == "disable") {
 				document.getElementById("sleep_status").value = obj.sleep_status;
 			}
@@ -4007,6 +4118,23 @@ function loadAutoTable(jsonData) {
 		document.getElementById("store_canflt_button").disabled = true;
 	}
     </script>
+
+<div id="ble_pair_modal" style="display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.45); z-index: 10000; align-items: center; justify-content: center;">
+    <div style="background: #fff; color: #222; border-radius: 10px; max-width: 430px; width: calc(100% - 2rem); padding: 1.25rem 1.4rem; box-shadow: 0 10px 30px rgba(0,0,0,0.25);">
+        <h3 style="margin: 0 0 0.6rem;">Pair BLE Button</h3>
+        <p style="margin: 0 0 0.6rem; line-height: 1.4;">
+            Hold the BLE button down for at least 2 seconds so it starts advertising.
+        </p>
+        <p style="margin: 0 0 0.6rem; line-height: 1.4;">
+            Searching lasts <strong>30 seconds</strong>. The countdown starts after you press Start searching.
+        </p>
+        <p id="ble_pair_modal_status" style="margin: 0 0 0.9rem; color: #555; min-height: 1.4em;"></p>
+        <div style="display: flex; justify-content: flex-end; gap: 0.5rem;">
+            <input id="ble_pair_start" type="button" value="Start searching" onclick="startBlePairing()" />
+            <input id="ble_pair_cancel" type="button" value="Cancel" onclick="cancelBlePairing()" />
+        </div>
+    </div>
+</div>
 </body>
 
 </html>
