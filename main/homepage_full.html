@@ -2861,19 +2861,6 @@ function loadAutoTable(jsonData) {
             // voltage is shown only where that pin exists.
             has_car_on_sense = !!obj.has_car_on_sense;
             document.getElementById("can_ready_state").innerHTML = obj.can_ready_state;
-            // why is this changing here?
-            carPowerState = (typeof obj.car_power_state === "number") ? obj.car_power_state : null;
-            egmpChargeLimitApplyPending = !!obj.egmp_charge_limit_apply_pending;
-            updateEgmpChargeLimitGate();
-            // The burst (and any wake preamble) is queued work in the 40 ms
-            // tick; poll until the server reports it done instead of guessing
-            // a settle time.
-            if (egmpChargeLimitApplyPending && !window._egmpChargeLimitPendingPoll) {
-                window._egmpChargeLimitPendingPoll = setTimeout(function () {
-                    window._egmpChargeLimitPendingPoll = null;
-                    checkStatus();
-                }, 1000);
-            }
             if(has_car_on_sense) {
                 document.getElementById("car_on_sense_voltage_row").style.display = "";
                 document.getElementById("car_on_sense_voltage").innerHTML = obj.car_on_sense_voltage;
@@ -2931,27 +2918,7 @@ function loadAutoTable(jsonData) {
 					? `Auto (detected: ${detectedOption.textContent})` : "Auto (not detected yet)";
 				updatePreconButtonVisibility();
 			}
-			// Charge limits: last 0x1F9 car-side reply
-			if (obj.egmp_charge_limit_valid) {
-				document.getElementById("egmp_charge_limit_ac_percent_status").textContent = obj.egmp_charge_limit_ac_percent + "% (" + formatAge(obj.egmp_charge_limit_age_ms) + " ago)";
-				document.getElementById("egmp_charge_limit_dc_percent_status").textContent = obj.egmp_charge_limit_dc_percent + "% (" + formatAge(obj.egmp_charge_limit_age_ms) + " ago)";
-				// Populate the sliders from the car's actual limit, so the init
-				// probe seeds them after a power cycle - but not once the user
-				// has moved/committed a value (egmpChargeLimitEdited).
-				if (!egmpChargeLimitEdited) {
-					egmpChargeLimitSetFromReply(obj, false);
-				}
-			} else {
-				document.getElementById("egmp_charge_limit_ac_percent_status").textContent = "Waiting for CAN data";
-				document.getElementById("egmp_charge_limit_dc_percent_status").textContent = "Waiting for CAN data";
-				// Probe not seen yet: retry until the 0x1F9 reply arrives (bounded).
-				if (!egmpChargeLimitEdited) {
-					window._egmpChargeLimitPoll = (window._egmpChargeLimitPoll || 0) + 1;
-					if (window._egmpChargeLimitPoll <= 30) {
-						setTimeout(checkStatus, 2000);
-					}
-				}
-			}
+            egmpChargeLimitFromStatus(obj);
 			document.getElementById("port_status").innerHTML = obj.port;
 			document.getElementById("fw_version").innerHTML = obj.fw_version;
 			document.getElementById("hw_version").innerHTML = obj.hw_version;
@@ -3375,6 +3342,42 @@ function loadAutoTable(jsonData) {
 		row.style.display = asleep ? "" : "none";
 	}
 
+	// Charge-limit status: the car's last 0x1F9 echo, the slider fill while the
+	// user has not touched it, and the apply/poll bookkeeping.
+	function egmpChargeLimitFromStatus(obj) {
+		carPowerState = (typeof obj.car_power_state === "number") ? obj.car_power_state : null;
+		egmpChargeLimitApplyPending = !!obj.egmp_charge_limit_apply_pending;
+		updateEgmpChargeLimitGate();
+		// The burst (and any wake preamble) is queued work in the 40 ms tick;
+		// poll until the server reports it done instead of guessing a settle
+		// time.
+		if (egmpChargeLimitApplyPending && !window._egmpChargeLimitPendingPoll) {
+			window._egmpChargeLimitPendingPoll = setTimeout(function () {
+				window._egmpChargeLimitPendingPoll = null;
+				checkStatus();
+			}, 1000);
+		}
+		if (!obj.egmp_charge_limit_valid) {
+			document.getElementById("egmp_charge_limit_ac_percent_status").textContent = "Waiting for CAN data";
+			document.getElementById("egmp_charge_limit_dc_percent_status").textContent = "Waiting for CAN data";
+			// Probe not seen yet: retry until the 0x1F9 reply arrives (bounded).
+			if (!egmpChargeLimitEdited) {
+				window._egmpChargeLimitPoll = (window._egmpChargeLimitPoll || 0) + 1;
+				if (window._egmpChargeLimitPoll <= 30) {
+					setTimeout(checkStatus, 2000);
+				}
+			}
+			return;
+		}
+		document.getElementById("egmp_charge_limit_ac_percent_status").textContent = obj.egmp_charge_limit_ac_percent + "% (" + formatAge(obj.egmp_charge_limit_age_ms) + " ago)";
+		document.getElementById("egmp_charge_limit_dc_percent_status").textContent = obj.egmp_charge_limit_dc_percent + "% (" + formatAge(obj.egmp_charge_limit_age_ms) + " ago)";
+		// Populate the sliders from the car's actual limit, so the init probe
+		// seeds them after a power cycle - but not once the user has moved or
+		// committed a value (egmpChargeLimitEdited).
+		if (!egmpChargeLimitEdited) {
+			egmpChargeLimitSetFromReply(obj, false);
+		}
+	}
 	function setEgmpChargeLimitDisplay(which, percent) {
 		const el = document.getElementById('egmp_charge_limit_target_' + which + '_percent');
 		if (!el) return;
