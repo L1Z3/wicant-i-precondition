@@ -674,11 +674,11 @@
                 </tr>
                 <tr>
                     <td>Charge AC Limit:</td>
-                    <td><div id="charge_ac_status">Waiting for CAN data</div></td>
+                    <td><div id="egmp_charge_limit_ac_percent_status">Waiting for CAN data</div></td>
                 </tr>
                 <tr>
                     <td>Charge DC Limit:</td>
-                    <td><div id="charge_dc_status">Waiting for CAN data</div></td>
+                    <td><div id="egmp_charge_limit_dc_percent_status">Waiting for CAN data</div></td>
                 </tr>
                 <tr>
                     <td><input id="check_status_button" name="check_status_button" type="button" onclick="checkStatus()"
@@ -1545,44 +1545,44 @@
                         <td>AC Charge Limit:</td>
                         <td class="slider-container">
                             <input type="range"
-                                   id="charge_ac_limit"
-                                   name="charge_ac_limit"
+                                   id="egmp_charge_limit_target_ac_percent"
+                                   name="egmp_charge_limit_target_ac_percent"
                                    value="100"
                                    min="50"
                                    max="100"
                                    step="10"
-                                   oninput="onChargeAcInput(this.value)">
-                            <span id="charge_ac_value">Reading from car...</span>%
+                                   oninput="onEgmpChargeLimitAcInput(this.value)">
+                            <span id="egmp_charge_limit_target_ac_percent_value">Reading from car...</span>%
                         </td>
                     </tr>
                     <tr>
                         <td>DC Charge Limit:</td>
                         <td class="slider-container">
                             <input type="range"
-                                   id="charge_dc_limit"
-                                   name="charge_dc_limit"
+                                   id="egmp_charge_limit_target_dc_percent"
+                                   name="egmp_charge_limit_target_dc_percent"
                                    value="100"
                                    min="50"
                                    max="100"
                                    step="10"
-                                   oninput="onChargeDcInput(this.value)">
-                            <span id="charge_dc_value">Reading from car...</span>%
+                                   oninput="onEgmpChargeLimitDcInput(this.value)">
+                            <span id="egmp_charge_limit_target_dc_percent_value">Reading from car...</span>%
                         </td>
                     </tr>
                     <tr>
-                        <td><label for="charge_snap_10">Snap to 10% increments:</label></td>
+                        <td><label for="egmp_charge_limit_snap_10">Snap to 10% increments:</label></td>
                         <td><input type="checkbox"
-                                   id="charge_snap_10"
+                                   id="egmp_charge_limit_snap_10"
                                    checked
-                                   onchange="onChargeSnapChange(this.checked)"></td>
+                                   onchange="onEgmpChargeLimitSnapChange(this.checked)"></td>
                     </tr>
                     <tr>
                         <td colspan="2"><div class="card-actions">
-                            <input id="charge_apply_button" type="button" onclick="applyChargeLimit()" value="Apply Limits (no reboot)" />
-                            <input id="charge_refresh_button" type="button" onclick="refreshChargeLimit()" value="Refresh from Car" />
+                            <input id="egmp_charge_limit_apply_button" type="button" onclick="applyEgmpChargeLimit()" value="Apply Limits (no reboot)" />
+                            <input id="egmp_charge_limit_refresh_button" type="button" onclick="refreshEgmpChargeLimit()" value="Refresh from Car" />
                         </div></td>
                     </tr>
-                    <tr id="charge_asleep_row" style="display:none">
+                    <tr id="egmp_charge_limit_asleep_row" style="display:none">
                         <td></td>
                         <td><span style="color:#991b1b; font-size:0.9rem;">Car is asleep: Apply sends the M-CAN wake preamble, then the limits. The car's echo confirms when it took them.</span></td>
                     </tr>
@@ -2863,8 +2863,8 @@ function loadAutoTable(jsonData) {
             document.getElementById("can_ready_state").innerHTML = obj.can_ready_state;
             // why is this changing here?
             carPowerState = (typeof obj.car_power_state === "number") ? obj.car_power_state : null;
-            chargeApplyPending = !!obj.charge_apply_pending;
-            updateChargeLimitGate();
+            egmpChargeLimitApplyPending = !!obj.egmp_charge_limit_apply_pending;
+            updateEgmpChargeLimitGate();
             if(has_car_on_sense) {
                 document.getElementById("car_on_sense_voltage_row").style.display = "";
                 document.getElementById("car_on_sense_voltage").innerHTML = obj.car_on_sense_voltage;
@@ -2923,23 +2923,23 @@ function loadAutoTable(jsonData) {
 				updatePreconButtonVisibility();
 			}
 			// Charge limits: last 0x1F9 car-side reply
-			if (obj.charge_last_valid) {
-				document.getElementById("charge_ac_status").textContent = obj.charge_last_ac_percent + "% (" + formatAge(obj.charge_last_age_ms) + " ago)";
-				document.getElementById("charge_dc_status").textContent = obj.charge_last_dc_percent + "% (" + formatAge(obj.charge_last_age_ms) + " ago)";
+			if (obj.egmp_charge_limit_valid) {
+				document.getElementById("egmp_charge_limit_ac_percent_status").textContent = obj.egmp_charge_limit_ac_percent + "% (" + formatAge(obj.egmp_charge_limit_age_ms) + " ago)";
+				document.getElementById("egmp_charge_limit_dc_percent_status").textContent = obj.egmp_charge_limit_dc_percent + "% (" + formatAge(obj.egmp_charge_limit_age_ms) + " ago)";
 				// Populate the sliders from the car's actual limit, so the init
 				// probe seeds them after a power cycle - but not once the user
-				// has moved/committed a value (chargeLimitEdited).
-				if (!chargeLimitEdited) {
-					setChargeLimitDisplay("charge_ac_", obj.charge_last_ac_percent);
-					setChargeLimitDisplay("charge_dc_", obj.charge_last_dc_percent);
+				// has moved/committed a value (egmpChargeLimitEdited).
+				if (!egmpChargeLimitEdited) {
+					setEgmpChargeLimitDisplay('ac', obj.egmp_charge_limit_ac_percent);
+					setEgmpChargeLimitDisplay('dc', obj.egmp_charge_limit_dc_percent);
 				}
 			} else {
-				document.getElementById("charge_ac_status").textContent = "Waiting for CAN data";
-				document.getElementById("charge_dc_status").textContent = "Waiting for CAN data";
+				document.getElementById("egmp_charge_limit_ac_percent_status").textContent = "Waiting for CAN data";
+				document.getElementById("egmp_charge_limit_dc_percent_status").textContent = "Waiting for CAN data";
 				// Probe not seen yet: retry until the 0x1F9 reply arrives (bounded).
-				if (!chargeLimitEdited) {
-					window._chargeLimitPoll = (window._chargeLimitPoll || 0) + 1;
-					if (window._chargeLimitPoll <= 30) {
+				if (!egmpChargeLimitEdited) {
+					window._egmpChargeLimitPoll = (window._egmpChargeLimitPoll || 0) + 1;
+					if (window._egmpChargeLimitPoll <= 30) {
 						setTimeout(checkStatus, 2000);
 					}
 				}
@@ -3346,55 +3346,55 @@ function loadAutoTable(jsonData) {
 	// live car echo must NOT overwrite the slider (the car's reported value can
 	// lag behind, e.g. while it refuses to move). Until it is true, checkStatus
 	// keeps the slider in sync with the car's actual limit.
-	let chargeLimitEdited = false;
+	let egmpChargeLimitEdited = false;
 	// Latest car power state from /check_status (CAR_POWER_STATE_* in
 	// precondition.h); null until the first reply arrives.
 	var carPowerState = null;
 	// True while an Apply is queued or being delivered (the server wakes the
 	// car first if needed); disables a second Apply until the burst finishes.
-	var chargeApplyPending = false;
+	var egmpChargeLimitApplyPending = false;
 	const CAR_POWER_STATE_OFF_ASLEEP = 0;
 
 	// Applying while the car sleeps is allowed: the server sends the car-side
 	// wake preamble first, then the limits. Only an in-flight apply disables
 	// the button; the note explains what Apply will do in that state.
-	function updateChargeLimitGate() {
+	function updateEgmpChargeLimitGate() {
 		const asleep = carPowerState === CAR_POWER_STATE_OFF_ASLEEP;
-		const apply = document.getElementById("charge_apply_button");
-		const row = document.getElementById("charge_asleep_row");
+		const apply = document.getElementById("egmp_charge_limit_apply_button");
+		const row = document.getElementById("egmp_charge_limit_asleep_row");
 		if (!apply || !row) return;
-		apply.disabled = chargeApplyPending;
+		apply.disabled = egmpChargeLimitApplyPending;
 		row.style.display = asleep ? "" : "none";
 		// Keep the note in sync while the car is asleep; the controls stay
 		// usable, so this is only a status refresh.
-		if (asleep && !window._chargeAsleepPoll) {
-			window._chargeAsleepPoll = setTimeout(function () {
-				window._chargeAsleepPoll = null;
+		if (asleep && !window._egmpChargeLimitAsleepPoll) {
+			window._egmpChargeLimitAsleepPoll = setTimeout(function () {
+				window._egmpChargeLimitAsleepPoll = null;
 				checkStatus();
 			}, 10000);
 		}
 	}
 
-	function setChargeLimitDisplay(prefix, percent) {
-		const el = document.getElementById(prefix + 'limit');
+	function setEgmpChargeLimitDisplay(which, percent) {
+		const el = document.getElementById('egmp_charge_limit_target_' + which + '_percent');
 		if (!el) return;
 		el.value = percent;
-		document.getElementById(prefix + 'value').textContent = percent;
+		document.getElementById('egmp_charge_limit_target_' + which + '_percent_value').textContent = percent;
 	}
-	function onChargeAcInput(val) {
-		setChargeLimitDisplay('charge_ac_', val);
-		chargeLimitEdited = true;
+	function onEgmpChargeLimitAcInput(val) {
+		setEgmpChargeLimitDisplay('ac', val);
+		egmpChargeLimitEdited = true;
 		submit_enable();
 	}
-	function onChargeDcInput(val) {
-		setChargeLimitDisplay('charge_dc_', val);
-		chargeLimitEdited = true;
+	function onEgmpChargeLimitDcInput(val) {
+		setEgmpChargeLimitDisplay('dc', val);
+		egmpChargeLimitEdited = true;
 		submit_enable();
 	}
 	// The sliders default to the car's 10% granularity. Unchecking allows any
 	// integer percent; checking snaps whatever is shown back onto the 10% grid.
-	function onChargeSnapChange(checked) {
-		const pairs = [['charge_ac_limit', 'charge_ac_'], ['charge_dc_limit', 'charge_dc_']];
+	function onEgmpChargeLimitSnapChange(checked) {
+		const pairs = [['egmp_charge_limit_target_ac_percent', 'ac'], ['egmp_charge_limit_target_dc_percent', 'dc']];
 		pairs.forEach(function (pair) {
 			const el = document.getElementById(pair[0]);
 			if (!el) return;
@@ -3402,14 +3402,14 @@ function loadAutoTable(jsonData) {
 			if (checked) {
 				const snapped = Math.round(el.value / 10) * 10;
 				el.value = snapped;
-				setChargeLimitDisplay(pair[1], snapped);
+				setEgmpChargeLimitDisplay(pair[1], snapped);
 			}
 		});
-		chargeLimitEdited = true;
+		egmpChargeLimitEdited = true;
 	}
-	function applyChargeLimit() {
-		const ac = parseInt(document.getElementById('charge_ac_limit').value);
-		const dc = parseInt(document.getElementById('charge_dc_limit').value);
+	function applyEgmpChargeLimit() {
+		const ac = parseInt(document.getElementById('egmp_charge_limit_target_ac_percent').value);
+		const dc = parseInt(document.getElementById('egmp_charge_limit_target_dc_percent').value);
 		if (isNaN(ac) || isNaN(dc) || ac < 50 || ac > 100 || dc < 50 || dc > 100) {
 			showNotification('AC/DC must be 50-100', 'red');
 			return;
@@ -3418,8 +3418,8 @@ function loadAutoTable(jsonData) {
 			method: 'POST',
 			headers: {'Content-Type': 'application/json'},
 			body: JSON.stringify({
-				ac: ac,
-				dc: dc
+				'egmp_charge_limit_target_ac_percent': ac,
+				'egmp_charge_limit_target_dc_percent': dc
 			})
 		}).then(r => {
 			if (r.ok) return r.json();
@@ -3438,68 +3438,68 @@ function loadAutoTable(jsonData) {
 				throw err;
 			});
 		}).then(obj => {
-			if (obj.waking) {
-				showNotification('Waking the car, then applying AC ' + obj.ac + '% DC ' + obj.dc + '%', 'yellow');
+			if (obj.egmp_charge_limit_waking) {
+				showNotification('Waking the car, then applying AC ' + obj.egmp_charge_limit_target_ac_percent + '% DC ' + obj.egmp_charge_limit_target_dc_percent + '%', 'yellow');
 			} else {
-				showNotification('Charge limits applied: AC ' + obj.ac + '% DC ' + obj.dc + '%', 'green');
+				showNotification('Charge limits applied: AC ' + obj.egmp_charge_limit_target_ac_percent + '% DC ' + obj.egmp_charge_limit_target_dc_percent + '%', 'green');
 			}
 			// Both paths are queued work now: the preamble (asleep) or the
 			// burst (awake) runs in the 40 ms tick. Hold a second Apply until
 			// the burst and the car's echo have caught up.
-			chargeApplyPending = true;
-			updateChargeLimitGate();
+			egmpChargeLimitApplyPending = true;
+			updateEgmpChargeLimitGate();
 			// Committed target: don't let a lagging car echo snap the slider
 			// back to the old value after a successful apply.
-			chargeLimitEdited = true;
+			egmpChargeLimitEdited = true;
 			setTimeout(checkStatus, 1500);
 			setTimeout(function () {
-				chargeApplyPending = false;
-				updateChargeLimitGate();
+				egmpChargeLimitApplyPending = false;
+				updateEgmpChargeLimitGate();
 			}, 4000);
 		}).catch(e => {
 			showNotification('Failed to apply charge limits: ' + e.message, 'red');
-			revertChargeLimitToCar();
+			revertEgmpChargeLimitToCar();
 		});
 	}
 
 	// A rejected apply must not leave the page showing a limit the car never
 	// got: put the sliders back on the car's last reply (or the configured
 	// target if no reply has been seen) and resume tracking the live echo.
-	function revertChargeLimitToCar() {
+	function revertEgmpChargeLimitToCar() {
 		fetch('/charge_limit')
 			.then(r => {
 				if (!r.ok) throw new Error('HTTP ' + r.status);
 				return r.json();
 			}).then(obj => {
-				if (obj.last_seen_valid) {
-					setChargeLimitDisplay('charge_ac_', obj.last_ac_percent);
-					setChargeLimitDisplay('charge_dc_', obj.last_dc_percent);
+				if (obj.egmp_charge_limit_valid) {
+					setEgmpChargeLimitDisplay('ac', obj.egmp_charge_limit_ac_percent);
+					setEgmpChargeLimitDisplay('dc', obj.egmp_charge_limit_dc_percent);
 				} else {
-					setChargeLimitDisplay('charge_ac_', obj.ac);
-					setChargeLimitDisplay('charge_dc_', obj.dc);
+					setEgmpChargeLimitDisplay('ac', obj.egmp_charge_limit_target_ac_percent);
+					setEgmpChargeLimitDisplay('dc', obj.egmp_charge_limit_target_dc_percent);
 				}
-				chargeLimitEdited = false;
+				egmpChargeLimitEdited = false;
 			}).catch(e => console.error('Failed to read back charge limits:', e));
 	}
 
 	// Sync the sliders with the last 0x1F9 car reply (configured target stays
 	// untouched until Apply is pressed).
-	function refreshChargeLimit() {
+	function refreshEgmpChargeLimit() {
 		fetch('/charge_limit')
 			.then(r => {
 				if (!r.ok) throw new Error('HTTP ' + r.status);
 				return r.json();
 			}).then(obj => {
-				if (!obj.last_seen_valid) {
+				if (!obj.egmp_charge_limit_valid) {
 					showNotification('No charge limit reply from the car seen yet', 'yellow');
 					return;
 				}
-				const ac = obj.last_ac_percent;
-				const dc = obj.last_dc_percent;
-				setChargeLimitDisplay('charge_ac_', ac);
-				setChargeLimitDisplay('charge_dc_', dc);
+				const ac = obj.egmp_charge_limit_ac_percent;
+				const dc = obj.egmp_charge_limit_dc_percent;
+				setEgmpChargeLimitDisplay('ac', ac);
+				setEgmpChargeLimitDisplay('dc', dc);
 				// Explicit "Refresh from Car": resume tracking the live echo.
-				chargeLimitEdited = false;
+				egmpChargeLimitEdited = false;
 				showNotification('Refreshed from car: AC ' + ac + '% DC ' + dc + '%', 'green');
 			}).catch(e => showNotification('Failed to refresh charge limits: ' + e.message, 'red'));
 	}

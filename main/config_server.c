@@ -171,8 +171,8 @@ const char device_config_default[] = R"json({
 "precon_mode":"once",
 "precon_button":"sw_star",
 "precon_press":"short",
-"charge_ac_limit":"100",
-"charge_dc_limit":"100"
+"egmp_charge_limit_target_ac_percent":"100",
+"egmp_charge_limit_target_dc_percent":"100"
 })json";
 static device_config_t device_config;
 TimerHandle_t xrestartTimer;
@@ -996,30 +996,24 @@ static esp_err_t track_popup_handler(httpd_req_t *req)
     return httpd_resp_send(req, "Track popup queued", HTTPD_RESP_USE_STRLEN);
 }
 
-// read this more carefully
-static esp_err_t car_settings_get_handler(httpd_req_t *req)
+static esp_err_t egmp_car_settings_get_handler(httpd_req_t *req)
 {
-    charge_limit_pair_t target = charge_limit_get_target();
+    egmp_charge_limit_pair_t target = egmp_charge_limit_get_target();
     cJSON *root = cJSON_CreateObject();
     if (!root) {
         httpd_resp_send_500(req);
         return ESP_FAIL;
     }
-    // this seems overly complicated
-    cJSON_AddNumberToObject(root, "ac", target.ac_percent);
-    cJSON_AddNumberToObject(root, "dc", target.dc_percent);
-    cJSON_AddNumberToObject(root, "ac_raw", charge_limit_percent_to_raw(target.ac_percent));
-    cJSON_AddNumberToObject(root, "dc_raw", charge_limit_percent_to_raw(target.dc_percent));
-    charge_limit_reply_t reply = {0};
-    if (charge_limit_get_reply(&reply)) {
-        cJSON_AddNumberToObject(root, "last_ac_raw", reply.ac_raw);
-        cJSON_AddNumberToObject(root, "last_dc_raw", reply.dc_raw);
-        cJSON_AddNumberToObject(root, "last_ac_percent", charge_limit_raw_to_percent(reply.ac_raw));
-        cJSON_AddNumberToObject(root, "last_dc_percent", charge_limit_raw_to_percent(reply.dc_raw));
-        cJSON_AddNumberToObject(root, "last_seen_age_ms", reply.age_us / 1000);
-        cJSON_AddBoolToObject(root, "last_seen_valid", true);
+    cJSON_AddNumberToObject(root, "egmp_charge_limit_target_ac_percent", target.ac_percent);
+    cJSON_AddNumberToObject(root, "egmp_charge_limit_target_dc_percent", target.dc_percent);
+    egmp_charge_limit_reply_t reply = {0};
+    if (egmp_charge_limit_get_reply(&reply)) {
+        cJSON_AddNumberToObject(root, "egmp_charge_limit_ac_percent", egmp_charge_limit_raw_to_percent(reply.ac_raw));
+        cJSON_AddNumberToObject(root, "egmp_charge_limit_dc_percent", egmp_charge_limit_raw_to_percent(reply.dc_raw));
+        cJSON_AddNumberToObject(root, "egmp_charge_limit_age_ms", reply.age_us / 1000);
+        cJSON_AddBoolToObject(root, "egmp_charge_limit_valid", true);
     } else {
-        cJSON_AddBoolToObject(root, "last_seen_valid", false);
+        cJSON_AddBoolToObject(root, "egmp_charge_limit_valid", false);
     }
     char *out = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
@@ -1034,20 +1028,20 @@ static esp_err_t car_settings_get_handler(httpd_req_t *req)
 }
 
 // read this more carefully
-static esp_err_t car_settings_set_handler(httpd_req_t *req)
+static esp_err_t egmp_car_settings_set_handler(httpd_req_t *req)
 {
     // Accept either a query string (?ac=80&dc=90) or a JSON body
-    // {"ac":80,"dc":90}; omitted values keep their current setting.
+    // {"egmp_charge_limit_target_ac_percent":80,...}; omitted values keep their current setting.
     bool has_ac = false, has_dc = false;
     int ac_val = 0, dc_val = 0;
     char query[64] = {0};
     if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
         char val_str[8] = {0};
-        if (httpd_query_key_value(query, "ac", val_str, sizeof(val_str)) == ESP_OK) {
+        if (httpd_query_key_value(query, "egmp_charge_limit_target_ac_percent", val_str, sizeof(val_str)) == ESP_OK) {
             ac_val = atoi(val_str);
             has_ac = true;
         }
-        if (httpd_query_key_value(query, "dc", val_str, sizeof(val_str)) == ESP_OK) {
+        if (httpd_query_key_value(query, "egmp_charge_limit_target_dc_percent", val_str, sizeof(val_str)) == ESP_OK) {
             dc_val = atoi(val_str);
             has_dc = true;
         }
@@ -1058,8 +1052,8 @@ static esp_err_t car_settings_set_handler(httpd_req_t *req)
             buf[req->content_len] = '\0';
             cJSON *root = cJSON_Parse(buf);
             if (root) {
-                cJSON *ac_item = cJSON_GetObjectItem(root, "ac");
-                cJSON *dc_item = cJSON_GetObjectItem(root, "dc");
+                cJSON *ac_item = cJSON_GetObjectItem(root, "egmp_charge_limit_target_ac_percent");
+                cJSON *dc_item = cJSON_GetObjectItem(root, "egmp_charge_limit_target_dc_percent");
                 if (cJSON_IsNumber(ac_item)) {
                     ac_val = ac_item->valueint;
                     has_ac = true;
@@ -1079,37 +1073,35 @@ static esp_err_t car_settings_set_handler(httpd_req_t *req)
         }
     }
     if (!has_ac && !has_dc) {
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Missing ac/dc");
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Missing charge limit target");
         return ESP_FAIL;
     }
     int new_ac = ac_val;
     int new_dc = dc_val;
-    if (new_ac < CHARGE_LIMIT_MIN || new_ac > CHARGE_LIMIT_MAX
-            || new_dc < CHARGE_LIMIT_MIN || new_dc > CHARGE_LIMIT_MAX) {
+    if (new_ac < EGMP_CHARGE_LIMIT_MIN_PERCENT || new_ac > EGMP_CHARGE_LIMIT_MAX_PERCENT
+            || new_dc < EGMP_CHARGE_LIMIT_MIN_PERCENT || new_dc > EGMP_CHARGE_LIMIT_MAX_PERCENT) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "ac/dc must be 50-100");
         return ESP_FAIL;
     }
-    charge_limit_pair_t target = {
+    egmp_charge_limit_pair_t target = {
         .ac_percent = (uint8_t)new_ac,
         .dc_percent = (uint8_t)new_dc,
     };
-    // A sleeping car never hears a bare 0x4C5, so charge_limit_apply() queues
+    // A sleeping car never hears a bare 0x4C5, so egmp_charge_limit_apply() queues
     // the car-side wake preamble ahead of the usual burst. The tick runs in
     // the precondition task, so this returns as soon as the work is queued.
-    charge_limit_apply_result_t result = charge_limit_apply(target);
-    if (result == CHARGE_LIMIT_APPLY_INVALID) {
+    egmp_charge_limit_apply_result_t result = egmp_charge_limit_apply(target);
+    if (result == EGMP_CHARGE_LIMIT_APPLY_INVALID) {
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to set");
         return ESP_FAIL;
     }
     cJSON *resp = cJSON_CreateObject();
-    cJSON_AddNumberToObject(resp, "ac", new_ac);
-    cJSON_AddNumberToObject(resp, "dc", new_dc);
-    cJSON_AddNumberToObject(resp, "ac_raw", charge_limit_percent_to_raw((uint8_t)new_ac));
-    cJSON_AddNumberToObject(resp, "dc_raw", charge_limit_percent_to_raw((uint8_t)new_dc));
-    cJSON_AddBoolToObject(resp, "waking", result == CHARGE_LIMIT_APPLY_WAKING);
+    cJSON_AddNumberToObject(resp, "egmp_charge_limit_target_ac_percent", new_ac);
+    cJSON_AddNumberToObject(resp, "egmp_charge_limit_target_dc_percent", new_dc);
+    cJSON_AddBoolToObject(resp, "egmp_charge_limit_waking", result == EGMP_CHARGE_LIMIT_APPLY_WAKING);
     char *out = cJSON_PrintUnformatted(resp);
     cJSON_Delete(resp);
-    if (result == CHARGE_LIMIT_APPLY_WAKING) {
+    if (result == EGMP_CHARGE_LIMIT_APPLY_WAKING) {
         // 202: queued, not yet on the bus. The page polls the status for the
         // echo, which is the real confirmation.
         httpd_resp_set_status(req, "202 Accepted");
@@ -1589,25 +1581,17 @@ char *config_server_get_status_json(bool remove_sensitive_info)
 		cJSON_AddNumberToObject(root, "timestamp", (double)now);
 	}
 
-	// Charge limits: configured target and last 0x1F9 car-side reply
+	// Charge limits: the car's last 0x1F9 reply
 	{
-		charge_limit_pair_t target = charge_limit_get_target();
-		cJSON_AddNumberToObject(root, "charge_ac_limit", target.ac_percent);
-		cJSON_AddNumberToObject(root, "charge_dc_limit", target.dc_percent);
-		cJSON_AddNumberToObject(root, "charge_ac_raw", charge_limit_percent_to_raw(target.ac_percent));
-		cJSON_AddNumberToObject(root, "charge_dc_raw", charge_limit_percent_to_raw(target.dc_percent));
-		cJSON_AddBoolToObject(root, "charge_apply_pending", charge_limit_apply_busy());
-		cJSON_AddBoolToObject(root, "charge_apply_waking", charge_limit_apply_waking());
-		charge_limit_reply_t reply = {0};
-		if (charge_limit_get_reply(&reply)) {
-			cJSON_AddBoolToObject(root, "charge_last_valid", true);
-			cJSON_AddNumberToObject(root, "charge_last_ac_raw", reply.ac_raw);
-			cJSON_AddNumberToObject(root, "charge_last_dc_raw", reply.dc_raw);
-			cJSON_AddNumberToObject(root, "charge_last_ac_percent", charge_limit_raw_to_percent(reply.ac_raw));
-			cJSON_AddNumberToObject(root, "charge_last_dc_percent", charge_limit_raw_to_percent(reply.dc_raw));
-			cJSON_AddNumberToObject(root, "charge_last_age_ms", reply.age_us / 1000);
+		cJSON_AddBoolToObject(root, "egmp_charge_limit_apply_pending", egmp_charge_limit_apply_busy());
+		egmp_charge_limit_reply_t reply = {0};
+		if (egmp_charge_limit_get_reply(&reply)) {
+			cJSON_AddBoolToObject(root, "egmp_charge_limit_valid", true);
+			cJSON_AddNumberToObject(root, "egmp_charge_limit_ac_percent", egmp_charge_limit_raw_to_percent(reply.ac_raw));
+			cJSON_AddNumberToObject(root, "egmp_charge_limit_dc_percent", egmp_charge_limit_raw_to_percent(reply.dc_raw));
+			cJSON_AddNumberToObject(root, "egmp_charge_limit_age_ms", reply.age_us / 1000);
 		} else {
-			cJSON_AddBoolToObject(root, "charge_last_valid", false);
+			cJSON_AddBoolToObject(root, "egmp_charge_limit_valid", false);
 		}
 	}
 
@@ -2390,16 +2374,16 @@ static const httpd_uri_t scan_available_pids_uri = {
     .handler   = scan_available_pids_handler,
     .user_ctx  = NULL
 };
-static const httpd_uri_t car_settings_get_uri = {
+static const httpd_uri_t egmp_car_settings_get_uri = {
     .uri       = "/charge_limit",
     .method    = HTTP_GET,
-    .handler   = car_settings_get_handler,
+    .handler   = egmp_car_settings_get_handler,
     .user_ctx  = NULL
 };
-static const httpd_uri_t car_settings_set_uri = {
+static const httpd_uri_t egmp_car_settings_set_uri = {
     .uri       = "/charge_limit",
     .method    = HTTP_POST,
-    .handler   = car_settings_set_handler,
+    .handler   = egmp_car_settings_set_handler,
     .user_ctx  = NULL
 };
 
@@ -3017,10 +3001,10 @@ static void config_server_load_cfg(char *cfg)
 	//*****
 
 	// The charge limits are not read from the posted config: Apply updates the
-	// RAM copy through charge_limit_set_target(), and the boot probe re-adopts
+	// RAM copy through egmp_charge_limit_set_target(), and the boot probe re-adopts
 	// the car's reply, so a plain Save leaves them alone.
-	ESP_LOGI(TAG, "device_config.charge_ac_limit: %s", device_config.charge_ac_limit);
-	ESP_LOGI(TAG, "device_config.charge_dc_limit: %s", device_config.charge_dc_limit);
+	ESP_LOGI(TAG, "device_config.egmp_charge_limit_target_ac_percent: %s", device_config.egmp_charge_limit_target_ac_percent);
+	ESP_LOGI(TAG, "device_config.egmp_charge_limit_target_dc_percent: %s", device_config.egmp_charge_limit_target_dc_percent);
 
 	cJSON_Delete(root);
 	return;
@@ -3221,8 +3205,8 @@ static httpd_handle_t config_server_init(void)
 		httpd_register_uri_handler(server, &load_car_config_uri);
 		httpd_register_uri_handler(server, &store_car_data_uri);
 		httpd_register_uri_handler(server, &scan_available_pids_uri);
-		httpd_register_uri_handler(server, &car_settings_get_uri);
-		httpd_register_uri_handler(server, &car_settings_set_uri);
+		httpd_register_uri_handler(server, &egmp_car_settings_get_uri);
+		httpd_register_uri_handler(server, &egmp_car_settings_set_uri);
 		ha_webhooks_register_handlers(server);
         #if CONFIG_EXAMPLE_BASIC_AUTH
         httpd_register_basic_auth(server);
@@ -3265,8 +3249,8 @@ void config_server_restart(void)
 		httpd_register_uri_handler(server, &load_car_config_uri);
 		httpd_register_uri_handler(server, &store_car_data_uri);
 		httpd_register_uri_handler(server, &scan_available_pids_uri);
-		httpd_register_uri_handler(server, &car_settings_get_uri);
-		httpd_register_uri_handler(server, &car_settings_set_uri);
+		httpd_register_uri_handler(server, &egmp_car_settings_get_uri);
+		httpd_register_uri_handler(server, &egmp_car_settings_set_uri);
 		ha_webhooks_register_handlers(server);
         return;
     }
@@ -3824,32 +3808,32 @@ int8_t config_server_precon_press(void)
 	return PRESS_SHORT;
 }
 
-int config_server_get_charge_ac_limit(void)
+int config_server_get_egmp_charge_limit_target_ac_percent(void)
 {
-	int v = atoi(device_config.charge_ac_limit);
-	if (v < CHARGE_LIMIT_MIN || v > CHARGE_LIMIT_MAX) return CHARGE_LIMIT_DEFAULT;
+	int v = atoi(device_config.egmp_charge_limit_target_ac_percent);
+	if (v < EGMP_CHARGE_LIMIT_MIN_PERCENT || v > EGMP_CHARGE_LIMIT_MAX_PERCENT) return EGMP_CHARGE_LIMIT_DEFAULT_PERCENT;
 	return v;
 }
 
-int config_server_get_charge_dc_limit(void)
+int config_server_get_egmp_charge_limit_target_dc_percent(void)
 {
-	int v = atoi(device_config.charge_dc_limit);
-	if (v < CHARGE_LIMIT_MIN || v > CHARGE_LIMIT_MAX) return CHARGE_LIMIT_DEFAULT;
+	int v = atoi(device_config.egmp_charge_limit_target_dc_percent);
+	if (v < EGMP_CHARGE_LIMIT_MIN_PERCENT || v > EGMP_CHARGE_LIMIT_MAX_PERCENT) return EGMP_CHARGE_LIMIT_DEFAULT_PERCENT;
 	return v;
 }
 
-void config_server_set_charge_ac_limit(uint8_t percent)
+void config_server_set_egmp_charge_limit_target_ac_percent(uint8_t percent)
 {
-	if (percent < CHARGE_LIMIT_MIN || percent > CHARGE_LIMIT_MAX) {
-		percent = CHARGE_LIMIT_DEFAULT;
+	if (percent < EGMP_CHARGE_LIMIT_MIN_PERCENT || percent > EGMP_CHARGE_LIMIT_MAX_PERCENT) {
+		percent = EGMP_CHARGE_LIMIT_DEFAULT_PERCENT;
 	}
-	snprintf(device_config.charge_ac_limit, sizeof(device_config.charge_ac_limit), "%u", percent);
+	snprintf(device_config.egmp_charge_limit_target_ac_percent, sizeof(device_config.egmp_charge_limit_target_ac_percent), "%u", percent);
 }
 
-void config_server_set_charge_dc_limit(uint8_t percent)
+void config_server_set_egmp_charge_limit_target_dc_percent(uint8_t percent)
 {
-	if (percent < CHARGE_LIMIT_MIN || percent > CHARGE_LIMIT_MAX) {
-		percent = CHARGE_LIMIT_DEFAULT;
+	if (percent < EGMP_CHARGE_LIMIT_MIN_PERCENT || percent > EGMP_CHARGE_LIMIT_MAX_PERCENT) {
+		percent = EGMP_CHARGE_LIMIT_DEFAULT_PERCENT;
 	}
-	snprintf(device_config.charge_dc_limit, sizeof(device_config.charge_dc_limit), "%u", percent);
+	snprintf(device_config.egmp_charge_limit_target_dc_percent, sizeof(device_config.egmp_charge_limit_target_dc_percent), "%u", percent);
 }

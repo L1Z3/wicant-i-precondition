@@ -20,16 +20,16 @@
 #include "car_settings.h"
 
 // ---- stubs ----
-static int cfg_ac = CHARGE_LIMIT_DEFAULT;
-static int cfg_dc = CHARGE_LIMIT_DEFAULT;
+static int cfg_ac = EGMP_CHARGE_LIMIT_DEFAULT_PERCENT;
+static int cfg_dc = EGMP_CHARGE_LIMIT_DEFAULT_PERCENT;
 static int persisted_ac = -1;
 static int persisted_dc = -1;
 static int fake_power_state = CAR_POWER_STATE_READY;
 
-int config_server_get_charge_ac_limit(void) { return cfg_ac; }
-int config_server_get_charge_dc_limit(void) { return cfg_dc; }
-void config_server_set_charge_ac_limit(uint8_t percent) { persisted_ac = percent; }
-void config_server_set_charge_dc_limit(uint8_t percent) { persisted_dc = percent; }
+int config_server_get_egmp_charge_limit_target_ac_percent(void) { return cfg_ac; }
+int config_server_get_egmp_charge_limit_target_dc_percent(void) { return cfg_dc; }
+void config_server_set_egmp_charge_limit_target_ac_percent(uint8_t percent) { persisted_ac = percent; }
+void config_server_set_egmp_charge_limit_target_dc_percent(uint8_t percent) { persisted_dc = percent; }
 int egmp_car_power_state(void) { return fake_power_state; }
 
 typedef struct {
@@ -67,8 +67,8 @@ static void start(int ac_percent, int dc_percent) {
     // non-zero so a reply at "t = 0" cannot collide with the never-answered
     // sentinel in the conflict latch
     fake_now = 1000000;
-    car_settings_init();
-    car_settings_bus_up();
+    egmp_car_settings_init();
+    egmp_car_settings_bus_up();
 }
 
 static void rx_frame(uint32_t id, const uint8_t *data, uint8_t dlc, can_bus_t bus) {
@@ -76,7 +76,7 @@ static void rx_frame(uint32_t id, const uint8_t *data, uint8_t dlc, can_bus_t bu
     f.identifier = id;
     f.data_length_code = dlc;
     memcpy(f.data, data, dlc < 8 ? dlc : 8);
-    car_settings_can_rx_hook(&f, bus);
+    egmp_car_settings_can_rx_hook(&f, bus);
 }
 
 // the head unit's command: D5/D6 are the limits, the rest is the injection
@@ -104,7 +104,7 @@ static void rx_reply(uint8_t d3, uint8_t d4, can_bus_t bus) {
 
 static void tick1(void) {
     fake_now += 40000;
-    car_settings_tick();
+    egmp_car_settings_tick();
 }
 
 static void advance_ticks(int n) {
@@ -162,30 +162,30 @@ static void check_cmd_frame(int idx, bool passive, const uint8_t tmpl[8],
 
 // ---- suites ----
 static void run_conversions(void) {
-    CHECK(charge_limit_percent_to_raw(50) == 0x64);
-    CHECK(charge_limit_percent_to_raw(100) == 0xC8);
-    CHECK(charge_limit_raw_to_percent(0x64) == 50);
-    CHECK(charge_limit_raw_to_percent(0xC8) == 100);
+    CHECK(egmp_charge_limit_percent_to_raw(50) == 0x64);
+    CHECK(egmp_charge_limit_percent_to_raw(100) == 0xC8);
+    CHECK(egmp_charge_limit_raw_to_percent(0x64) == 50);
+    CHECK(egmp_charge_limit_raw_to_percent(0xC8) == 100);
     // 0xFF is the DBC's "off", everything out of range clamps to 0
-    CHECK(charge_limit_raw_to_percent(0xFF) == 0);
-    CHECK(charge_limit_raw_to_percent(0x00) == 0);
+    CHECK(egmp_charge_limit_raw_to_percent(0xFF) == 0);
+    CHECK(egmp_charge_limit_raw_to_percent(0x00) == 0);
 }
 
 static void run_target_set_get(void) {
     start(100, 100);
-    CHECK(charge_limit_get_target().ac_percent == 100);
-    CHECK(charge_limit_get_target().dc_percent == 100);
+    CHECK(egmp_charge_limit_get_target().ac_percent == 100);
+    CHECK(egmp_charge_limit_get_target().dc_percent == 100);
 
     // out-of-range targets are rejected and leave both the RAM copy and the
     // persisted config alone
-    CHECK(!charge_limit_set_target((charge_limit_pair_t){.ac_percent = 49, .dc_percent = 100}));
-    CHECK(!charge_limit_set_target((charge_limit_pair_t){.ac_percent = 100, .dc_percent = 101}));
-    CHECK(charge_limit_get_target().ac_percent == 100);
+    CHECK(!egmp_charge_limit_set_target((egmp_charge_limit_pair_t){.ac_percent = 49, .dc_percent = 100}));
+    CHECK(!egmp_charge_limit_set_target((egmp_charge_limit_pair_t){.ac_percent = 100, .dc_percent = 101}));
+    CHECK(egmp_charge_limit_get_target().ac_percent == 100);
     CHECK(persisted_ac == -1 && persisted_dc == -1);
 
-    CHECK(charge_limit_set_target((charge_limit_pair_t){.ac_percent = 60, .dc_percent = 70}));
-    CHECK(charge_limit_get_target().ac_percent == 60);
-    CHECK(charge_limit_get_target().dc_percent == 70);
+    CHECK(egmp_charge_limit_set_target((egmp_charge_limit_pair_t){.ac_percent = 60, .dc_percent = 70}));
+    CHECK(egmp_charge_limit_get_target().ac_percent == 60);
+    CHECK(egmp_charge_limit_get_target().dc_percent == 70);
     // set_target() writes the RAM config; the caller commits it
     CHECK(persisted_ac == 60 && persisted_dc == 70);
 }
@@ -193,48 +193,48 @@ static void run_target_set_get(void) {
 static void run_reply_validity_and_freshness(void) {
     start(100, 100);
 
-    charge_limit_reply_t reply = {0};
-    CHECK(!charge_limit_get_reply(&reply)); // nothing seen yet
+    egmp_charge_limit_reply_t reply = {0};
+    CHECK(!egmp_charge_limit_get_reply(&reply)); // nothing seen yet
 
     // 0xFF ("off") and a below-minimum value are not configured limits
     rx_reply(0xFF, 0x96, CAR_BUS);
-    CHECK(!charge_limit_get_reply(&reply));
+    CHECK(!egmp_charge_limit_get_reply(&reply));
     rx_reply(0x62, 0x96, CAR_BUS); // 49%
-    CHECK(!charge_limit_get_reply(&reply));
-    CHECK(charge_limit_get_reported().ac_percent == 0);
+    CHECK(!egmp_charge_limit_get_reply(&reply));
+    CHECK(egmp_charge_limit_get_reported().ac_percent == 0);
 
     // too short to carry D3/D4
     uint8_t short_reply[8] = {0, 0, 0x96, 0x96};
     rx_frame(0x1F9, short_reply, 3, CAR_BUS);
-    CHECK(!charge_limit_get_reply(&reply));
+    CHECK(!egmp_charge_limit_get_reply(&reply));
 
     // a valid reply feeds the display raw bytes and the reported percents
     rx_reply(0xC8, 0x96, CAR_BUS);
-    CHECK(charge_limit_get_reply(&reply));
+    CHECK(egmp_charge_limit_get_reply(&reply));
     CHECK(reply.ac_raw == 0xC8 && reply.dc_raw == 0x96);
     CHECK(reply.age_us == 0);
-    CHECK(charge_limit_get_reported().ac_percent == 100);
-    CHECK(charge_limit_get_reported().dc_percent == 75);
+    CHECK(egmp_charge_limit_get_reported().ac_percent == 100);
+    CHECK(egmp_charge_limit_get_reported().dc_percent == 75);
 
     // valid until the freshness window expires, age reported either way
     fake_now += 9999000;
-    CHECK(charge_limit_get_reply(&reply));
+    CHECK(egmp_charge_limit_get_reply(&reply));
     CHECK(reply.age_us == 9999000);
     fake_now += 1000; // exactly 10 s
-    CHECK(!charge_limit_get_reply(&reply));
+    CHECK(!egmp_charge_limit_get_reply(&reply));
     CHECK(reply.age_us == 10000000);
     CHECK(reply.ac_raw == 0xC8);
 }
 
 static void run_bus_filtering(void) {
     start(100, 100);
-    charge_limit_reply_t reply = {0};
+    egmp_charge_limit_reply_t reply = {0};
 
 #if CAN_BUS_COUNT > 1
     // 0x1F9 is the car's echo: a same-ID frame on the head-unit bus is ignored
     rx_reply(0x96, 0x96, HEAD_UNIT_BUS);
-    CHECK(!charge_limit_get_reply(&reply));
-    CHECK(charge_limit_get_reported().ac_percent == 0);
+    CHECK(!egmp_charge_limit_get_reply(&reply));
+    CHECK(egmp_charge_limit_get_reported().ac_percent == 0);
 
     // 0x4C5 is the head unit's command: a same-ID frame on the car bus is
     // ignored, so no template is learned and the quiet timer is not reset
@@ -255,8 +255,8 @@ static void run_bus_filtering(void) {
     // are accepted on CAN_BUS_0
     rx_cmd(0x96, 0x96, HEAD_UNIT_BUS);
     rx_reply(0x96, 0x96, CAR_BUS);
-    CHECK(charge_limit_get_reply(&reply));
-    CHECK(charge_limit_get_reported().dc_percent == 75);
+    CHECK(egmp_charge_limit_get_reply(&reply));
+    CHECK(egmp_charge_limit_get_reported().dc_percent == 75);
 #endif
 }
 
@@ -366,7 +366,7 @@ static void run_conflict_burst_and_latch(void) {
 
     // the car reports 75%/75% against a 100%/100% target
     rx_reply(0x96, 0x96, CAR_BUS);
-    CHECK(charge_limit_get_reported().ac_percent == 75);
+    CHECK(egmp_charge_limit_get_reported().ac_percent == 75);
 
     // too fresh to answer: back off until the reply is 100 ms old
     advance_ticks(2); // +80 ms
@@ -403,13 +403,13 @@ static void run_conflict_burst_and_latch(void) {
     advance_ticks(100);
     CHECK(sent_count == 0);
 
-    // a changed target re-arms it (charge_limit_set_target leaves the latch)
-    CHECK(charge_limit_set_target((charge_limit_pair_t){.ac_percent = 70, .dc_percent = 70}));
+    // a changed target re-arms it (egmp_charge_limit_set_target leaves the latch)
+    CHECK(egmp_charge_limit_set_target((egmp_charge_limit_pair_t){.ac_percent = 70, .dc_percent = 70}));
     sent_count = 0;
     tick_until_sent(10);
     CHECK(sent_count == 1);
-    check_cmd_frame(0, false, CANONICAL_TMPL, charge_limit_percent_to_raw(70),
-                    charge_limit_percent_to_raw(70));
+    check_cmd_frame(0, false, CANONICAL_TMPL, egmp_charge_limit_percent_to_raw(70),
+                    egmp_charge_limit_percent_to_raw(70));
 }
 
 static void run_probe_burst_and_adoption(void) {
@@ -421,12 +421,12 @@ static void run_probe_burst_and_adoption(void) {
     sent_count = 0;
     send_fail = false;
     fake_now = 1000000;
-    car_settings_init();
-    car_settings_probe_status();
+    egmp_car_settings_init();
+    egmp_car_settings_probe_status();
     advance_ticks(3);
     CHECK(sent_count == 0);
 
-    car_settings_bus_up();
+    egmp_car_settings_bus_up();
     tick1();
     CHECK(sent_count == 1);
     check_cmd_frame(0, true, CANONICAL_TMPL, 0, 0);
@@ -439,14 +439,14 @@ static void run_probe_burst_and_adoption(void) {
     // the first valid echo after the probe is adopted as the target and
     // written to the persisted config
     rx_reply(0x96, 0x96, CAR_BUS);
-    CHECK(charge_limit_get_target().ac_percent == 75);
-    CHECK(charge_limit_get_target().dc_percent == 75);
+    CHECK(egmp_charge_limit_get_target().ac_percent == 75);
+    CHECK(egmp_charge_limit_get_target().dc_percent == 75);
     CHECK(persisted_ac == 75 && persisted_dc == 75);
 
     // one-shot: later replies never re-adopt
     rx_reply(0x82, 0x82, CAR_BUS);
-    CHECK(charge_limit_get_target().ac_percent == 75);
-    CHECK(charge_limit_get_reported().ac_percent == 65);
+    CHECK(egmp_charge_limit_get_target().ac_percent == 75);
+    CHECK(egmp_charge_limit_get_reported().ac_percent == 65);
 }
 
 static void run_inject_failure_ends_burst(void) {
@@ -530,12 +530,12 @@ static void run_apply_asleep_wakes_first(void) {
     fake_power_state = CAR_POWER_STATE_OFF_ASLEEP;
     sent_count = 0;
 
-    charge_limit_apply_result_t r =
-        charge_limit_apply((charge_limit_pair_t){.ac_percent = 90, .dc_percent = 70});
-    CHECK(r == CHARGE_LIMIT_APPLY_WAKING);
-    CHECK(charge_limit_apply_busy());
-    CHECK(charge_limit_get_target().ac_percent == 90);
-    CHECK(charge_limit_get_target().dc_percent == 70);
+    egmp_charge_limit_apply_result_t r =
+        egmp_charge_limit_apply((egmp_charge_limit_pair_t){.ac_percent = 90, .dc_percent = 70});
+    CHECK(r == EGMP_CHARGE_LIMIT_APPLY_WAKING);
+    CHECK(egmp_charge_limit_apply_busy());
+    CHECK(egmp_charge_limit_get_target().ac_percent == 90);
+    CHECK(egmp_charge_limit_get_target().dc_percent == 70);
 
     // Nine preamble frames, one per tick: 0x4F1 D0 x3, F3 43 x3, F3 C3 x3.
     for (int step = 0; step < 9; step++) {
@@ -543,7 +543,7 @@ static void run_apply_asleep_wakes_first(void) {
         CHECK(sent_count == step + 1);
         check_wake_frame(step, step);
     }
-    CHECK(!charge_limit_apply_waking()); // handover to the 0x4C5 burst
+    CHECK(!egmp_charge_limit_apply_waking()); // handover to the 0x4C5 burst
 
     // Then the normal active burst with the canonical no-template shape.
     for (int i = 0; i < 3; i++) {
@@ -556,7 +556,7 @@ static void run_apply_asleep_wakes_first(void) {
         tick1();
         check_cmd_frame(12 + i, true, CANONICAL_TMPL, 0, 0);
     }
-    CHECK(!charge_limit_apply_busy());
+    CHECK(!egmp_charge_limit_apply_busy());
 }
 
 static void run_apply_awake_skips_wake(void) {
@@ -564,10 +564,10 @@ static void run_apply_awake_skips_wake(void) {
     fake_power_state = CAR_POWER_STATE_READY;
     sent_count = 0;
 
-    charge_limit_apply_result_t r =
-        charge_limit_apply((charge_limit_pair_t){.ac_percent = 90, .dc_percent = 70});
-    CHECK(r == CHARGE_LIMIT_APPLY_SENDING);
-    CHECK(charge_limit_apply_busy());
+    egmp_charge_limit_apply_result_t r =
+        egmp_charge_limit_apply((egmp_charge_limit_pair_t){.ac_percent = 90, .dc_percent = 70});
+    CHECK(r == EGMP_CHARGE_LIMIT_APPLY_SENDING);
+    CHECK(egmp_charge_limit_apply_busy());
 
     tick1();
     check_cmd_frame(0, false, CANONICAL_TMPL, 0xB4, 0x8C);
@@ -578,24 +578,24 @@ static void run_apply_awake_skips_wake(void) {
         tick1();
         check_cmd_frame(3 + i, true, CANONICAL_TMPL, 0, 0);
     }
-    CHECK(!charge_limit_apply_busy());
+    CHECK(!egmp_charge_limit_apply_busy());
 }
 
 static void run_apply_invalid_target(void) {
     start(100, 100);
-    CHECK(charge_limit_apply((charge_limit_pair_t){.ac_percent = 40, .dc_percent = 70})
-          == CHARGE_LIMIT_APPLY_INVALID);
-    CHECK(!charge_limit_apply_busy());
+    CHECK(egmp_charge_limit_apply((egmp_charge_limit_pair_t){.ac_percent = 40, .dc_percent = 70})
+          == EGMP_CHARGE_LIMIT_APPLY_INVALID);
+    CHECK(!egmp_charge_limit_apply_busy());
 }
 
 static void run_apply_send_failure_clears(void) {
     start(100, 100);
     fake_power_state = CAR_POWER_STATE_READY;
     send_fail = true;
-    CHECK(charge_limit_apply((charge_limit_pair_t){.ac_percent = 90, .dc_percent = 70})
-          == CHARGE_LIMIT_APPLY_SENDING);
+    CHECK(egmp_charge_limit_apply((egmp_charge_limit_pair_t){.ac_percent = 90, .dc_percent = 70})
+          == EGMP_CHARGE_LIMIT_APPLY_SENDING);
     tick1();
-    CHECK(!charge_limit_apply_busy()); // aborted burst must not stay pending
+    CHECK(!egmp_charge_limit_apply_busy()); // aborted burst must not stay pending
 }
 
 // ---- suite table ----

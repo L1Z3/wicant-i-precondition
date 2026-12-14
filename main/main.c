@@ -270,7 +270,7 @@ static void precondition_task(void *arg)
 		if(dev_status_is_bit_set(DEV_AWAKE_BIT))
 		{
 			precondition_tick();
-			car_settings_tick();
+			egmp_car_settings_tick();
 		}
 		// Doing it this way (rather than a periodic 40ms timer) has the advantage
 		// of ensuring at least 40ms elapse between each tick, even if the task
@@ -426,7 +426,7 @@ static void can_rx_task(void *pvParameters)
             // the single-bus protocols (slcan/realdash/elm327/mqtt) see
             // CAN_BUS_0 traffic only.
             precondition_can_rx_hook(&rx_msg, rx_bus);
-            car_settings_can_rx_hook(&rx_msg, rx_bus);
+            egmp_car_settings_can_rx_hook(&rx_msg, rx_bus);
             {
                 twai_message_t fwd_msg = rx_msg;
                 can_bus_t fwd_bus;
@@ -669,10 +669,10 @@ void app_main(void)
 	// These services read wiring and preconditioning settings during initialization.
 	beep_init();
 	precondition_init();
-	car_settings_init();
+	egmp_car_settings_init();
 	// Elicit a 0x1F9 status echo to populate the charge-limit display; the
 	// tick emits the frames once CAN is up.
-	car_settings_probe_status();
+	egmp_car_settings_probe_status();
 	slcan_init(&send_to_host);
 
 	int8_t can_datarate = config_server_get_can_rate();
@@ -770,20 +770,20 @@ void app_main(void)
 		}
 
 		can_enable(CAN_BUS_0);
-		car_settings_bus_up();
+		egmp_car_settings_bus_up();
 	}
 	else if(protocol == SAVVYCAN)
 	{
 		gvret_init(&send_to_host);
 		can_enable(CAN_BUS_0);
-		car_settings_bus_up();
+		egmp_car_settings_bus_up();
 	}
 	else if(protocol == OBD_ELM327)
 	{
 //		can_init(CAN_500K);
 		can_set_bitrate(CAN_BUS_0, can_datarate);
 		can_enable(CAN_BUS_0);
-		car_settings_bus_up();
+		egmp_car_settings_bus_up();
 		xmsg_obd_rx_queue = xQueueCreate(32, sizeof( twai_message_t) );
 		
 		if(config_server_mqtt_en_config() && config_server_mqtt_elm327_log())
@@ -800,7 +800,7 @@ void app_main(void)
 	{
 		can_set_bitrate(CAN_BUS_0, can_datarate);
         can_enable(CAN_BUS_0);
-		car_settings_bus_up();
+		egmp_car_settings_bus_up();
 		xmsg_obd_rx_queue = xQueueCreate(32, sizeof( twai_message_t) );
 		
 		elm327_init(&autopid_parser, &xmsg_obd_rx_queue, NULL);
@@ -812,7 +812,7 @@ void app_main(void)
 		can_set_bitrate(CAN_BUS_0, can_datarate);
 		xmsg_mqtt_rx_queue = xQueueCreate(32, sizeof(mqtt_can_message_t) );
 		can_enable(CAN_BUS_0);
-		car_settings_bus_up();
+		egmp_car_settings_bus_up();
 		mqtt_init((char*)&uid[0], CONNECTED_LED_GPIO_NUM, &xmsg_mqtt_rx_queue);
 	}
 //	else if(protocol == MQTT)

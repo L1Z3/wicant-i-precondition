@@ -4,7 +4,7 @@
 // The Gen5W head unit commands its charge limits on 0x4C5; the car echoes the
 // limits it accepted on 0x1F9 (~200 ms periodic). This module mirrors the
 // head unit's command, watches the echo, and falls back to injecting our
-// configured target when the head unit stops talking (see car_settings_tick).
+// configured target when the head unit stops talking (see egmp_car_settings_tick).
 //
 // Pure-inject design: forwarded 0x4C5 frames are never touched; our limits
 // are enforced with our own frames only.
@@ -38,8 +38,8 @@
 // Raw limit byte values: 0xFF is "off" per the DBC, and a configured limit is
 // the percent window scaled by 2 (50% -> 0x64, 100% -> 0xC8).
 #define CHARGE_LIMIT_RAW_OFF 0xFFU
-#define CHARGE_LIMIT_RAW_MIN (CHARGE_LIMIT_MIN * 2U)
-#define CHARGE_LIMIT_RAW_MAX (CHARGE_LIMIT_MAX * 2U)
+#define CHARGE_LIMIT_RAW_MIN (EGMP_CHARGE_LIMIT_MIN_PERCENT * 2U)
+#define CHARGE_LIMIT_RAW_MAX (EGMP_CHARGE_LIMIT_MAX_PERCENT * 2U)
 
 // Full message to use before any 0x4C5 has been observed. A real head-unit frame is
 // `FF FF 3F FF <ac> <dc> FF FF`; only D5/D6 vary with the limits, so the
@@ -71,11 +71,11 @@ typedef struct {
 // forever. Firing again requires the car's reported value OR the configured
 // target to change.
 typedef struct {
-    charge_limit_pair_t reported;
-    charge_limit_pair_t target;
+    egmp_charge_limit_pair_t reported;
+    egmp_charge_limit_pair_t target;
 } conflict_latch_t;
 
-// Burst sequencing (one frame per tick, see car_settings_tick): active
+// Burst sequencing (one frame per tick, see egmp_car_settings_tick): active
 // phase, one idle tick, passive tail.
 typedef enum {
     BURST_IDLE = 0,
@@ -92,12 +92,12 @@ static SemaphoreHandle_t s_mutex = NULL;
 // ---------------------------------------------------------------------------
 
 // Configured target; the tick answers 0x1F9 disagreements with this.
-static charge_limit_pair_t s_target = { CHARGE_LIMIT_DEFAULT, CHARGE_LIMIT_DEFAULT };
+static egmp_charge_limit_pair_t s_target = { EGMP_CHARGE_LIMIT_DEFAULT_PERCENT, EGMP_CHARGE_LIMIT_DEFAULT_PERCENT };
 
 // Enforcement reference: car's reported limits in percent, fed by every 0x1F9
 // reply. Freshness tracked by s_reply_seen_* below; the tick compares it
 // against s_target.
-static charge_limit_pair_t s_reported;
+static egmp_charge_limit_pair_t s_reported;
 
 // Last 0x1F9 reply for the status display (raw bytes).
 static raw_limit_pair_t s_reply_raw;
@@ -105,7 +105,7 @@ static int64_t s_reply_seen_us;
 static bool s_reply_seen;
 
 // Last 0x4C5 payload (raw bytes D5/D6): drives the injection timing in
-// car_settings_tick (quiet detection and conflict answers).
+// egmp_car_settings_tick (quiet detection and conflict answers).
 static raw_limit_pair_t s_cmd_raw;
 static int64_t s_cmd_seen_us;
 static bool s_cmd_seen;
@@ -117,7 +117,7 @@ static uint8_t s_template_data[8] = {0};
 static uint8_t s_template_dlc;
 static bool s_has_template;
 
-// Origin of the quiet timer, set at init and reset by car_settings_bus_up(),
+// Origin of the quiet timer, set at init and reset by egmp_car_settings_bus_up(),
 // so the 10 s timeout also applies before the first frame is ever seen
 // (otherwise injection would fire immediately at startup).
 static int64_t s_quiet_ref_us;
@@ -125,7 +125,7 @@ static int64_t s_quiet_ref_us;
 // Tracks whether CAN bus is enabled; injection waits for bus-up.
 static bool s_bus_up;
 
-// One-shot startup probe armed by car_settings_probe_status(): the tick turns
+// One-shot startup probe armed by egmp_car_settings_probe_status(): the tick turns
 // it into a passive burst once idle, eliciting a 0x1F9 reply that seeds the
 // status display.
 static bool s_probe_pending;
@@ -137,7 +137,7 @@ static bool s_probe_await_reply;
 // Last answered conflict (reported, target) pair, see conflict_latch_t.
 static conflict_latch_t s_conflict;
 
-// Request queued by charge_limit_apply() and the wake phase it may be
+// Request queued by egmp_charge_limit_apply() and the wake phase it may be
 // running. s_apply_pending stays set until the delivery burst's passive tail
 // finishes (or the burst aborts), so the status page can show progress.
 static bool s_apply_pending;
@@ -145,7 +145,7 @@ static bool s_apply_waking;
 
 // ---------------------------------------------------------------------------
 // Burst sequencing state: touched only by the precondition task (through
-// car_settings_tick), so no locking is needed or wanted here.
+// egmp_car_settings_tick), so no locking is needed or wanted here.
 // ---------------------------------------------------------------------------
 static burst_phase_t s_burst_phase = BURST_IDLE;
 static uint8_t s_burst_frames_left = 0U;
@@ -156,7 +156,7 @@ static bool s_wake_active;
 static uint8_t s_wake_step;
 
 // All shared state is accessed through these. s_mutex is a plain
-// (non-recursive) mutex created by car_settings_init(): never nest cs_lock().
+// (non-recursive) mutex created by egmp_car_settings_init(): never nest cs_lock().
 static void cs_lock(void) {
     configASSERT(s_mutex != NULL);
     xSemaphoreTake(s_mutex, portMAX_DELAY);
@@ -167,7 +167,7 @@ static void cs_unlock(void) {
 }
 
 static bool is_valid_percent(uint8_t p) {
-    return p >= CHARGE_LIMIT_MIN && p <= CHARGE_LIMIT_MAX;
+    return p >= EGMP_CHARGE_LIMIT_MIN_PERCENT && p <= EGMP_CHARGE_LIMIT_MAX_PERCENT;
 }
 
 // A raw limit byte is a usable percent only within 50%..100% (0x64..0xC8).
@@ -178,16 +178,16 @@ static bool is_valid_raw_limit(uint8_t raw) {
 }
 
 // Call only while holding the lock.
-static void cs_latch_conflict(charge_limit_pair_t reported, charge_limit_pair_t target) {
+static void cs_latch_conflict(egmp_charge_limit_pair_t reported, egmp_charge_limit_pair_t target) {
     s_conflict.reported = reported;
     s_conflict.target = target;
 }
 
-uint8_t charge_limit_percent_to_raw(uint8_t percent) {
+uint8_t egmp_charge_limit_percent_to_raw(uint8_t percent) {
     return (uint8_t)(percent * 2U);
 }
 
-uint8_t charge_limit_raw_to_percent(uint8_t raw) {
+uint8_t egmp_charge_limit_raw_to_percent(uint8_t raw) {
     // 0xFF = "off" per the DBC; map it to 0 so it never reads as a real
     // limit. Any other out-of-range byte is clamped to the valid window.
     if (raw >= CHARGE_LIMIT_RAW_OFF) {
@@ -197,7 +197,7 @@ uint8_t charge_limit_raw_to_percent(uint8_t raw) {
 }
 
 // config_server_get_charge_*_limit() already clamp to the valid range
-void car_settings_init(void) {
+void egmp_car_settings_init(void) {
     if (s_mutex == NULL) {
         s_mutex = xSemaphoreCreateMutex();
         configASSERT(s_mutex != NULL);
@@ -205,12 +205,12 @@ void car_settings_init(void) {
 
     cs_lock();
     s_quiet_ref_us = esp_timer_get_time();
-    s_target.ac_percent = (uint8_t)config_server_get_charge_ac_limit();
-    s_target.dc_percent = (uint8_t)config_server_get_charge_dc_limit();
+    s_target.ac_percent = (uint8_t)config_server_get_egmp_charge_limit_target_ac_percent();
+    s_target.dc_percent = (uint8_t)config_server_get_egmp_charge_limit_target_dc_percent();
     cs_latch_conflict(s_reported, s_target);
     s_apply_pending = false;
     s_apply_waking = false;
-    charge_limit_pair_t target = s_target;
+    egmp_charge_limit_pair_t target = s_target;
     cs_unlock();
 
     s_burst_phase = BURST_IDLE;
@@ -219,12 +219,12 @@ void car_settings_init(void) {
     s_wake_step = 0;
 
     ESP_LOGI(TAG, "charge limits init AC %u%% (0x%02X) DC %u%% (0x%02X)",
-             target.ac_percent, charge_limit_percent_to_raw(target.ac_percent),
-             target.dc_percent, charge_limit_percent_to_raw(target.dc_percent));
+             target.ac_percent, egmp_charge_limit_percent_to_raw(target.ac_percent),
+             target.dc_percent, egmp_charge_limit_percent_to_raw(target.dc_percent));
 }
 
 // Call once CAN is enabled; starts the quiet timer from bus-up, not init.
-void car_settings_bus_up(void) {
+void egmp_car_settings_bus_up(void) {
     cs_lock();
     s_bus_up = true;
     s_quiet_ref_us = esp_timer_get_time(); // reset quiet timer to bus-up
@@ -233,10 +233,10 @@ void car_settings_bus_up(void) {
 
 // Arm the one-shot startup probe: CAR_SETTINGS_BURST_COUNT passive (all 0xFF)
 // 0x4C5 frames. The tick emits them once the bus is up; the car's 0x1F9 reply
-// populates the status display via car_settings_can_rx_hook. Safe to call
+// populates the status display via egmp_car_settings_can_rx_hook. Safe to call
 // before CAN is enabled (attempts fail fast and retry silently). Passive
 // frames carry no limit, so the probe runs regardless of configured target.
-void car_settings_probe_status(void) {
+void egmp_car_settings_probe_status(void) {
     ESP_LOGI(TAG, "probing charge limit status (%ux passive 0x4C5)",
              CAR_SETTINGS_BURST_COUNT);
     cs_lock();
@@ -244,7 +244,7 @@ void car_settings_probe_status(void) {
     cs_unlock();
 }
 
-bool charge_limit_set_target(charge_limit_pair_t target) {
+bool egmp_charge_limit_set_target(egmp_charge_limit_pair_t target) {
     if (!is_valid_percent(target.ac_percent) || !is_valid_percent(target.dc_percent)) {
         return false;
     }
@@ -260,26 +260,26 @@ bool charge_limit_set_target(charge_limit_pair_t target) {
     ESP_LOGI(TAG, "charge limit set AC %u%% DC %u%%", target.ac_percent, target.dc_percent);
     // Keep the config's RAM copy in step so /load_config shows the applied
     // pair; nothing persists it (the boot probe re-adopts the car's reply).
-    config_server_set_charge_ac_limit(target.ac_percent);
-    config_server_set_charge_dc_limit(target.dc_percent);
+    config_server_set_egmp_charge_limit_target_ac_percent(target.ac_percent);
+    config_server_set_egmp_charge_limit_target_dc_percent(target.dc_percent);
     return true;
 }
 
-charge_limit_pair_t charge_limit_get_target(void) {
+egmp_charge_limit_pair_t egmp_charge_limit_get_target(void) {
     cs_lock();
-    charge_limit_pair_t target = s_target;
+    egmp_charge_limit_pair_t target = s_target;
     cs_unlock();
     return target;
 }
 
-charge_limit_pair_t charge_limit_get_reported(void) {
+egmp_charge_limit_pair_t egmp_charge_limit_get_reported(void) {
     cs_lock();
-    charge_limit_pair_t reported = s_reported;
+    egmp_charge_limit_pair_t reported = s_reported;
     cs_unlock();
     return reported;
 }
 
-bool charge_limit_get_reply(charge_limit_reply_t *out) {
+bool egmp_charge_limit_get_reply(egmp_charge_limit_reply_t *out) {
     cs_lock();
     bool valid = s_reply_seen;
     int64_t age = esp_timer_get_time() - s_reply_seen_us;
@@ -299,9 +299,9 @@ bool charge_limit_get_reply(charge_limit_reply_t *out) {
     return valid;
 }
 
-charge_limit_apply_result_t charge_limit_apply(charge_limit_pair_t target) {
-    if (!charge_limit_set_target(target)) {
-        return CHARGE_LIMIT_APPLY_INVALID;
+egmp_charge_limit_apply_result_t egmp_charge_limit_apply(egmp_charge_limit_pair_t target) {
+    if (!egmp_charge_limit_set_target(target)) {
+        return EGMP_CHARGE_LIMIT_APPLY_INVALID;
     }
 
     cs_lock();
@@ -313,19 +313,19 @@ charge_limit_apply_result_t charge_limit_apply(charge_limit_pair_t target) {
     // only a sleeping or not-yet-seen car needs the preamble.
     int state = egmp_car_power_state();
     if (state == CAR_POWER_STATE_OFF_ASLEEP || state == CAR_POWER_STATE_UNKNOWN) {
-        return CHARGE_LIMIT_APPLY_WAKING;
+        return EGMP_CHARGE_LIMIT_APPLY_WAKING;
     }
-    return CHARGE_LIMIT_APPLY_SENDING;
+    return EGMP_CHARGE_LIMIT_APPLY_SENDING;
 }
 
-bool charge_limit_apply_busy(void) {
+bool egmp_charge_limit_apply_busy(void) {
     cs_lock();
     bool busy = s_apply_pending;
     cs_unlock();
     return busy;
 }
 
-bool charge_limit_apply_waking(void) {
+bool egmp_charge_limit_apply_waking(void) {
     cs_lock();
     bool waking = s_apply_waking;
     cs_unlock();
@@ -364,12 +364,12 @@ static void cs_rx_reply(const twai_message_t *msg) {
     }
 
     bool adopted = false;
-    charge_limit_pair_t reported = {0};
+    egmp_charge_limit_pair_t reported = {0};
     cs_lock();
     s_reply_raw.ac = ac_raw;
     s_reply_raw.dc = dc_raw;
-    s_reported.ac_percent = charge_limit_raw_to_percent(ac_raw);
-    s_reported.dc_percent = charge_limit_raw_to_percent(dc_raw);
+    s_reported.ac_percent = egmp_charge_limit_raw_to_percent(ac_raw);
+    s_reported.dc_percent = egmp_charge_limit_raw_to_percent(dc_raw);
     s_reply_seen_us = esp_timer_get_time();
     s_reply_seen = true;
     // One-shot: the first valid reply after the startup probe burst is
@@ -386,15 +386,15 @@ static void cs_rx_reply(const twai_message_t *msg) {
     cs_unlock();
 
     // Persisted-config RAM strings (no save_cfg: lock-free writes like
-    // charge_limit_set_target() does after releasing the mutex; a reboot
+    // egmp_charge_limit_set_target() does after releasing the mutex; a reboot
     // re-adopts).
     if (adopted) {
-        config_server_set_charge_ac_limit(reported.ac_percent);
-        config_server_set_charge_dc_limit(reported.dc_percent);
+        config_server_set_egmp_charge_limit_target_ac_percent(reported.ac_percent);
+        config_server_set_egmp_charge_limit_target_dc_percent(reported.dc_percent);
     }
 }
 
-void car_settings_can_rx_hook(twai_message_t *to_push, can_bus_t rx_bus) {
+void egmp_car_settings_can_rx_hook(twai_message_t *to_push, can_bus_t rx_bus) {
     if (to_push == NULL) {
         return;
     }
@@ -420,7 +420,7 @@ void car_settings_can_rx_hook(twai_message_t *to_push, can_bus_t rx_bus) {
 // Passive frames carry 0xFF on every byte (rest state). Returns true when
 // queued.
 static bool car_settings_inject(bool passive) {
-    charge_limit_pair_t target;
+    egmp_charge_limit_pair_t target;
     uint8_t dlc = 8U;
     uint8_t data[8];
 
@@ -441,8 +441,8 @@ static bool car_settings_inject(bool passive) {
         memset(pkt.data, CHARGE_LIMIT_RAW_OFF, sizeof(pkt.data));
     } else {
         memcpy(pkt.data, data, sizeof(pkt.data));
-        pkt.data[CMD_AC_BYTE] = charge_limit_percent_to_raw(target.ac_percent);
-        pkt.data[CMD_DC_BYTE] = charge_limit_percent_to_raw(target.dc_percent);
+        pkt.data[CMD_AC_BYTE] = egmp_charge_limit_percent_to_raw(target.ac_percent);
+        pkt.data[CMD_DC_BYTE] = egmp_charge_limit_percent_to_raw(target.dc_percent);
     }
 
     if (can_send(CAR_BUS, &pkt, 1) != ESP_OK) {
@@ -461,8 +461,8 @@ static bool car_settings_inject(bool passive) {
 // The shared-state readings one tick needs, taken under a single lock so the
 // decisions below see a consistent picture instead of re-locking per branch.
 typedef struct {
-    charge_limit_pair_t target;
-    charge_limit_pair_t reported;
+    egmp_charge_limit_pair_t target;
+    egmp_charge_limit_pair_t reported;
     raw_limit_pair_t cmd_raw;
     int64_t cmd_seen_us;
     bool cmd_seen;
@@ -553,7 +553,7 @@ static bool cs_start_apply(const cs_tick_view_t *v) {
 // One preamble frame per tick; then hand over to the normal active burst.
 static void cs_step_wake(void) {
     twai_message_t frame;
-    if (!car_wake_frame(s_wake_step, &frame)
+    if (!egmp_car_wake_frame(s_wake_step, &frame)
             || can_send(CAR_BUS, &frame, 1) != ESP_OK) {
         ESP_LOGW(TAG, "wake preamble send failed");
         s_wake_active = false;
@@ -561,7 +561,7 @@ static void cs_step_wake(void) {
         return;
     }
     s_wake_step++;
-    if (s_wake_step >= CAR_WAKE_STEP_COUNT) {
+    if (s_wake_step >= EGMP_CAR_WAKE_STEP_COUNT) {
         s_wake_active = false;
         cs_lock();
         s_apply_waking = false;
@@ -636,8 +636,8 @@ static void cs_arm_on_trigger(const cs_tick_view_t *v) {
         }
     } else if (cmd_quiet) {
         raw_limit_pair_t want;
-        want.ac = charge_limit_percent_to_raw(v->target.ac_percent);
-        want.dc = charge_limit_percent_to_raw(v->target.dc_percent);
+        want.ac = egmp_charge_limit_percent_to_raw(v->target.ac_percent);
+        want.dc = egmp_charge_limit_percent_to_raw(v->target.dc_percent);
         cs_lock();
         if (!s_quiet_injected
                 && (!v->cmd_seen
@@ -691,7 +691,7 @@ static void cs_step_burst(void) {
 // one frame per tick throughout. With no fresh reply, a bus quiet for
 // CAR_SETTINGS_INJECTION_TIMEOUT_US (10 s of no 0x4C5, or since bus-up if
 // never seen) gets one burst to establish the limits.
-void car_settings_tick(void) {
+void egmp_car_settings_tick(void) {
     cs_tick_view_t v = cs_take_view();
     // can_send() fails fast while the bus is down; skip until bus-up so the
     // probe/quiet fallback/apply don't spin on an unconfigured driver. A

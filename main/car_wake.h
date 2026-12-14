@@ -16,11 +16,11 @@
 // climate.c sends the same preamble for a remote-command replay. After the
 // remote-commands branch is rebased, it should build those frames here too
 // instead of carrying a second copy.
-#define CAR_WAKE_STEP_COUNT 9U
+#define EGMP_CAR_WAKE_STEP_COUNT 9U
 
 // Build preamble step 0..8 into out (DLC and payload set). The caller owns
 // the pacing: one frame per 40 ms tick continues straight into the command.
 // Returns false for an out-of-range step or a null output.
-bool car_wake_frame(uint8_t step, twai_message_t *out);
+bool egmp_car_wake_frame(uint8_t step, twai_message_t *out);
 
 #endif

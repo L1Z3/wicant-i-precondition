@@ -5,8 +5,8 @@
 #define CAR_WAKE_F1_ID 0x4F1U
 #define CAR_WAKE_F2_ID 0x4A2U
 
-bool car_wake_frame(uint8_t step, twai_message_t *out) {
-    if (out == NULL || step >= CAR_WAKE_STEP_COUNT) {
+bool egmp_car_wake_frame(uint8_t step, twai_message_t *out) {
+    if (out == NULL || step >= EGMP_CAR_WAKE_STEP_COUNT) {
         return false;
     }
 
