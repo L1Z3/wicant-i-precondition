@@ -1579,6 +1579,7 @@ char *config_server_get_status_json(bool remove_sensitive_info)
 	// Charge limits: the car's last 0x1F9 reply
 	{
 		cJSON_AddBoolToObject(root, "egmp_charge_limit_apply_pending", egmp_charge_limit_apply_busy());
+		cJSON_AddBoolToObject(root, "egmp_charge_limit_will_wake", egmp_charge_limit_will_wake());
 		egmp_charge_limit_reply_t reply = {0};
 		if (egmp_charge_limit_get_reply(&reply)) {
 			cJSON_AddBoolToObject(root, "egmp_charge_limit_valid", true);

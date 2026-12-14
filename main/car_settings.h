@@ -66,6 +66,11 @@ egmp_charge_limit_apply_result_t egmp_charge_limit_apply(egmp_charge_limit_pair_
 // preamble, if any) finishes. For the status page.
 bool egmp_charge_limit_apply_busy(void);
 
+// True when egmp_charge_limit_apply() would start with the car-side wake
+// preamble (car asleep, or no power state decoded yet). For the status page,
+// which shows the note without re-deriving the condition.
+bool egmp_charge_limit_will_wake(void);
+
 void egmp_car_settings_can_rx_hook(twai_message_t *to_push, can_bus_t rx_bus);
 
 #endif

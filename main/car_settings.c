@@ -84,6 +84,15 @@ typedef enum {
     BURST_PASSIVE,
 } burst_phase_t;
 
+// Why this tick sends a burst. Exactly one trigger is chosen per tick by
+// cs_decide(); cs_begin() records it as answered and arms the sequence.
+typedef enum {
+    TRIGGER_NONE = 0,
+    TRIGGER_APPLY,
+    TRIGGER_CONFLICT,
+    TRIGGER_QUIET,
+} trigger_t;
+
 static SemaphoreHandle_t s_mutex = NULL;
 
 // ---------------------------------------------------------------------------
@@ -143,6 +152,7 @@ static bool s_apply_pending;
 // egmp_car_settings_tick), so no locking is needed or wanted here.
 // ---------------------------------------------------------------------------
 static burst_phase_t s_burst_phase = BURST_IDLE;
+static trigger_t s_trigger = TRIGGER_NONE;
 static uint8_t s_burst_frames_left = 0U;
 // The quiet reference a fallback burst has already answered; a new 0x4C5 moves
 // the reference and re-arms it.
@@ -476,16 +486,21 @@ static void cs_finish_apply(void) {
     cs_unlock();
 }
 
+// The armed sequence is over: release the apply it was delivering, so the
+// pending flag clears even when the bus dies mid-burst.
+static void cs_finish_trigger(void) {
+    if (s_trigger == TRIGGER_APPLY) {
+        cs_finish_apply();
+    }
+    s_trigger = TRIGGER_NONE;
+}
+
 // can_send() failed (bus down/wedged): drop the rest of the sequence rather
 // than re-attempting every 40 ms and spamming the log. A later conflict/quiet
 // re-arm re-establishes the limits once the bus recovers.
 static void burst_abort(void) {
     s_burst_phase = BURST_IDLE;
-    // While an apply is pending only its own delivery can be running, so an
-    // aborted burst is the apply's.
-    if (egmp_charge_limit_apply_busy()) {
-        cs_finish_apply();
-    }
+    cs_finish_trigger();
 }
 
 // A sleeping car needs the preamble; UNKNOWN covers a cold boot where no
@@ -495,20 +510,10 @@ static bool cs_car_needs_wake(void) {
     return state == CAR_POWER_STATE_OFF_ASLEEP || state == CAR_POWER_STATE_UNKNOWN;
 }
 
-// Queue the apply's delivery. A sleeping car gets the M-CAN wake preamble
-// first; an awake car goes straight to the 0x4C5 burst. Returns true when the
-// wake started, so the caller sends its first frame this tick.
-static bool cs_start_apply(const cs_tick_view_t *v) {
-    if (!v->apply_pending || !burst_idle() || s_wake_active) {
-        return false;
-    }
-    if (cs_car_needs_wake()) {
-        s_wake_active = true;
-        s_wake_step = 0;
-        return true;
-    }
-    burst_arm(BURST_ACTIVE);
-    return false;
+// Whether Apply would start by waking the car; the status page only shows the
+// result, it does not re-derive the condition.
+bool egmp_charge_limit_will_wake(void) {
+    return cs_car_needs_wake();
 }
 
 // One preamble frame per tick; then hand over to the normal active burst.
@@ -518,7 +523,7 @@ static void cs_step_wake(void) {
             || can_send(CAR_BUS, &frame, 1) != ESP_OK) {
         ESP_LOGW(TAG, "wake preamble send failed");
         s_wake_active = false;
-        cs_finish_apply();
+        cs_finish_trigger();
         return;
     }
     s_wake_step++;
@@ -542,62 +547,74 @@ static void cs_arm_probe(const cs_tick_view_t *v) {
     burst_arm(BURST_PASSIVE);
 }
 
-// A fresh 0x1F9 reply that disagrees with the target. Charge-limit values are
-// 10%-discrete, so any difference is worth answering, but the car's echo can
-// lag the command: require CAR_SETTINGS_CONFLICT_BACKOFF_US of age and answer
-// each distinct (reported, target) pair only once, so a car that will not move
-// does not get a burst at every ~200 ms reply.
-static bool cs_answer_conflict(const cs_tick_view_t *v) {
-    if (!v->reply_seen
-            || (v->now - v->reply_seen_us) >= CAR_SETTINGS_INJECTION_TIMEOUT_US
-            || (v->now - v->reply_seen_us) < CAR_SETTINGS_CONFLICT_BACKOFF_US) {
+// A 0x1F9 reply that disagrees with the target and has not been answered yet.
+// Charge-limit values are 10%-discrete, so any difference is worth answering,
+// but the car's echo can lag the command: require
+// CAR_SETTINGS_CONFLICT_BACKOFF_US of age, and skip a (reported, target) pair
+// that was already answered so a car that will not move does not get a burst
+// at every ~200 ms reply. A pure predicate; cs_begin() records the answer.
+static bool cs_conflict_due(const cs_tick_view_t *v) {
+    if ((v->now - v->reply_seen_us) < CAR_SETTINGS_CONFLICT_BACKOFF_US) {
         return false;
     }
     if (v->reported.ac_percent == v->target.ac_percent
             && v->reported.dc_percent == v->target.dc_percent) {
         return false;
     }
-    if (v->reported.ac_percent == s_conflict.reported.ac_percent
-            && v->reported.dc_percent == s_conflict.reported.dc_percent
-            && v->target.ac_percent == s_conflict.target.ac_percent
-            && v->target.dc_percent == s_conflict.target.dc_percent) {
-        return false;
-    }
-    s_conflict.reported = v->reported;
-    s_conflict.target = v->target;
-    return true;
+    return !(v->reported.ac_percent == s_conflict.reported.ac_percent
+        && v->reported.dc_percent == s_conflict.reported.dc_percent
+        && v->target.ac_percent == s_conflict.target.ac_percent
+        && v->target.dc_percent == s_conflict.target.dc_percent);
 }
 
 // The head unit has sent no 0x4C5 for CAR_SETTINGS_INJECTION_TIMEOUT_US
-// (ignition off, or a kit that boots into a quiet car). Re-assert the limits
-// once per quiet episode: a newer 0x4C5 moves the reference and re-arms it.
-static bool cs_answer_quiet(const cs_tick_view_t *v) {
+// (ignition off, or a kit that boots into a quiet car). Answer once per quiet
+// reference: a newer 0x4C5 moves the reference and re-arms it. A pure
+// predicate; cs_begin() records the answer.
+static bool cs_quiet_due(const cs_tick_view_t *v) {
     int64_t cmd_last = v->cmd_seen ? v->cmd_seen_us : v->quiet_ref_us;
     if ((v->now - cmd_last) < CAR_SETTINGS_INJECTION_TIMEOUT_US
             || cmd_last == s_quiet_ref_answered_us) {
         return false;
     }
-    s_quiet_ref_answered_us = cmd_last;
     // The head unit's last command already asks for our target.
-    if (v->cmd_seen
-            && v->cmd_raw.ac == egmp_charge_limit_percent_to_raw(v->target.ac_percent)
-            && v->cmd_raw.dc == egmp_charge_limit_percent_to_raw(v->target.dc_percent)) {
-        return false;
-    }
-    return true;
+    return !(v->cmd_seen
+        && v->cmd_raw.ac == egmp_charge_limit_percent_to_raw(v->target.ac_percent)
+        && v->cmd_raw.dc == egmp_charge_limit_percent_to_raw(v->target.dc_percent));
 }
 
-// Decide whether this tick starts a burst, in priority order: a fresh
-// disagreeing reply, else the head-unit stream going quiet.
-static void cs_arm_on_trigger(const cs_tick_view_t *v) {
-    if (v->apply_pending || !burst_idle()) {
-        return; // the apply path, or an existing sequence, owns the burst
+// One trigger decision for this tick, in priority order. Nothing else decides
+// what to send: the Apply request wins, then a fresh disagreeing reply, then
+// the head-unit stream going quiet.
+static trigger_t cs_decide(const cs_tick_view_t *v) {
+    if (v->apply_pending) {
+        return TRIGGER_APPLY;
     }
     bool reply_live = v->reply_seen
         && (v->now - v->reply_seen_us) < CAR_SETTINGS_INJECTION_TIMEOUT_US;
-    if (reply_live ? cs_answer_conflict(v) : cs_answer_quiet(v)) {
-        burst_arm(BURST_ACTIVE);
+    if (reply_live) {
+        return cs_conflict_due(v) ? TRIGGER_CONFLICT : TRIGGER_NONE;
     }
+    return cs_quiet_due(v) ? TRIGGER_QUIET : TRIGGER_NONE;
+}
+
+// Record that this trigger has been answered, then arm it. An Apply on a
+// sleeping car gets the M-CAN wake preamble first; everything else goes
+// straight to the 0x4C5 burst.
+static void cs_begin(const cs_tick_view_t *v, trigger_t trigger) {
+    s_trigger = trigger;
+    if (trigger == TRIGGER_CONFLICT) {
+        s_conflict.reported = v->reported;
+        s_conflict.target = v->target;
+    } else if (trigger == TRIGGER_QUIET) {
+        s_quiet_ref_answered_us = v->cmd_seen ? v->cmd_seen_us : v->quiet_ref_us;
+    }
+    if (trigger == TRIGGER_APPLY && cs_car_needs_wake()) {
+        s_wake_active = true;
+        s_wake_step = 0;
+        return;
+    }
+    burst_arm(BURST_ACTIVE);
 }
 
 // Emit one frame of the armed sequence. The passive tail only ever runs after
@@ -621,9 +638,7 @@ static void cs_step_burst(void) {
             burst_abort();
         } else if (--s_burst_frames_left == 0U) {
             s_burst_phase = BURST_IDLE;
-            if (egmp_charge_limit_apply_busy()) {
-                cs_finish_apply();
-            }
+            cs_finish_trigger();
         }
         break;
     case BURST_IDLE:
@@ -650,14 +665,21 @@ void egmp_car_settings_tick(void) {
         cs_step_wake();
         return;
     }
-    if (v.apply_pending) {
-        if (cs_start_apply(&v)) {
+    if (!burst_idle()) {
+        cs_step_burst();
+        return;
+    }
+    if (!v.apply_pending && v.probe_pending) {
+        cs_arm_probe(&v);
+    } else {
+        trigger_t trigger = cs_decide(&v);
+        if (trigger != TRIGGER_NONE) {
+            cs_begin(&v, trigger);
+        }
+        if (s_wake_active) {
             cs_step_wake();
             return;
         }
-    } else {
-        cs_arm_probe(&v);
     }
-    cs_arm_on_trigger(&v);
     cs_step_burst();
 }

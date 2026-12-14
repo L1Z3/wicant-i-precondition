@@ -1584,7 +1584,7 @@
                     </tr>
                     <tr id="egmp_charge_limit_asleep_row" style="display:none">
                         <td></td>
-                        <td><span style="color:#991b1b; font-size:0.9rem;">Car is asleep: Apply sends the M-CAN wake preamble, then the limits. The car's echo confirms when it took them.</span></td>
+                        <td><span style="color:#991b1b; font-size:0.9rem;">Car is asleep or not reporting yet: Apply sends the M-CAN wake preamble, then the limits. The car's echo confirms when it took them.</span></td>
                     </tr>
                 </table>
             </div>
@@ -3322,30 +3322,28 @@ function loadAutoTable(jsonData) {
 	// lag behind, e.g. while it refuses to move). Until it is true, checkStatus
 	// keeps the slider in sync with the car's actual limit.
 	let egmpChargeLimitEdited = false;
-	// Latest car power state from /check_status (CAR_POWER_STATE_* in
-	// precondition.h); null until the first reply arrives.
-	var carPowerState = null;
+	// From /check_status: Apply will start with the wake preamble (the car is
+	// asleep or not reporting yet). Display only; the firmware decides.
+	var egmpChargeLimitWillWake = false;
 	// True while an Apply is queued or being delivered (the server wakes the
 	// car first if needed); disables a second Apply until the burst finishes.
 	var egmpChargeLimitApplyPending = false;
-	const CAR_POWER_STATE_OFF_ASLEEP = 0;
 
 	// Applying while the car sleeps is allowed: the server sends the car-side
 	// wake preamble first, then the limits. Only an in-flight apply disables
 	// the button; the note explains what Apply will do in that state.
 	function updateEgmpChargeLimitGate() {
-		const asleep = carPowerState === CAR_POWER_STATE_OFF_ASLEEP;
 		const apply = document.getElementById("egmp_charge_limit_apply_button");
 		const row = document.getElementById("egmp_charge_limit_asleep_row");
 		if (!apply || !row) return;
 		apply.disabled = egmpChargeLimitApplyPending;
-		row.style.display = asleep ? "" : "none";
+		row.style.display = egmpChargeLimitWillWake ? "" : "none";
 	}
 
 	// Charge-limit status: the car's last 0x1F9 echo, the slider fill while the
 	// user has not touched it, and the apply/poll bookkeeping.
 	function egmpChargeLimitFromStatus(obj) {
-		carPowerState = (typeof obj.car_power_state === "number") ? obj.car_power_state : null;
+		egmpChargeLimitWillWake = obj.egmp_charge_limit_will_wake === true;
 		egmpChargeLimitApplyPending = !!obj.egmp_charge_limit_apply_pending;
 		updateEgmpChargeLimitGate();
 		// The burst (and any wake preamble) is queued work in the 40 ms tick;
