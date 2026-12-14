@@ -1076,11 +1076,6 @@ static esp_err_t egmp_car_settings_set_handler(httpd_req_t *req)
     }
     int new_ac = ac_val;
     int new_dc = dc_val;
-    if (new_ac < EGMP_CHARGE_LIMIT_MIN_PERCENT || new_ac > EGMP_CHARGE_LIMIT_MAX_PERCENT
-            || new_dc < EGMP_CHARGE_LIMIT_MIN_PERCENT || new_dc > EGMP_CHARGE_LIMIT_MAX_PERCENT) {
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "ac/dc must be 50-100");
-        return ESP_FAIL;
-    }
     egmp_charge_limit_pair_t target = {
         .ac_percent = (uint8_t)new_ac,
         .dc_percent = (uint8_t)new_dc,
@@ -1090,7 +1085,9 @@ static esp_err_t egmp_car_settings_set_handler(httpd_req_t *req)
     // the precondition task, so this returns as soon as the work is queued.
     egmp_charge_limit_apply_result_t result = egmp_charge_limit_apply(target);
     if (result == EGMP_CHARGE_LIMIT_APPLY_INVALID) {
-        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to set");
+        // Out-of-range or otherwise rejected by the API; the only value rule
+        // is the 50-100 percent range, checked by egmp_charge_limit_set_target.
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "ac/dc must be 50-100");
         return ESP_FAIL;
     }
     cJSON *resp = cJSON_CreateObject();

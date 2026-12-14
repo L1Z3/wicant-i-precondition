@@ -770,20 +770,17 @@ void app_main(void)
 		}
 
 		can_enable(CAN_BUS_0);
-		egmp_car_settings_bus_up();
 	}
 	else if(protocol == SAVVYCAN)
 	{
 		gvret_init(&send_to_host);
 		can_enable(CAN_BUS_0);
-		egmp_car_settings_bus_up();
 	}
 	else if(protocol == OBD_ELM327)
 	{
 //		can_init(CAN_500K);
 		can_set_bitrate(CAN_BUS_0, can_datarate);
 		can_enable(CAN_BUS_0);
-		egmp_car_settings_bus_up();
 		xmsg_obd_rx_queue = xQueueCreate(32, sizeof( twai_message_t) );
 		
 		if(config_server_mqtt_en_config() && config_server_mqtt_elm327_log())
@@ -800,7 +797,6 @@ void app_main(void)
 	{
 		can_set_bitrate(CAN_BUS_0, can_datarate);
         can_enable(CAN_BUS_0);
-		egmp_car_settings_bus_up();
 		xmsg_obd_rx_queue = xQueueCreate(32, sizeof( twai_message_t) );
 		
 		elm327_init(&autopid_parser, &xmsg_obd_rx_queue, NULL);
@@ -812,7 +808,6 @@ void app_main(void)
 		can_set_bitrate(CAN_BUS_0, can_datarate);
 		xmsg_mqtt_rx_queue = xQueueCreate(32, sizeof(mqtt_can_message_t) );
 		can_enable(CAN_BUS_0);
-		egmp_car_settings_bus_up();
 		mqtt_init((char*)&uid[0], CONNECTED_LED_GPIO_NUM, &xmsg_mqtt_rx_queue);
 	}
 //	else if(protocol == MQTT)

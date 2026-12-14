@@ -3428,10 +3428,6 @@ function loadAutoTable(jsonData) {
 	function applyEgmpChargeLimit() {
 		const ac = parseInt(document.getElementById('egmp_charge_limit_target_ac_percent').value);
 		const dc = parseInt(document.getElementById('egmp_charge_limit_target_dc_percent').value);
-		if (isNaN(ac) || isNaN(dc) || ac < 50 || ac > 100 || dc < 50 || dc > 100) {
-			showNotification('AC/DC must be 50-100', 'red');
-			return;
-		}
 		fetch('/charge_limit', {
 			method: 'POST',
 			headers: {'Content-Type': 'application/json'},

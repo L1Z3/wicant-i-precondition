@@ -370,48 +370,49 @@ void egmp_car_settings_can_rx_hook(twai_message_t *to_push, can_bus_t rx_bus) {
     }
 }
 
-// Build and transmit a 0x4C5. Active frames carry our target in D5/D6 with
-// the other bytes replayed from the last observed frame (the DBC only defines
-// those two); with no observation yet, the measured canonical shape is used.
-// Passive frames carry 0xFF on every byte (rest state). Returns true when
-// queued.
-static bool car_settings_inject(bool passive) {
-    egmp_charge_limit_pair_t target;
-    uint8_t dlc = 8U;
-    uint8_t data[8];
-
-    cs_lock();
-    target = s_target;
-    if (s_has_template) {
-        dlc = s_template_dlc;
-        memcpy(data, s_template_data, sizeof(data));
-    } else {
-        memcpy(data, s_default_cmd, sizeof(data));
-    }
-    cs_unlock();
-
-    twai_message_t pkt = {0};
-    pkt.identifier = CHARGE_LIMIT_CMD_FRAME_ID;
-    pkt.data_length_code = dlc;
-    if (passive) {
-        memset(pkt.data, CHARGE_LIMIT_RAW_OFF, sizeof(pkt.data));
-    } else {
-        memcpy(pkt.data, data, sizeof(pkt.data));
-        pkt.data[CMD_AC_BYTE] = egmp_charge_limit_percent_to_raw(target.ac_percent);
-        pkt.data[CMD_DC_BYTE] = egmp_charge_limit_percent_to_raw(target.dc_percent);
-    }
-
-    if (can_send(CAR_BUS, &pkt, 1) != ESP_OK) {
+// Send one 0x4C5 and log the outcome. Returns true when queued.
+static bool cs_send_cmd(twai_message_t *pkt, const char *what)
+{
+    if (can_send(CAR_BUS, pkt, 1) != ESP_OK) {
         ESP_LOGW(TAG, "charge limit inject failed");
         return false;
     }
-    if (passive) {
-        ESP_LOGI(TAG, "injected 0x4C5 passive (all 0xFF)");
-    } else {
-        ESP_LOGI(TAG, "injected 0x4C5 AC %u%% DC %u%%",
-                 target.ac_percent, target.dc_percent);
-    }
+    ESP_LOGI(TAG, "injected 0x4C5 %s", what);
     return true;
+}
+
+// Build and transmit a 0x4C5. Active frames carry our target in D5/D6 with
+// the other bytes replayed from the last observed frame (the DBC only defines
+// those two); with no observation yet, the measured canonical shape is used.
+// Passive frames carry 0xFF on every byte (rest state) and need neither the
+// lock nor the template. Returns true when queued.
+static bool car_settings_inject(bool passive)
+{
+    twai_message_t pkt = {0};
+    pkt.identifier = CHARGE_LIMIT_CMD_FRAME_ID;
+    pkt.data_length_code = 8U;
+
+    if (passive) {
+        memset(pkt.data, CHARGE_LIMIT_RAW_OFF, sizeof(pkt.data));
+        return cs_send_cmd(&pkt, "passive (all 0xFF)");
+    }
+
+    egmp_charge_limit_pair_t target;
+    cs_lock();
+    target = s_target;
+    if (s_has_template) {
+        pkt.data_length_code = s_template_dlc;
+        memcpy(pkt.data, s_template_data, sizeof(pkt.data));
+    } else {
+        memcpy(pkt.data, s_default_cmd, sizeof(pkt.data));
+    }
+    cs_unlock();
+
+    pkt.data[CMD_AC_BYTE] = egmp_charge_limit_percent_to_raw(target.ac_percent);
+    pkt.data[CMD_DC_BYTE] = egmp_charge_limit_percent_to_raw(target.dc_percent);
+    char what[24];
+    snprintf(what, sizeof(what), "AC %u%% DC %u%%", target.ac_percent, target.dc_percent);
+    return cs_send_cmd(&pkt, what);
 }
 
 // The car's reported limits in percent, derived from the last raw reply.
