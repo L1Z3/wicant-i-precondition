@@ -1015,7 +1015,7 @@ static esp_err_t ble_scan_handler(httpd_req_t *req)
     if (result != BLE_SCAN_JSON_OK || json == NULL)
     {
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
-                            "BLE scan failed (is ble_status=enable?)");
+                            "BLE scan failed (check BLE settings)");
         return ESP_FAIL;
     }
 

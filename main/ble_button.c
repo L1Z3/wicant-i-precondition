@@ -530,7 +530,7 @@ static void button_task(void *arg)
     bool logged_disabled = false;
     while (!ble_scan_ensure_stack()) {
         if (!logged_disabled) {
-            ESP_LOGW(TAG, "BLE stack unavailable (ble_status=enable?); listener idle");
+            ESP_LOGW(TAG, "BLE stack unavailable (ble_peripherals=enable?); listener idle");
             logged_disabled = true;
         }
         vTaskDelay(pdMS_TO_TICKS(5000));
