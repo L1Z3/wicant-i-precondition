@@ -20,9 +20,9 @@
 #include "car_settings.h"
 
 // ---- stubs ----
-static int fake_power_state = CAR_POWER_STATE_READY;
+static bool fake_car_needs_wake = false;
 
-int egmp_car_power_state(void) { return fake_power_state; }
+bool egmp_car_needs_wake(void) { return fake_car_needs_wake; }
 
 typedef struct {
     can_bus_t bus;
@@ -51,7 +51,7 @@ static void start(void) {
     sent_count = 0;
     send_fail = false;
     // most suites exercise the awake path; the wake tests override this
-    fake_power_state = CAR_POWER_STATE_READY;
+    fake_car_needs_wake = false;
     // non-zero so a reply at "t = 0" cannot collide with the never-answered
     // sentinel in the conflict latch
     fake_now = 1000000;
@@ -517,7 +517,7 @@ static void check_wake_frame(int idx, int step) {
 
 static void run_apply_asleep_wakes_first(void) {
     start();
-    fake_power_state = CAR_POWER_STATE_OFF_ASLEEP;
+    fake_car_needs_wake = true;
     sent_count = 0;
 
     egmp_charge_limit_apply_result_t r =
@@ -550,7 +550,7 @@ static void run_apply_asleep_wakes_first(void) {
 
 static void run_apply_awake_skips_wake(void) {
     start();
-    fake_power_state = CAR_POWER_STATE_READY;
+    fake_car_needs_wake = false;
     sent_count = 0;
 
     egmp_charge_limit_apply_result_t r =
@@ -579,7 +579,7 @@ static void run_apply_invalid_target(void) {
 
 static void run_apply_send_failure_clears(void) {
     start();
-    fake_power_state = CAR_POWER_STATE_READY;
+    fake_car_needs_wake = false;
     send_fail = true;
     CHECK(egmp_charge_limit_apply((egmp_charge_limit_pair_t){.ac_percent = 90, .dc_percent = 70})
           == EGMP_CHARGE_LIMIT_APPLY_SENDING);

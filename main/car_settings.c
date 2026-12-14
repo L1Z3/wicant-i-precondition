@@ -294,12 +294,9 @@ egmp_charge_limit_apply_result_t egmp_charge_limit_apply(egmp_charge_limit_pair_
 
     // The tick re-checks the live state; this return only tells the caller
     // whether to show the wake notice. OFF_AWAKE already has the bus up, so
-    // only a sleeping or not-yet-seen car needs the preamble.
-    int state = egmp_car_power_state();
-    if (state == CAR_POWER_STATE_OFF_ASLEEP || state == CAR_POWER_STATE_UNKNOWN) {
-        return EGMP_CHARGE_LIMIT_APPLY_WAKING;
-    }
-    return EGMP_CHARGE_LIMIT_APPLY_SENDING;
+    // only a sleeping or not-yet-seen (or gone-quiet) car needs the preamble.
+    return egmp_car_needs_wake() ? EGMP_CHARGE_LIMIT_APPLY_WAKING
+                                 : EGMP_CHARGE_LIMIT_APPLY_SENDING;
 }
 
 bool egmp_charge_limit_apply_busy(void) {
@@ -503,19 +500,6 @@ static void burst_abort(void) {
     cs_finish_trigger();
 }
 
-// A sleeping car needs the preamble; UNKNOWN covers a cold boot where no
-// 0x038 has been decoded yet.
-static bool cs_car_needs_wake(void) {
-    int state = egmp_car_power_state();
-    return state == CAR_POWER_STATE_OFF_ASLEEP || state == CAR_POWER_STATE_UNKNOWN;
-}
-
-// Whether Apply would start by waking the car; the status page only shows the
-// result, it does not re-derive the condition.
-bool egmp_charge_limit_will_wake(void) {
-    return cs_car_needs_wake();
-}
-
 // One preamble frame per tick; then hand over to the normal active burst.
 static void cs_step_wake(void) {
     twai_message_t frame;
@@ -609,7 +593,7 @@ static void cs_begin(const cs_tick_view_t *v, trigger_t trigger) {
     } else if (trigger == TRIGGER_QUIET) {
         s_quiet_ref_answered_us = v->cmd_seen ? v->cmd_seen_us : v->quiet_ref_us;
     }
-    if (trigger == TRIGGER_APPLY && cs_car_needs_wake()) {
+    if (trigger == TRIGGER_APPLY && egmp_car_needs_wake()) {
         s_wake_active = true;
         s_wake_step = 0;
         return;

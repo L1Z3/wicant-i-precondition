@@ -146,4 +146,15 @@ typedef struct {
 
 bool egmp_get_car_power(egmp_car_power_t *out);
 
+// The 0x038/0x00C03503 power-status frame is sent every 10 ms (DBC
+// VCU_01_10ms_3). A decode older than this is treated as unknown, so a bus
+// that went quiet after the kit booted still counts as asleep for wake
+// decisions.
+#define EGMP_CAR_POWER_STALE_US 1000000LL
+
+// True when a car-side wake preamble should be sent before injecting frames:
+// the car is asleep, or its power state is unknown (no power-status frame yet,
+// or the last one is stale).
+bool egmp_car_needs_wake(void);
+
 #endif

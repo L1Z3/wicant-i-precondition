@@ -2050,3 +2050,18 @@ int egmp_car_power_state(void) {
 
     return egmp_get_car_power(&power) ? power.state : CAR_POWER_STATE_UNKNOWN;
 }
+
+bool egmp_car_needs_wake(void) {
+    egmp_car_power_t power;
+
+    if (!egmp_get_car_power(&power)) {
+        return true;
+    }
+    if (esp_timer_get_time() - power.updated_at_us > EGMP_CAR_POWER_STALE_US) {
+        // The bus went quiet since the last power-status frame; treat the
+        // state as unknown, so a kit that booted beside a car that has since
+        // fallen asleep still sends the wake preamble.
+        return true;
+    }
+    return power.state == CAR_POWER_STATE_OFF_ASLEEP;
+}

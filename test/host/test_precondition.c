@@ -944,6 +944,34 @@ static void run_car_power_state(void) {
     CHECK(egmp_car_power_state() == CAR_POWER_STATE_REMOTE_WAKE);
 }
 
+// egmp_car_needs_wake(): a sleeping or not-yet-seen car needs the wake
+// preamble; a power state older than the 0x038 period is treated as unknown,
+// so a kit that booted next to a car whose bus has since gone quiet still
+// wakes it.
+static void run_car_needs_wake(void) {
+    precondition_init();
+    uint8_t d[8] = {0x04, 0x00};
+
+    // No power-status frame since boot: unknown, so wake.
+    CHECK(egmp_car_needs_wake());
+
+    // A fresh READY frame says the car is awake: no preamble needed.
+    fake_now = 123456;
+    rx_frame(0x038, d, CAN_BUS_0);
+    CHECK(!egmp_car_needs_wake());
+
+    // The bus goes quiet: once the frame is stale the state is unknown again.
+    fake_now += EGMP_CAR_POWER_STALE_US + 1;
+    CHECK(egmp_car_needs_wake());
+
+    // A fresh frame clears the staleness; a sleeping car always needs the wake.
+    rx_frame(0x038, d, CAN_BUS_0);
+    CHECK(!egmp_car_needs_wake());
+    d[0] = 0x00;
+    rx_frame(0x038, d, CAN_BUS_0);
+    CHECK(egmp_car_needs_wake());
+}
+
 // AC charging power is published from 0x3B7 byte 3 (0.1 kW per count),
 // car-side only, and a frame too short for byte 3 is not decoded.
 static void run_ac_charging_power(void) {
@@ -2562,6 +2590,7 @@ static const suite_t suites[] = {
     {"precondition conditioning mode blocker", ONCE, PRESS_SHORT, run_conditioning_mode_blocker},
     {"precondition conditioning mode blocker repeating", CONTINUOUS, PRESS_SHORT, run_conditioning_mode_blocker_repeating},
     {"precondition car power state", ONCE, PRESS_SHORT, run_car_power_state},
+    {"precondition car needs wake", ONCE, PRESS_SHORT, run_car_needs_wake},
     {"precondition ac charging power", ONCE, PRESS_SHORT, run_ac_charging_power},
     {"precondition dc charging power", ONCE, PRESS_SHORT, run_dc_charging_power},
     {"precondition automatic temperature cutoff", CONTINUOUS, PRESS_SHORT, run_automatic_temperature_cutoff},
