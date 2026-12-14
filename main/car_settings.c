@@ -94,11 +94,6 @@ static SemaphoreHandle_t s_mutex = NULL;
 // Configured target; the tick answers 0x1F9 disagreements with this.
 static egmp_charge_limit_pair_t s_target = { EGMP_CHARGE_LIMIT_DEFAULT_PERCENT, EGMP_CHARGE_LIMIT_DEFAULT_PERCENT };
 
-// Enforcement reference: car's reported limits in percent, fed by every 0x1F9
-// reply. Freshness tracked by s_reply_seen_* below; the tick compares it
-// against s_target.
-static egmp_charge_limit_pair_t s_reported;
-
 // Last 0x1F9 reply for the status display (raw bytes).
 static raw_limit_pair_t s_reply_raw;
 static int64_t s_reply_seen_us;
@@ -134,14 +129,14 @@ static bool s_probe_pending;
 // is adopted as the configured target (one-shot).
 static bool s_probe_await_reply;
 
-// Last answered conflict (reported, target) pair, see conflict_latch_t.
+// Last answered conflict (reported, target) pair; tick-only like the burst
+// state below.
 static conflict_latch_t s_conflict;
 
-// Request queued by egmp_charge_limit_apply() and the wake phase it may be
-// running. s_apply_pending stays set until the delivery burst's passive tail
-// finishes (or the burst aborts), so the status page can show progress.
+// Request queued by egmp_charge_limit_apply(): stays set until the delivery
+// burst's passive tail finishes (or the burst aborts), so the status page can
+// show progress.
 static bool s_apply_pending;
-static bool s_apply_waking;
 
 // ---------------------------------------------------------------------------
 // Burst sequencing state: touched only by the precondition task (through
@@ -149,9 +144,9 @@ static bool s_apply_waking;
 // ---------------------------------------------------------------------------
 static burst_phase_t s_burst_phase = BURST_IDLE;
 static uint8_t s_burst_frames_left = 0U;
-static int64_t s_answered_reply_us = 0;
-static bool s_quiet_injected = false;
-static bool s_burst_from_apply;
+// The quiet reference a fallback burst has already answered; a new 0x4C5 moves
+// the reference and re-arms it.
+static int64_t s_quiet_ref_answered_us = -1;
 static bool s_wake_active;
 static uint8_t s_wake_step;
 
@@ -177,12 +172,6 @@ static bool is_valid_raw_limit(uint8_t raw) {
     return raw >= CHARGE_LIMIT_RAW_MIN && raw <= CHARGE_LIMIT_RAW_MAX;
 }
 
-// Call only while holding the lock.
-static void cs_latch_conflict(egmp_charge_limit_pair_t reported, egmp_charge_limit_pair_t target) {
-    s_conflict.reported = reported;
-    s_conflict.target = target;
-}
-
 uint8_t egmp_charge_limit_percent_to_raw(uint8_t percent) {
     return (uint8_t)(percent * 2U);
 }
@@ -196,7 +185,6 @@ uint8_t egmp_charge_limit_raw_to_percent(uint8_t raw) {
     return (uint8_t)(raw / 2U);
 }
 
-// config_server_get_charge_*_limit() already clamp to the valid range
 void egmp_car_settings_init(void) {
     if (s_mutex == NULL) {
         s_mutex = xSemaphoreCreateMutex();
@@ -205,16 +193,13 @@ void egmp_car_settings_init(void) {
 
     cs_lock();
     s_quiet_ref_us = esp_timer_get_time();
-    s_target.ac_percent = (uint8_t)config_server_get_egmp_charge_limit_target_ac_percent();
-    s_target.dc_percent = (uint8_t)config_server_get_egmp_charge_limit_target_dc_percent();
-    cs_latch_conflict(s_reported, s_target);
+    s_target.ac_percent = EGMP_CHARGE_LIMIT_DEFAULT_PERCENT;
+    s_target.dc_percent = EGMP_CHARGE_LIMIT_DEFAULT_PERCENT;
     s_apply_pending = false;
-    s_apply_waking = false;
     egmp_charge_limit_pair_t target = s_target;
     cs_unlock();
 
     s_burst_phase = BURST_IDLE;
-    s_burst_from_apply = false;
     s_wake_active = false;
     s_wake_step = 0;
 
@@ -258,10 +243,6 @@ bool egmp_charge_limit_set_target(egmp_charge_limit_pair_t target) {
     cs_unlock();
 
     ESP_LOGI(TAG, "charge limit set AC %u%% DC %u%%", target.ac_percent, target.dc_percent);
-    // Keep the config's RAM copy in step so /load_config shows the applied
-    // pair; nothing persists it (the boot probe re-adopts the car's reply).
-    config_server_set_egmp_charge_limit_target_ac_percent(target.ac_percent);
-    config_server_set_egmp_charge_limit_target_dc_percent(target.dc_percent);
     return true;
 }
 
@@ -270,13 +251,6 @@ egmp_charge_limit_pair_t egmp_charge_limit_get_target(void) {
     egmp_charge_limit_pair_t target = s_target;
     cs_unlock();
     return target;
-}
-
-egmp_charge_limit_pair_t egmp_charge_limit_get_reported(void) {
-    cs_lock();
-    egmp_charge_limit_pair_t reported = s_reported;
-    cs_unlock();
-    return reported;
 }
 
 bool egmp_charge_limit_get_reply(egmp_charge_limit_reply_t *out) {
@@ -325,13 +299,6 @@ bool egmp_charge_limit_apply_busy(void) {
     return busy;
 }
 
-bool egmp_charge_limit_apply_waking(void) {
-    cs_lock();
-    bool waking = s_apply_waking;
-    cs_unlock();
-    return waking;
-}
-
 // 0x4C5 seen on the head-unit bus: refresh the quiet timer and the injection
 // template.
 static void cs_rx_command(const twai_message_t *msg) {
@@ -363,13 +330,13 @@ static void cs_rx_reply(const twai_message_t *msg) {
         return;
     }
 
-    bool adopted = false;
-    egmp_charge_limit_pair_t reported = {0};
+    egmp_charge_limit_pair_t reported = {
+        egmp_charge_limit_raw_to_percent(ac_raw),
+        egmp_charge_limit_raw_to_percent(dc_raw),
+    };
     cs_lock();
     s_reply_raw.ac = ac_raw;
     s_reply_raw.dc = dc_raw;
-    s_reported.ac_percent = egmp_charge_limit_raw_to_percent(ac_raw);
-    s_reported.dc_percent = egmp_charge_limit_raw_to_percent(dc_raw);
     s_reply_seen_us = esp_timer_get_time();
     s_reply_seen = true;
     // One-shot: the first valid reply after the startup probe burst is
@@ -378,20 +345,9 @@ static void cs_rx_reply(const twai_message_t *msg) {
     // re-adopt.
     if (s_probe_await_reply) {
         s_probe_await_reply = false;
-        s_target = s_reported;
-        cs_latch_conflict(s_reported, s_target);
-        reported = s_reported;
-        adopted = true;
+        s_target = reported;
     }
     cs_unlock();
-
-    // Persisted-config RAM strings (no save_cfg: lock-free writes like
-    // egmp_charge_limit_set_target() does after releasing the mutex; a reboot
-    // re-adopts).
-    if (adopted) {
-        config_server_set_egmp_charge_limit_target_ac_percent(reported.ac_percent);
-        config_server_set_egmp_charge_limit_target_dc_percent(reported.dc_percent);
-    }
 }
 
 void egmp_car_settings_can_rx_hook(twai_message_t *to_push, can_bus_t rx_bus) {
@@ -458,6 +414,14 @@ static bool car_settings_inject(bool passive) {
     return true;
 }
 
+// The car's reported limits in percent, derived from the last raw reply.
+static egmp_charge_limit_pair_t cs_reported_from_raw(raw_limit_pair_t raw) {
+    egmp_charge_limit_pair_t reported;
+    reported.ac_percent = egmp_charge_limit_raw_to_percent(raw.ac);
+    reported.dc_percent = egmp_charge_limit_raw_to_percent(raw.dc);
+    return reported;
+}
+
 // The shared-state readings one tick needs, taken under a single lock so the
 // decisions below see a consistent picture instead of re-locking per branch.
 typedef struct {
@@ -480,7 +444,7 @@ static cs_tick_view_t cs_take_view(void) {
     v.now = esp_timer_get_time();
     cs_lock();
     v.target = s_target;
-    v.reported = s_reported;
+    v.reported = cs_reported_from_raw(s_reply_raw);
     v.cmd_raw = s_cmd_raw;
     v.cmd_seen_us = s_cmd_seen_us;
     v.cmd_seen = s_cmd_seen;
@@ -508,7 +472,6 @@ static void burst_arm(burst_phase_t phase) {
 static void cs_finish_apply(void) {
     cs_lock();
     s_apply_pending = false;
-    s_apply_waking = false;
     cs_unlock();
 }
 
@@ -517,8 +480,9 @@ static void cs_finish_apply(void) {
 // re-arm re-establishes the limits once the bus recovers.
 static void burst_abort(void) {
     s_burst_phase = BURST_IDLE;
-    if (s_burst_from_apply) {
-        s_burst_from_apply = false;
+    // While an apply is pending only its own delivery can be running, so an
+    // aborted burst is the apply's.
+    if (egmp_charge_limit_apply_busy()) {
         cs_finish_apply();
     }
 }
@@ -540,12 +504,8 @@ static bool cs_start_apply(const cs_tick_view_t *v) {
     if (cs_car_needs_wake()) {
         s_wake_active = true;
         s_wake_step = 0;
-        cs_lock();
-        s_apply_waking = true;
-        cs_unlock();
         return true;
     }
-    s_burst_from_apply = true;
     burst_arm(BURST_ACTIVE);
     return false;
 }
@@ -563,10 +523,6 @@ static void cs_step_wake(void) {
     s_wake_step++;
     if (s_wake_step >= EGMP_CAR_WAKE_STEP_COUNT) {
         s_wake_active = false;
-        cs_lock();
-        s_apply_waking = false;
-        cs_unlock();
-        s_burst_from_apply = true;
         burst_arm(BURST_ACTIVE);
     }
 }
@@ -585,69 +541,60 @@ static void cs_arm_probe(const cs_tick_view_t *v) {
     burst_arm(BURST_PASSIVE);
 }
 
-// Decide whether this tick starts a burst. Two triggers, in priority order: a
-// fresh 0x1F9 reply that disagrees with the target, else a bus gone quiet for
-// CAR_SETTINGS_INJECTION_TIMEOUT_US.
-//
-// Charge-limit values are 10%-discrete, so ANY difference between the car's
-// reported limit and the configured target is a conflict worth answering. To
-// avoid bursting a car that will not move (its echo stays put) at every
-// ~200 ms reply forever, each distinct disagreeing (reported, target) pair is
-// answered at most once.
-static void cs_arm_on_trigger(const cs_tick_view_t *v) {
-    if (v->apply_pending) {
-        return; // the apply path owns the next sequence
+// A fresh 0x1F9 reply that disagrees with the target. Charge-limit values are
+// 10%-discrete, so any difference is worth answering, but the car's echo can
+// lag the command: require CAR_SETTINGS_CONFLICT_BACKOFF_US of age and answer
+// each distinct (reported, target) pair only once, so a car that will not move
+// does not get a burst at every ~200 ms reply.
+static bool cs_answer_conflict(const cs_tick_view_t *v) {
+    if (!v->reply_seen
+            || (v->now - v->reply_seen_us) >= CAR_SETTINGS_INJECTION_TIMEOUT_US
+            || (v->now - v->reply_seen_us) < CAR_SETTINGS_CONFLICT_BACKOFF_US) {
+        return false;
     }
+    if (v->reported.ac_percent == v->target.ac_percent
+            && v->reported.dc_percent == v->target.dc_percent) {
+        return false;
+    }
+    if (v->reported.ac_percent == s_conflict.reported.ac_percent
+            && v->reported.dc_percent == s_conflict.reported.dc_percent
+            && v->target.ac_percent == s_conflict.target.ac_percent
+            && v->target.dc_percent == s_conflict.target.dc_percent) {
+        return false;
+    }
+    s_conflict.reported = v->reported;
+    s_conflict.target = v->target;
+    return true;
+}
+
+// The head unit has sent no 0x4C5 for CAR_SETTINGS_INJECTION_TIMEOUT_US
+// (ignition off, or a kit that boots into a quiet car). Re-assert the limits
+// once per quiet episode: a newer 0x4C5 moves the reference and re-arms it.
+static bool cs_answer_quiet(const cs_tick_view_t *v) {
     int64_t cmd_last = v->cmd_seen ? v->cmd_seen_us : v->quiet_ref_us;
-    bool cmd_quiet = (v->now - cmd_last) >= CAR_SETTINGS_INJECTION_TIMEOUT_US;
+    if ((v->now - cmd_last) < CAR_SETTINGS_INJECTION_TIMEOUT_US
+            || cmd_last == s_quiet_ref_answered_us) {
+        return false;
+    }
+    s_quiet_ref_answered_us = cmd_last;
+    // The head unit's last command already asks for our target.
+    if (v->cmd_seen
+            && v->cmd_raw.ac == egmp_charge_limit_percent_to_raw(v->target.ac_percent)
+            && v->cmd_raw.dc == egmp_charge_limit_percent_to_raw(v->target.dc_percent)) {
+        return false;
+    }
+    return true;
+}
+
+// Decide whether this tick starts a burst, in priority order: a fresh
+// disagreeing reply, else the head-unit stream going quiet.
+static void cs_arm_on_trigger(const cs_tick_view_t *v) {
+    if (v->apply_pending || !burst_idle()) {
+        return; // the apply path, or an existing sequence, owns the burst
+    }
     bool reply_live = v->reply_seen
         && (v->now - v->reply_seen_us) < CAR_SETTINGS_INJECTION_TIMEOUT_US;
-
-    if (!cmd_quiet) {
-        // 0x4C5 traffic reappeared; later quiet episodes re-arm the fallback.
-        cs_lock();
-        s_quiet_injected = false;
-        cs_unlock();
-    }
-    if (!burst_idle()) {
-        return; // a sequence is already running
-    }
-
-    bool arm = false;
-    if (reply_live) {
-        bool conflict = (v->reported.ac_percent != v->target.ac_percent
-                || v->reported.dc_percent != v->target.dc_percent);
-        if (conflict) {
-            cs_lock();
-            // Answer at most once per distinct disagreeing (reported, target)
-            // pair; re-arm only when the car moved or the target changed.
-            bool changed = (v->reported.ac_percent != s_conflict.reported.ac_percent
-                    || v->reported.dc_percent != s_conflict.reported.dc_percent
-                    || v->target.ac_percent != s_conflict.target.ac_percent
-                    || v->target.dc_percent != s_conflict.target.dc_percent);
-            if (changed
-                    && v->reply_seen_us != s_answered_reply_us
-                    && (v->now - v->reply_seen_us) >= CAR_SETTINGS_CONFLICT_BACKOFF_US) {
-                s_answered_reply_us = v->reply_seen_us;
-                cs_latch_conflict(v->reported, v->target);
-                arm = true;
-            }
-            cs_unlock();
-        }
-    } else if (cmd_quiet) {
-        raw_limit_pair_t want;
-        want.ac = egmp_charge_limit_percent_to_raw(v->target.ac_percent);
-        want.dc = egmp_charge_limit_percent_to_raw(v->target.dc_percent);
-        cs_lock();
-        if (!s_quiet_injected
-                && (!v->cmd_seen
-                    || v->cmd_raw.ac != want.ac || v->cmd_raw.dc != want.dc)) {
-            s_quiet_injected = true;
-            arm = true;
-        }
-        cs_unlock();
-    }
-    if (arm) {
+    if (reply_live ? cs_answer_conflict(v) : cs_answer_quiet(v)) {
         burst_arm(BURST_ACTIVE);
     }
 }
@@ -673,8 +620,7 @@ static void cs_step_burst(void) {
             burst_abort();
         } else if (--s_burst_frames_left == 0U) {
             s_burst_phase = BURST_IDLE;
-            if (s_burst_from_apply) {
-                s_burst_from_apply = false;
+            if (egmp_charge_limit_apply_busy()) {
                 cs_finish_apply();
             }
         }

@@ -143,8 +143,6 @@ typedef struct _device_config
     char precon_mode[16];
     char precon_button[32];
     char precon_press[16];
-    char egmp_charge_limit_target_ac_percent[8];
-    char egmp_charge_limit_target_dc_percent[8];
 }device_config_t;
 
 
@@ -213,7 +211,3 @@ int8_t config_server_precon_button(void);
 bool config_server_temperature_fahrenheit(void);
 int8_t config_server_precon_mode(void);
 int8_t config_server_precon_press(void);
-int config_server_get_egmp_charge_limit_target_ac_percent(void);
-int config_server_get_egmp_charge_limit_target_dc_percent(void);
-void config_server_set_egmp_charge_limit_target_ac_percent(uint8_t percent);
-void config_server_set_egmp_charge_limit_target_dc_percent(uint8_t percent);

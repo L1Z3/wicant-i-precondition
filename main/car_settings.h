@@ -45,10 +45,6 @@ void egmp_car_settings_probe_status(void);
 bool egmp_charge_limit_set_target(egmp_charge_limit_pair_t target);
 egmp_charge_limit_pair_t egmp_charge_limit_get_target(void);
 
-// Car-reported (0x1F9) limits in percent; only meaningful once a reply has
-// been seen (see egmp_charge_limit_get_reply for validity/age).
-egmp_charge_limit_pair_t egmp_charge_limit_get_reported(void);
-
 // Last 0x1F9 reply (raw bytes + age). Returns true while a reply has been seen
 // and is still fresh; *out is filled either way.
 bool egmp_charge_limit_get_reply(egmp_charge_limit_reply_t *out);
@@ -69,7 +65,6 @@ egmp_charge_limit_apply_result_t egmp_charge_limit_apply(egmp_charge_limit_pair_
 // True from egmp_charge_limit_apply() until the delivery burst (and its wake
 // preamble, if any) finishes. For the status page.
 bool egmp_charge_limit_apply_busy(void);
-bool egmp_charge_limit_apply_waking(void);
 
 void egmp_car_settings_can_rx_hook(twai_message_t *to_push, can_bus_t rx_bus);
 

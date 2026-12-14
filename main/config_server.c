@@ -170,9 +170,7 @@ const char device_config_default[] = R"json({
 "egmp_car_model":"auto",
 "precon_mode":"once",
 "precon_button":"sw_star",
-"precon_press":"short",
-"egmp_charge_limit_target_ac_percent":"100",
-"egmp_charge_limit_target_dc_percent":"100"
+"precon_press":"short"
 })json";
 static device_config_t device_config;
 TimerHandle_t xrestartTimer;
@@ -3000,12 +2998,6 @@ static void config_server_load_cfg(char *cfg)
 	ESP_LOGI(TAG, "device_config.webhook_en: %s", device_config.webhook_en);
 	//*****
 
-	// The charge limits are not read from the posted config: Apply updates the
-	// RAM copy through egmp_charge_limit_set_target(), and the boot probe re-adopts
-	// the car's reply, so a plain Save leaves them alone.
-	ESP_LOGI(TAG, "device_config.egmp_charge_limit_target_ac_percent: %s", device_config.egmp_charge_limit_target_ac_percent);
-	ESP_LOGI(TAG, "device_config.egmp_charge_limit_target_dc_percent: %s", device_config.egmp_charge_limit_target_dc_percent);
-
 	cJSON_Delete(root);
 	return;
 
@@ -3808,32 +3800,3 @@ int8_t config_server_precon_press(void)
 	return PRESS_SHORT;
 }
 
-int config_server_get_egmp_charge_limit_target_ac_percent(void)
-{
-	int v = atoi(device_config.egmp_charge_limit_target_ac_percent);
-	if (v < EGMP_CHARGE_LIMIT_MIN_PERCENT || v > EGMP_CHARGE_LIMIT_MAX_PERCENT) return EGMP_CHARGE_LIMIT_DEFAULT_PERCENT;
-	return v;
-}
-
-int config_server_get_egmp_charge_limit_target_dc_percent(void)
-{
-	int v = atoi(device_config.egmp_charge_limit_target_dc_percent);
-	if (v < EGMP_CHARGE_LIMIT_MIN_PERCENT || v > EGMP_CHARGE_LIMIT_MAX_PERCENT) return EGMP_CHARGE_LIMIT_DEFAULT_PERCENT;
-	return v;
-}
-
-void config_server_set_egmp_charge_limit_target_ac_percent(uint8_t percent)
-{
-	if (percent < EGMP_CHARGE_LIMIT_MIN_PERCENT || percent > EGMP_CHARGE_LIMIT_MAX_PERCENT) {
-		percent = EGMP_CHARGE_LIMIT_DEFAULT_PERCENT;
-	}
-	snprintf(device_config.egmp_charge_limit_target_ac_percent, sizeof(device_config.egmp_charge_limit_target_ac_percent), "%u", percent);
-}
-
-void config_server_set_egmp_charge_limit_target_dc_percent(uint8_t percent)
-{
-	if (percent < EGMP_CHARGE_LIMIT_MIN_PERCENT || percent > EGMP_CHARGE_LIMIT_MAX_PERCENT) {
-		percent = EGMP_CHARGE_LIMIT_DEFAULT_PERCENT;
-	}
-	snprintf(device_config.egmp_charge_limit_target_dc_percent, sizeof(device_config.egmp_charge_limit_target_dc_percent), "%u", percent);
-}

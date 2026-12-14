@@ -3423,8 +3423,7 @@ function loadAutoTable(jsonData) {
 			})
 		}).then(r => {
 			if (r.ok) return r.json();
-			// The server answers 409 with an explanation when the car is asleep;
-			// surface it instead of a bare status code.
+			// Non-2xx replies are JSON {"error": ...}; fall back to plain text.
 			return r.text().then(text => {
 				let msg = 'HTTP ' + r.status;
 				try {
@@ -3433,9 +3432,7 @@ function loadAutoTable(jsonData) {
 				} catch (ignored) {
 					// Not JSON (httpd_resp_send_err replies are plain text).
 				}
-				const err = new Error(msg);
-				err.status = r.status;
-				throw err;
+				throw new Error(msg);
 			});
 		}).then(obj => {
 			if (obj.egmp_charge_limit_waking) {
