@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -27,11 +28,14 @@
 #define BUTTON_APP_ID 0
 #define BUTTON_SVC_UUID 0xFFE0
 #define BUTTON_SVC_UUID_ALT 0xFFE3
+#define BUTTON_SVC_UUID_FULL "0000ffe0-0000-1000-8000-00805f9b34fb"
+#define BUTTON_SVC_UUID_ALT_FULL "0000ffe3-0000-1000-8000-00805f9b34fb"
 #define SCAN_SECONDS 6
 #define MAX_NOTIFY_CHARS 8
 #define NOTIFY_DEBOUNCE_US (1500 * 1000)
 #define NOTIFY_SETTLE_US (2500 * 1000)
 #define CONNECT_TIMEOUT_US (20 * 1000 * 1000)
+#define PAIR_TIMEOUT_US (30 * 1000 * 1000)
 #define RECONNECT_DELAY_MS 3000
 /* The iTAG advertises continuously even when untouched, and the advertisement
  * is byte-identical for idle and pressed.  A press is only visible as a GATT
@@ -66,8 +70,8 @@ static volatile bool s_cancel_open;
 static bool s_subscribed;
 static uint16_t s_gattc_if;
 static uint16_t s_conn_id;
-static uint8_t s_scan_round;
 static int64_t s_connect_us;
+static int64_t s_learn_deadline_us;
 
 static found_dev_t s_found;
 static volatile bool s_found_flag;
@@ -120,10 +124,42 @@ static bool uuid_is_button_service(const esp_bt_uuid_t *u)
     return false;
 }
 
+static bool uuid_token_is_button(const char *s, size_t len)
+{
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t')) {
+        len--;
+    }
+    while (len > 0 && (*s == ' ' || *s == '\t')) {
+        s++;
+        len--;
+    }
+    return len == 36 &&
+           (strncasecmp(s, BUTTON_SVC_UUID_FULL, 36) == 0 ||
+            strncasecmp(s, BUTTON_SVC_UUID_ALT_FULL, 36) == 0);
+}
+
+/* The scan report joins multiple service UUIDs with commas.  Match whole
+ * canonical UUID strings so a 128-bit UUID that happens to contain "ffe0"
+ * cannot be mistaken for the button service. */
 static bool uuid_text_has_button_service(const char *uuid)
 {
-    return uuid != NULL &&
-           (strstr(uuid, "ffe0") != NULL || strstr(uuid, "ffe3") != NULL);
+    if (uuid == NULL) {
+        return false;
+    }
+    const char *p = uuid;
+    while (*p != '\0') {
+        while (*p == ',' || *p == ' ' || *p == '\t') {
+            p++;
+        }
+        const char *start = p;
+        while (*p != '\0' && *p != ',') {
+            p++;
+        }
+        if (uuid_token_is_button(start, (size_t)(p - start))) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static void load_bound(void)
@@ -179,7 +215,16 @@ static void scan_cb(const ble_scan_report_t *r, void *ctx)
     (void)ctx;
     bool addr_match = s_have_bound && memcmp(r->bda, s_bound_bda, 6) == 0;
     bool uuid_match = uuid_text_has_button_service(r->uuid);
-    if (!addr_match && !uuid_match) {
+
+    /* Outside Pair, only the stored button is a target: a nearby button that
+     * advertises the same service must not win.  While Pair is running, accept
+     * the first device that advertises the button service (the old pairing is
+     * kept until a new device is actually found). */
+    if (s_learning) {
+        if (!uuid_match && !addr_match) {
+            return;
+        }
+    } else if (!s_have_bound || !addr_match) {
         return;
     }
 
@@ -197,29 +242,20 @@ static void scan_cb(const ble_scan_report_t *r, void *ctx)
 
     ESP_LOGI(TAG, "ad %s type %u rssi %d uuid '%s'", astr, r->addr_type, r->rssi, r->uuid);
 
-    /* Learn, or associate with the first button service seen.  The press that
-     * wakes the device is consumed by the association; after the connection is
-     * up, every 0xFFE1 notification is a real press. */
-    if (s_learning || !s_have_bound) {
+    /* The press that wakes the button is consumed by association.  Pair only
+     * runs after the user pressed Pair, never because an advertisement was
+     * seen.  After the connection is up, every 0xFFE1 notification is a real
+     * press. */
+    if (s_learning) {
         save_bound(r->bda, r->addr_type);
         s_learning = false;
-        s_scan_round = 0;
+        s_learn_deadline_us = 0;
         ESP_LOGI(TAG, "associated %s (addr_type %u, rssi %d)",
                  astr, r->addr_type, r->rssi);
-        return;
     }
 
-    /* A different 0xFFE0/0xFFE3 device is only adopted after a full round in
-     * which the learned address was absent. */
-    if (!addr_match) {
-        if (s_scan_round == 0) {
-            return;
-        }
-        save_bound(r->bda, r->addr_type);
-        s_scan_round = 0;
-        ESP_LOGI(TAG, "re-associated %s", astr);
-    }
-
+    /* Set the discovery flag only after this report has been accepted as the
+     * bound button (or the device being paired). */
     s_found_flag = true;
 }
 
@@ -472,7 +508,7 @@ static void connect_found(void)
         save_bound(f.bda, f.addr_type);
     }
     s_learning = false;
-    s_scan_round = 0;
+    s_learn_deadline_us = 0;
 
     s_cancel_open = false;
     s_connecting = true;
@@ -529,6 +565,19 @@ static void button_task(void *arg)
             vTaskDelay(pdMS_TO_TICKS(500));
             continue;
         }
+        if (!s_have_bound && !s_learning) {
+            vTaskDelay(pdMS_TO_TICKS(500));
+            continue;
+        }
+        if (s_learning && s_learn_deadline_us != 0 &&
+            esp_timer_get_time() > s_learn_deadline_us) {
+            ESP_LOGW(TAG, "pairing window expired");
+            s_learning = false;
+            s_learn_deadline_us = 0;
+            s_paused = !s_have_bound;
+            vTaskDelay(pdMS_TO_TICKS(500));
+            continue;
+        }
         if (s_connecting) {
             if (esp_timer_get_time() - s_connect_us > CONNECT_TIMEOUT_US) {
                 ESP_LOGW(TAG, "connect timeout (attempt %u)", s_connect_fails + 1);
@@ -553,7 +602,6 @@ static void button_task(void *arg)
         if (s_found_flag) {
             connect_found();
         } else {
-            s_scan_round = 1; /* next pass accepts any 0xFFE0/0xFFE3 device */
             s_connect_fails = 0;
         }
         vTaskDelay(pdMS_TO_TICKS(200));
@@ -565,8 +613,12 @@ bool ble_button_init(void)
     if (s_started) {
         return true;
     }
-    if (config_server_get_ble_config() != 0) {
-        ESP_LOGW(TAG, "ble_status=enable owns the BLE stack; button listener disabled");
+    if (config_server_get_ble_config() != 1) {
+        ESP_LOGW(TAG, "ble_status is not enabled; BLE button listener disabled");
+        return false;
+    }
+    if (config_server_get_ble_peripherals() != 1) {
+        ESP_LOGW(TAG, "ble_peripherals is disabled; BLE button listener disabled");
         return false;
     }
     load_bound();
@@ -592,9 +644,9 @@ bool ble_button_paused(void)
 
 void ble_button_learn(void)
 {
-    clear_bound();
+    /* Keep an existing pairing until a new button is actually found. */
     s_learning = true;
-    s_scan_round = 0;
+    s_learn_deadline_us = esp_timer_get_time() + PAIR_TIMEOUT_US;
     s_paused = false;
     s_last_trigger_us = 0;
     s_last_seen_us = 0;
@@ -604,11 +656,19 @@ void ble_button_learn(void)
     s_disconnect_req = true;
 }
 
+void ble_button_cancel_learn(void)
+{
+    s_learning = false;
+    s_learn_deadline_us = 0;
+    s_paused = !s_have_bound;
+    s_disconnect_req = true;
+}
+
 void ble_button_forget(void)
 {
     clear_bound();
     s_learning = false;
-    s_scan_round = 0;
+    s_learn_deadline_us = 0;
     s_paused = true;
     s_disconnect_req = true;
 }
@@ -626,6 +686,9 @@ char *ble_button_status_json(void)
     }
 
     cJSON_AddBoolToObject(root, "started", s_started);
+    cJSON_AddBoolToObject(root, "enabled",
+                         config_server_get_ble_config() == 1 &&
+                         config_server_get_ble_peripherals() == 1);
     cJSON_AddBoolToObject(root, "paused", s_paused);
     cJSON_AddBoolToObject(root, "learning", s_learning);
     cJSON_AddBoolToObject(root, "registered", s_registered);
