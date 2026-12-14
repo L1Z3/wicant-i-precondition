@@ -497,6 +497,8 @@ ble_scan_json_result_t ble_scan_json(uint32_t ms, const char *name,
         return BLE_SCAN_JSON_ERROR;
     }
     if (xSemaphoreTake(s_scan_lock, 0) != pdTRUE) {
+        /* The button listener owns the scanner; the HTTP caller should show a
+         * busy state instead of treating this as a failed scan. */
         ESP_LOGW(TAG, "scan busy (button listener is scanning)");
         return BLE_SCAN_JSON_BUSY;
     }
