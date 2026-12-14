@@ -217,4 +217,3 @@ int config_server_get_charge_ac_limit(void);
 int config_server_get_charge_dc_limit(void);
 void config_server_set_charge_ac_limit(uint8_t percent);
 void config_server_set_charge_dc_limit(uint8_t percent);
-void config_server_save_cfg(void);

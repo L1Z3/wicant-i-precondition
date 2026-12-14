@@ -40,8 +40,8 @@ void car_settings_bus_up(void);
 void car_settings_probe_status(void);
 
 // Configured target: what we want the car's charge limits to be. Sets the RAM
-// copy only; the caller commits with config_server_save_cfg(). Rejects
-// out-of-range percents (returns false).
+// copy only; the first 0x1F9 reply after boot replaces it with what the car
+// actually has. Rejects out-of-range percents (returns false).
 bool charge_limit_set_target(charge_limit_pair_t target);
 charge_limit_pair_t charge_limit_get_target(void);
 

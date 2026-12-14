@@ -1106,7 +1106,6 @@ static esp_err_t car_settings_set_handler(httpd_req_t *req)
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to set");
         return ESP_FAIL;
     }
-    config_server_save_cfg();
     charge_limit_pair_t reported = charge_limit_get_reported();
     cJSON *resp = cJSON_CreateObject();
     cJSON_AddNumberToObject(resp, "ac", new_ac);
@@ -3027,9 +3026,9 @@ static void config_server_load_cfg(char *cfg)
 	ESP_LOGI(TAG, "device_config.webhook_en: %s", device_config.webhook_en);
 	//*****
 
-	// The charge limits are not read from the posted config: the Apply button
-	// persists them through config_server_set_charge_*_limit() when the change
-	// is actually delivered, so a plain Save leaves them alone.
+	// The charge limits are not read from the posted config: Apply updates the
+	// RAM copy through charge_limit_set_target(), and the boot probe re-adopts
+	// the car's reply, so a plain Save leaves them alone.
 	ESP_LOGI(TAG, "device_config.charge_ac_limit: %s", device_config.charge_ac_limit);
 	ESP_LOGI(TAG, "device_config.charge_dc_limit: %s", device_config.charge_dc_limit);
 
@@ -3863,83 +3862,4 @@ void config_server_set_charge_dc_limit(uint8_t percent)
 		percent = CHARGE_LIMIT_DEFAULT;
 	}
 	snprintf(device_config.charge_dc_limit, sizeof(device_config.charge_dc_limit), "%u", percent);
-}
-
-// drop this
-void config_server_save_cfg(void)
-{
-	// Serialize device_config to JSON and write to config.json
-	cJSON *root = cJSON_CreateObject();
-	if (!root) {
-		ESP_LOGE(TAG, "failed to create JSON for config save");
-		return;
-	}
-
-	// All the fields from device_config - match what load_config_handler returns
-	cJSON_AddStringToObject(root, "wifi_mode", device_config.wifi_mode);
-	cJSON_AddStringToObject(root, "ap_ch", device_config.ap_ch);
-	cJSON_AddStringToObject(root, "ap_auto_disable", device_config.ap_auto_disable);
-	cJSON_AddStringToObject(root, "webhook_en", device_config.webhook_en);
-	cJSON_AddStringToObject(root, "sta_ssid", device_config.sta_ssid);
-	cJSON_AddStringToObject(root, "sta_pass", device_config.sta_pass);
-	cJSON_AddStringToObject(root, "sta_security", device_config.sta_security);
-	cJSON_AddStringToObject(root, "can_datarate", device_config.can_datarate);
-	cJSON_AddStringToObject(root, "can_mode", device_config.can_mode);
-	cJSON_AddStringToObject(root, "can1_datarate", device_config.can1_datarate);
-	cJSON_AddStringToObject(root, "can1_mode", device_config.can1_mode);
-	cJSON_AddStringToObject(root, "can1_en", device_config.can1_en);
-	cJSON_AddStringToObject(root, "can_fwd_mode", device_config.can_fwd_mode);
-	cJSON_AddStringToObject(root, "port_type", device_config.port_type);
-	cJSON_AddStringToObject(root, "port", device_config.port);
-	cJSON_AddStringToObject(root, "ap_pass", device_config.ap_pass);
-	cJSON_AddStringToObject(root, "protocol", device_config.protocol);
-	cJSON_AddStringToObject(root, "ble_pass", device_config.ble_pass);
-	cJSON_AddStringToObject(root, "ble_status", device_config.ble_status);
-	cJSON_AddStringToObject(root, "sleep_status", device_config.sleep_status);
-	cJSON_AddStringToObject(root, "sleep_volt", device_config.sleep_volt);
-	cJSON_AddStringToObject(root, "wakeup_volt", device_config.wakeup_volt);
-	cJSON_AddStringToObject(root, "batt_alert", device_config.batt_alert);
-	cJSON_AddStringToObject(root, "batt_alert_ssid", device_config.batt_alert_ssid);
-	cJSON_AddStringToObject(root, "batt_alert_pass", device_config.batt_alert_pass);
-	cJSON_AddStringToObject(root, "batt_alert_volt", device_config.batt_alert_volt);
-	cJSON_AddStringToObject(root, "batt_alert_protocol", device_config.batt_alert_protocol);
-	cJSON_AddStringToObject(root, "batt_alert_url", device_config.batt_alert_url);
-	cJSON_AddStringToObject(root, "batt_alert_port", device_config.batt_alert_port);
-	cJSON_AddStringToObject(root, "batt_alert_topic", device_config.batt_alert_topic);
-	cJSON_AddStringToObject(root, "batt_mqtt_user", device_config.batt_mqtt_user);
-	cJSON_AddStringToObject(root, "batt_mqtt_pass", device_config.batt_mqtt_pass);
-	cJSON_AddStringToObject(root, "batt_alert_time", device_config.batt_alert_time);
-	cJSON_AddStringToObject(root, "mqtt_en", device_config.mqtt_en);
-	cJSON_AddStringToObject(root, "mqtt_elm327_log", device_config.mqtt_elm327_log);
-	cJSON_AddStringToObject(root, "mqtt_url", device_config.mqtt_url);
-	cJSON_AddStringToObject(root, "mqtt_port", device_config.mqtt_port);
-	cJSON_AddStringToObject(root, "mqtt_user", device_config.mqtt_user);
-	cJSON_AddStringToObject(root, "mqtt_pass", device_config.mqtt_pass);
-	cJSON_AddStringToObject(root, "keep_alive", device_config.keep_alive);
-	cJSON_AddStringToObject(root, "mqtt_tx_topic", device_config.mqtt_tx_topic);
-	cJSON_AddStringToObject(root, "mqtt_rx_topic", device_config.mqtt_rx_topic);
-	cJSON_AddStringToObject(root, "mqtt_status_topic", device_config.mqtt_status_topic);
-	cJSON_AddStringToObject(root, "precon_mode", device_config.precon_mode);
-	cJSON_AddStringToObject(root, "precon_button", device_config.precon_button);
-	cJSON_AddStringToObject(root, "precon_press", device_config.precon_press);
-	cJSON_AddStringToObject(root, "charge_ac_limit", device_config.charge_ac_limit);
-	cJSON_AddStringToObject(root, "charge_dc_limit", device_config.charge_dc_limit);
-
-	char *json_str = cJSON_PrintUnformatted(root);
-	cJSON_Delete(root);
-	if (!json_str) {
-		ESP_LOGE(TAG, "failed to serialize config");
-		return;
-	}
-
-	FILE *f = fopen(FS_MOUNT_POINT"/config.json", "w");
-	if (f) {
-		fwrite(json_str, 1, strlen(json_str), f);
-		fclose(f);
-		ESP_LOGI(TAG, "config saved: charge_ac=%s charge_dc=%s",
-		         device_config.charge_ac_limit, device_config.charge_dc_limit);
-	} else {
-		ESP_LOGE(TAG, "failed to open config.json for write");
-	}
-	free(json_str);
 }

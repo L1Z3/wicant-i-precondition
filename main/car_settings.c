@@ -258,8 +258,8 @@ bool charge_limit_set_target(charge_limit_pair_t target) {
     cs_unlock();
 
     ESP_LOGI(TAG, "charge limit set AC %u%% DC %u%%", target.ac_percent, target.dc_percent);
-    // Update the persisted config (RAM copy); caller commits with
-    // config_server_save_cfg() so a combined request writes the file once.
+    // Keep the config's RAM copy in step so /load_config shows the applied
+    // pair; nothing persists it (the boot probe re-adopts the car's reply).
     config_server_set_charge_ac_limit(target.ac_percent);
     config_server_set_charge_dc_limit(target.dc_percent);
     return true;
