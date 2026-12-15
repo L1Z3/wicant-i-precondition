@@ -49,19 +49,13 @@ egmp_charge_limit_pair_t egmp_charge_limit_get_target(void);
 // and is still fresh; *out is filled either way.
 bool egmp_charge_limit_get_reply(egmp_charge_limit_reply_t *out);
 
-// Result of egmp_charge_limit_apply(): bad target, queued for an awake car, or
-// queued behind the wake preamble because the car is asleep.
-typedef enum {
-    EGMP_CHARGE_LIMIT_APPLY_INVALID = 0,
-    EGMP_CHARGE_LIMIT_APPLY_SENDING,
-    EGMP_CHARGE_LIMIT_APPLY_WAKING,
-} egmp_charge_limit_apply_result_t;
-
 // Set the target and queue its delivery. An awake car gets the usual 0x4C5
 // active burst; a car that is asleep or whose power state is unknown (not seen
 // yet, or stale) gets the car-side wake preamble first, then the same burst.
-// Timing stays in egmp_car_settings_tick().
-egmp_charge_limit_apply_result_t egmp_charge_limit_apply(egmp_charge_limit_pair_t target);
+// Returns false when the target is out of range. Timing stays in
+// egmp_car_settings_tick(); callers that want the wake notice read
+// egmp_car_needs_wake() themselves.
+bool egmp_charge_limit_apply(egmp_charge_limit_pair_t target);
 
 // True from egmp_charge_limit_apply() until the delivery burst (and its wake
 // preamble, if any) finishes. For the status page.

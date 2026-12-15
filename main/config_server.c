@@ -1090,20 +1090,22 @@ static esp_err_t egmp_car_settings_set_handler(httpd_req_t *req)
     // A sleeping car never hears a bare 0x4C5, so egmp_charge_limit_apply() queues
     // the car-side wake preamble ahead of the usual burst. The tick runs in
     // the precondition task, so this returns as soon as the work is queued.
-    egmp_charge_limit_apply_result_t result = egmp_charge_limit_apply(target);
-    if (result == EGMP_CHARGE_LIMIT_APPLY_INVALID) {
+    if (!egmp_charge_limit_apply(target)) {
         // Out-of-range or otherwise rejected by the API; the only value rule
         // is the 50-100 percent range, checked by egmp_charge_limit_set_target.
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "ac/dc must be 50-100");
         return ESP_FAIL;
     }
+    // Same predicate as the status page's egmp_charge_limit_will_wake, so the
+    // reply and the page cannot disagree about whether a wake is coming.
+    const bool waking = egmp_car_needs_wake();
     cJSON *resp = cJSON_CreateObject();
     cJSON_AddNumberToObject(resp, "egmp_charge_limit_target_ac_percent", new_ac);
     cJSON_AddNumberToObject(resp, "egmp_charge_limit_target_dc_percent", new_dc);
-    cJSON_AddBoolToObject(resp, "egmp_charge_limit_waking", result == EGMP_CHARGE_LIMIT_APPLY_WAKING);
+    cJSON_AddBoolToObject(resp, "egmp_charge_limit_waking", waking);
     char *out = cJSON_PrintUnformatted(resp);
     cJSON_Delete(resp);
-    if (result == EGMP_CHARGE_LIMIT_APPLY_WAKING) {
+    if (waking) {
         // 202: queued, not yet on the bus. The page polls the status for the
         // echo, which is the real confirmation.
         httpd_resp_set_status(req, "202 Accepted");

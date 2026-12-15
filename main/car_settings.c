@@ -289,20 +289,15 @@ bool egmp_charge_limit_get_reply(egmp_charge_limit_reply_t *out) {
     return valid;
 }
 
-egmp_charge_limit_apply_result_t egmp_charge_limit_apply(egmp_charge_limit_pair_t target) {
+bool egmp_charge_limit_apply(egmp_charge_limit_pair_t target) {
     if (!egmp_charge_limit_set_target(target)) {
-        return EGMP_CHARGE_LIMIT_APPLY_INVALID;
+        return false;
     }
 
     cs_lock();
     s_apply_pending = true;
     cs_unlock();
-
-    // The tick re-checks the live state; this return only tells the caller
-    // whether to show the wake notice. OFF_AWAKE already has the bus up, so
-    // only a sleeping or not-yet-seen (or gone-quiet) car needs the preamble.
-    return egmp_car_needs_wake() ? EGMP_CHARGE_LIMIT_APPLY_WAKING
-                                 : EGMP_CHARGE_LIMIT_APPLY_SENDING;
+    return true;
 }
 
 bool egmp_charge_limit_apply_busy(void) {

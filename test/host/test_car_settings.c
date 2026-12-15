@@ -550,9 +550,7 @@ static void run_apply_asleep_wakes_first(void) {
     fake_car_needs_wake = true;
     sent_count = 0;
 
-    egmp_charge_limit_apply_result_t r =
-        egmp_charge_limit_apply((egmp_charge_limit_pair_t){.ac_percent = 90, .dc_percent = 70});
-    CHECK(r == EGMP_CHARGE_LIMIT_APPLY_WAKING);
+    CHECK(egmp_charge_limit_apply((egmp_charge_limit_pair_t){.ac_percent = 90, .dc_percent = 70}));
     CHECK(egmp_charge_limit_apply_busy());
     CHECK(egmp_charge_limit_get_target().ac_percent == 90);
     CHECK(egmp_charge_limit_get_target().dc_percent == 70);
@@ -583,9 +581,7 @@ static void run_apply_awake_skips_wake(void) {
     fake_car_needs_wake = false;
     sent_count = 0;
 
-    egmp_charge_limit_apply_result_t r =
-        egmp_charge_limit_apply((egmp_charge_limit_pair_t){.ac_percent = 90, .dc_percent = 70});
-    CHECK(r == EGMP_CHARGE_LIMIT_APPLY_SENDING);
+    CHECK(egmp_charge_limit_apply((egmp_charge_limit_pair_t){.ac_percent = 90, .dc_percent = 70}));
     CHECK(egmp_charge_limit_apply_busy());
 
     tick1();
@@ -602,8 +598,7 @@ static void run_apply_awake_skips_wake(void) {
 
 static void run_apply_invalid_target(void) {
     start();
-    CHECK(egmp_charge_limit_apply((egmp_charge_limit_pair_t){.ac_percent = 40, .dc_percent = 70})
-          == EGMP_CHARGE_LIMIT_APPLY_INVALID);
+    CHECK(!egmp_charge_limit_apply((egmp_charge_limit_pair_t){.ac_percent = 40, .dc_percent = 70}));
     CHECK(!egmp_charge_limit_apply_busy());
 }
 
@@ -611,8 +606,7 @@ static void run_apply_send_failure_clears(void) {
     start();
     fake_car_needs_wake = false;
     send_fail = true;
-    CHECK(egmp_charge_limit_apply((egmp_charge_limit_pair_t){.ac_percent = 90, .dc_percent = 70})
-          == EGMP_CHARGE_LIMIT_APPLY_SENDING);
+    CHECK(egmp_charge_limit_apply((egmp_charge_limit_pair_t){.ac_percent = 90, .dc_percent = 70}));
     tick1();
     CHECK(!egmp_charge_limit_apply_busy()); // aborted burst must not stay pending
 }
