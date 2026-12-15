@@ -994,6 +994,21 @@ static esp_err_t track_popup_handler(httpd_req_t *req)
     return httpd_resp_send(req, "Track popup queued", HTTPD_RESP_USE_STRLEN);
 }
 
+// Add the car's last 0x1F9 charge-limit reply. Shared so the charge-limit
+// endpoint and the status page report the same fields.
+static void add_charge_limit_reply_json(cJSON *root)
+{
+    egmp_charge_limit_reply_t reply = {0};
+    if (!egmp_charge_limit_get_reply(&reply)) {
+        cJSON_AddBoolToObject(root, "egmp_charge_limit_valid", false);
+        return;
+    }
+    cJSON_AddBoolToObject(root, "egmp_charge_limit_valid", true);
+    cJSON_AddNumberToObject(root, "egmp_charge_limit_ac_percent", egmp_charge_limit_raw_to_percent(reply.ac_raw));
+    cJSON_AddNumberToObject(root, "egmp_charge_limit_dc_percent", egmp_charge_limit_raw_to_percent(reply.dc_raw));
+    cJSON_AddNumberToObject(root, "egmp_charge_limit_age_ms", reply.age_us / 1000);
+}
+
 static esp_err_t egmp_car_settings_get_handler(httpd_req_t *req)
 {
     egmp_charge_limit_pair_t target = egmp_charge_limit_get_target();
@@ -1004,15 +1019,7 @@ static esp_err_t egmp_car_settings_get_handler(httpd_req_t *req)
     }
     cJSON_AddNumberToObject(root, "egmp_charge_limit_target_ac_percent", target.ac_percent);
     cJSON_AddNumberToObject(root, "egmp_charge_limit_target_dc_percent", target.dc_percent);
-    egmp_charge_limit_reply_t reply = {0};
-    if (egmp_charge_limit_get_reply(&reply)) {
-        cJSON_AddNumberToObject(root, "egmp_charge_limit_ac_percent", egmp_charge_limit_raw_to_percent(reply.ac_raw));
-        cJSON_AddNumberToObject(root, "egmp_charge_limit_dc_percent", egmp_charge_limit_raw_to_percent(reply.dc_raw));
-        cJSON_AddNumberToObject(root, "egmp_charge_limit_age_ms", reply.age_us / 1000);
-        cJSON_AddBoolToObject(root, "egmp_charge_limit_valid", true);
-    } else {
-        cJSON_AddBoolToObject(root, "egmp_charge_limit_valid", false);
-    }
+    add_charge_limit_reply_json(root);
     char *out = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
     if (!out) {
@@ -1515,18 +1522,17 @@ char *config_server_get_status_json(bool remove_sensitive_info)
 
 	// CAN-derived power state (0x038 power status, 0x00C03503 on Ioniq 6);
 	// shown by the web UI in place of the car-on sense voltage on boards
-	// without the sense pin. The numeric code lets the page gate the charge
-	// limit controls on the car sleeping; the name is for display.
-	// One snapshot feeds the display name, the numeric state and the charging
-	// flags, so a frame landing between reads cannot mix two states. No
-	// snapshot yet means no power-status frame: UNKNOWN and valid=false.
+	// without the sense pin. One snapshot feeds the display name, validity,
+	// charging flags and the charge-limit wake note, so a frame landing
+	// between reads cannot mix two states. No snapshot yet means no
+	// power-status frame: UNKNOWN and valid=false.
 	egmp_car_power_t car_power;
+	const int64_t car_power_now_us = esp_timer_get_time();
 	const bool car_power_valid = egmp_get_car_power(&car_power);
 	const egmp_car_power_state_t car_power_state =
 		car_power_valid ? car_power.state : CAR_POWER_STATE_UNKNOWN;
 
 	cJSON_AddStringToObject(root, "can_ready_state", car_power_state_name(car_power_state));
-	cJSON_AddNumberToObject(root, "car_power_state", car_power_state);
 	cJSON_AddBoolToObject(root, "car_power_valid", car_power_valid);
 
 	if (car_power_valid) {
@@ -1539,7 +1545,7 @@ char *config_server_get_status_json(bool remove_sensitive_info)
 		cJSON_AddNumberToObject(
 			root,
 			"car_power_age_ms",
-			(esp_timer_get_time() - car_power.updated_at_us) / 1000
+			(car_power_now_us - car_power.updated_at_us) / 1000
 		);
 	}
 
@@ -1580,16 +1586,9 @@ char *config_server_get_status_json(bool remove_sensitive_info)
 	// Charge limits: the car's last 0x1F9 reply
 	{
 		cJSON_AddBoolToObject(root, "egmp_charge_limit_apply_pending", egmp_charge_limit_apply_busy());
-		cJSON_AddBoolToObject(root, "egmp_charge_limit_will_wake", egmp_car_needs_wake());
-		egmp_charge_limit_reply_t reply = {0};
-		if (egmp_charge_limit_get_reply(&reply)) {
-			cJSON_AddBoolToObject(root, "egmp_charge_limit_valid", true);
-			cJSON_AddNumberToObject(root, "egmp_charge_limit_ac_percent", egmp_charge_limit_raw_to_percent(reply.ac_raw));
-			cJSON_AddNumberToObject(root, "egmp_charge_limit_dc_percent", egmp_charge_limit_raw_to_percent(reply.dc_raw));
-			cJSON_AddNumberToObject(root, "egmp_charge_limit_age_ms", reply.age_us / 1000);
-		} else {
-			cJSON_AddBoolToObject(root, "egmp_charge_limit_valid", false);
-		}
+		cJSON_AddBoolToObject(root, "egmp_charge_limit_will_wake",
+			egmp_car_power_needs_wake(&car_power, car_power_now_us));
+		add_charge_limit_reply_json(root);
 	}
 
 	// Blanked even when the caller passed remove_sensitive_info=false: that

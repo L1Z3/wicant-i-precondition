@@ -727,13 +727,20 @@ static void run_ioniq6_battery_frames(void) {
           == (PRECONDITION_BLOCK_BATTERY_WARM | PRECONDITION_BLOCK_BATTERY_LOW_SOC));
 }
 
+// Latest decoded state from the published power snapshot; UNKNOWN until the
+// first power-status frame.
+static egmp_car_power_state_t current_car_power_state(void) {
+    egmp_car_power_t power;
+    return egmp_get_car_power(&power) ? power.state : CAR_POWER_STATE_UNKNOWN;
+}
+
 // The power-status frame is published on every car-side frame from either
 // identifier. 0x06 is the remote-wake transient (a plugged-in, not-charging car
 // reads 0x01), split into a charging session by a fresh AC (0x3B7) or DC (0x30E,
 // at least DC_POWER_THRESHOLD) charge-power sample; no sample is a remote wake.
 // Byte 1 is ignored: 0x8D is the plugged-in idle state (0x01), and 0xAB is both
 // the boot/wake transient and what a 120 V Level 1 charge reports. The same
-// latched bytes back egmp_car_power_state() (the DBC VAL_ codes, with 0x06 split
+// latched bytes back current_car_power_state() (the DBC VAL_ codes, with 0x06 split
 // as above and every other nibble undocumented) and car_in_ready_or_above()
 // (byte 0 >= 0x04), which car-off sleep uses.
 static void run_car_power_state(void) {
@@ -743,12 +750,12 @@ static void run_car_power_state(void) {
 
     CHECK(!egmp_get_car_power(&power));
     // No frame yet: the state is unknown rather than a guessed "off".
-    CHECK(egmp_car_power_state() == CAR_POWER_STATE_UNKNOWN);
+    CHECK(current_car_power_state() == CAR_POWER_STATE_UNKNOWN);
     CHECK(!car_in_ready_or_above());
     // car-side only, like the READY tracking
     rx_frame(0x038, d, CAN_BUS_1);
     CHECK(!egmp_get_car_power(&power));
-    CHECK(egmp_car_power_state() == CAR_POWER_STATE_UNKNOWN);
+    CHECK(current_car_power_state() == CAR_POWER_STATE_UNKNOWN);
     CHECK(!car_in_ready_or_above());
 
     // 0x06 with no charge-power sample is a remote wake, whatever byte 1 holds.
@@ -758,19 +765,19 @@ static void run_car_power_state(void) {
     CHECK(power.state != CAR_POWER_STATE_CHARGING_SESSION);
     CHECK(power.updated_at_us == fake_now);
     CHECK(!car_in_ready());
-    CHECK(egmp_car_power_state() == CAR_POWER_STATE_REMOTE_WAKE);
+    CHECK(current_car_power_state() == CAR_POWER_STATE_REMOTE_WAKE);
     CHECK(car_in_ready_or_above());
 
     // 0xAB is the VCU boot/wake transient (1-6 frames), and 0x00/0x8D change
     // nothing: byte 1 is not part of the decode.
     d[1] = 0xAB;
     rx_frame(0x038, d, CAN_BUS_0);
-    CHECK(egmp_car_power_state() == CAR_POWER_STATE_REMOTE_WAKE);
+    CHECK(current_car_power_state() == CAR_POWER_STATE_REMOTE_WAKE);
     d[1] = 0x00;
     rx_frame(0x038, d, CAN_BUS_0);
     CHECK(egmp_get_car_power(&power));
     CHECK(power.state != CAR_POWER_STATE_CHARGING_SESSION);
-    CHECK(egmp_car_power_state() == CAR_POWER_STATE_REMOTE_WAKE);
+    CHECK(current_car_power_state() == CAR_POWER_STATE_REMOTE_WAKE);
 
     // ON but not READY, unplugged
     d[0] = 0x02;
@@ -778,7 +785,7 @@ static void run_car_power_state(void) {
     rx_frame(0x038, d, CAN_BUS_0);
     CHECK(egmp_get_car_power(&power));
     CHECK(power.state != CAR_POWER_STATE_CHARGING_SESSION);
-    CHECK(egmp_car_power_state() == CAR_POWER_STATE_ON_NOT_READY);
+    CHECK(current_car_power_state() == CAR_POWER_STATE_ON_NOT_READY);
     CHECK(!car_in_ready_or_above());
 
     // READY reads 0x04, and a repeated frame still refreshes the age
@@ -788,7 +795,7 @@ static void run_car_power_state(void) {
     CHECK(egmp_get_car_power(&power));
     CHECK(power.state != CAR_POWER_STATE_CHARGING_SESSION);
     CHECK(power.updated_at_us == fake_now);
-    CHECK(egmp_car_power_state() == CAR_POWER_STATE_READY);
+    CHECK(current_car_power_state() == CAR_POWER_STATE_READY);
     CHECK(car_in_ready_or_above());
 
     // A READY (0x04) frame is READY even when byte 1 carries the charging
@@ -798,17 +805,17 @@ static void run_car_power_state(void) {
     rx_frame(0x038, d, CAN_BUS_0);
     CHECK(egmp_get_car_power(&power));
     CHECK(power.state != CAR_POWER_STATE_CHARGING_SESSION);
-    CHECK(egmp_car_power_state() == CAR_POWER_STATE_READY);
+    CHECK(current_car_power_state() == CAR_POWER_STATE_READY);
 
     // the Ioniq 6 identifier decodes the same way
     ioniq6_power(0x06, 0x8D, CAN_BUS_0);
     CHECK(egmp_get_car_power(&power));
     CHECK(power.state != CAR_POWER_STATE_CHARGING_SESSION);
-    CHECK(egmp_car_power_state() == CAR_POWER_STATE_REMOTE_WAKE);
+    CHECK(current_car_power_state() == CAR_POWER_STATE_REMOTE_WAKE);
     ioniq6_power(0x06, 0xAB, CAN_BUS_0);
     CHECK(egmp_get_car_power(&power));
     CHECK(power.state != CAR_POWER_STATE_CHARGING_SESSION);
-    CHECK(egmp_car_power_state() == CAR_POWER_STATE_REMOTE_WAKE);
+    CHECK(current_car_power_state() == CAR_POWER_STATE_REMOTE_WAKE);
 
     // 0x06 still reads as READY-or-above (so sleep stays off) with an
     // unevidenced byte 1, and it is still a remote wake without a sample.
@@ -817,7 +824,7 @@ static void run_car_power_state(void) {
     rx_frame(0x038, d, CAN_BUS_0);
     CHECK(egmp_get_car_power(&power));
     CHECK(power.state != CAR_POWER_STATE_CHARGING_SESSION);
-    CHECK(egmp_car_power_state() == CAR_POWER_STATE_REMOTE_WAKE);
+    CHECK(current_car_power_state() == CAR_POWER_STATE_REMOTE_WAKE);
     CHECK(car_in_ready_or_above());
     CHECK(!car_in_ready());
 
@@ -825,11 +832,11 @@ static void run_car_power_state(void) {
     d[0] = 0x00;
     d[1] = 0x00;
     rx_frame(0x038, d, CAN_BUS_0);
-    CHECK(egmp_car_power_state() == CAR_POWER_STATE_OFF_ASLEEP);
+    CHECK(current_car_power_state() == CAR_POWER_STATE_OFF_ASLEEP);
     CHECK(!car_in_ready_or_above());
     d[0] = 0x01;
     rx_frame(0x038, d, CAN_BUS_0);
-    CHECK(egmp_car_power_state() == CAR_POWER_STATE_OFF_AWAKE);
+    CHECK(current_car_power_state() == CAR_POWER_STATE_OFF_AWAKE);
     CHECK(!car_in_ready_or_above());
 
     // Any other nibble is undocumented. 0x07 is not a DBC code even though the
@@ -837,18 +844,18 @@ static void run_car_power_state(void) {
     d[1] = 0x8D;
     d[0] = 0x07;
     rx_frame(0x038, d, CAN_BUS_0);
-    CHECK(egmp_car_power_state() == CAR_POWER_STATE_UNDOCUMENTED);
+    CHECK(current_car_power_state() == CAR_POWER_STATE_UNDOCUMENTED);
     CHECK(car_in_ready_or_above());
     d[0] = 0x05;
     rx_frame(0x038, d, CAN_BUS_0);
-    CHECK(egmp_car_power_state() == CAR_POWER_STATE_UNDOCUMENTED);
+    CHECK(current_car_power_state() == CAR_POWER_STATE_UNDOCUMENTED);
     d[0] = 0x03;
     rx_frame(0x038, d, CAN_BUS_0);
-    CHECK(egmp_car_power_state() == CAR_POWER_STATE_UNDOCUMENTED);
+    CHECK(current_car_power_state() == CAR_POWER_STATE_UNDOCUMENTED);
     CHECK(!car_in_ready_or_above());
     d[0] = 0x0F;
     rx_frame(0x038, d, CAN_BUS_0);
-    CHECK(egmp_car_power_state() == CAR_POWER_STATE_UNDOCUMENTED);
+    CHECK(current_car_power_state() == CAR_POWER_STATE_UNDOCUMENTED);
     CHECK(car_in_ready_or_above());
 
     // Only byte 0's low nibble is the signal; the high nibble is not part of
@@ -856,7 +863,7 @@ static void run_car_power_state(void) {
     d[0] = 0xF4;
     d[1] = 0x00;
     rx_frame(0x038, d, CAN_BUS_0);
-    CHECK(egmp_car_power_state() == CAR_POWER_STATE_READY);
+    CHECK(current_car_power_state() == CAR_POWER_STATE_READY);
     CHECK(car_in_ready_or_above());
 
     // A frame with only byte 0 still decodes the state; the missing byte 1 does
@@ -864,11 +871,11 @@ static void run_car_power_state(void) {
     d[0] = 0x01;
     d[1] = 0x8D;
     rx_frame_len(0x038, d, 1, CAN_BUS_0);
-    CHECK(egmp_car_power_state() == CAR_POWER_STATE_OFF_AWAKE);
+    CHECK(current_car_power_state() == CAR_POWER_STATE_OFF_AWAKE);
     CHECK(!car_in_ready_or_above());
     d[0] = 0x06;
     rx_frame_len(0x038, d, 1, CAN_BUS_0);
-    CHECK(egmp_car_power_state() == CAR_POWER_STATE_REMOTE_WAKE);
+    CHECK(current_car_power_state() == CAR_POWER_STATE_REMOTE_WAKE);
     CHECK(car_in_ready_or_above());
 
     // The OBC's charge power is what turns 0x06 into a session. A 0x3B7 sample
@@ -881,7 +888,7 @@ static void run_car_power_state(void) {
     rx_frame(0x038, d, CAN_BUS_0);
     CHECK(egmp_get_car_power(&power));
     CHECK(power.state != CAR_POWER_STATE_CHARGING_SESSION);
-    CHECK(egmp_car_power_state() == CAR_POWER_STATE_REMOTE_WAKE);
+    CHECK(current_car_power_state() == CAR_POWER_STATE_REMOTE_WAKE);
 
     // A 0 kW DC sample is not a session: 0x30E reads 0 while the VCMS is awake,
     // so the DC field has to clear DC_POWER_THRESHOLD.
@@ -890,7 +897,7 @@ static void run_car_power_state(void) {
     rx_frame(0x038, d, CAN_BUS_0);
     CHECK(egmp_get_car_power(&power));
     CHECK(power.state != CAR_POWER_STATE_CHARGING_SESSION);
-    CHECK(egmp_car_power_state() == CAR_POWER_STATE_REMOTE_WAKE);
+    CHECK(current_car_power_state() == CAR_POWER_STATE_REMOTE_WAKE);
 
     // Byte 1 0xAB is both the boot/wake transient and what a 120 V Level 1
     // session reports (1.3-1.4 kW), so it cannot decide; the sample does.
@@ -898,13 +905,13 @@ static void run_car_power_state(void) {
     rx_frame(0x038, d, CAN_BUS_0);
     CHECK(egmp_get_car_power(&power));
     CHECK(power.state == CAR_POWER_STATE_CHARGING_SESSION);
-    CHECK(egmp_car_power_state() == CAR_POWER_STATE_CHARGING_SESSION);
+    CHECK(current_car_power_state() == CAR_POWER_STATE_CHARGING_SESSION);
     CHECK(car_in_ready_or_above());
 
     // 0x8D, the 240 V code, changes nothing: byte 1 is not part of the decode.
     d[1] = 0x8D;
     rx_frame(0x038, d, CAN_BUS_0);
-    CHECK(egmp_car_power_state() == CAR_POWER_STATE_CHARGING_SESSION);
+    CHECK(current_car_power_state() == CAR_POWER_STATE_CHARGING_SESSION);
 
     // 0x3B7 runs only while charging, so the session ends on its own once the
     // last sample is older than CHARGING_POWER_STALE_US.
@@ -912,7 +919,7 @@ static void run_car_power_state(void) {
     rx_frame(0x038, d, CAN_BUS_0);
     CHECK(egmp_get_car_power(&power));
     CHECK(power.state != CAR_POWER_STATE_CHARGING_SESSION);
-    CHECK(egmp_car_power_state() == CAR_POWER_STATE_REMOTE_WAKE);
+    CHECK(current_car_power_state() == CAR_POWER_STATE_REMOTE_WAKE);
 
     // A live sample does not turn a non-0x06 frame into a session.
     p[3] = 0x60;
@@ -921,7 +928,7 @@ static void run_car_power_state(void) {
     rx_frame(0x038, d, CAN_BUS_0);
     CHECK(egmp_get_car_power(&power));
     CHECK(power.state != CAR_POWER_STATE_CHARGING_SESSION);
-    CHECK(egmp_car_power_state() == CAR_POWER_STATE_READY);
+    CHECK(current_car_power_state() == CAR_POWER_STATE_READY);
 
     // A DC sample (0x30E byte 6) is power too: the AC sample above has already
     // aged out, so this one alone has to keep 0x06 a charging session.
@@ -934,14 +941,14 @@ static void run_car_power_state(void) {
     rx_frame(0x038, d, CAN_BUS_0);
     CHECK(egmp_get_car_power(&power));
     CHECK(power.state == CAR_POWER_STATE_CHARGING_SESSION);
-    CHECK(egmp_car_power_state() == CAR_POWER_STATE_CHARGING_SESSION);
+    CHECK(current_car_power_state() == CAR_POWER_STATE_CHARGING_SESSION);
 
     // ...and it expires on its own, exactly like the AC sample.
     advance_us(CHARGING_POWER_STALE_US + 1000000);
     rx_frame(0x038, d, CAN_BUS_0);
     CHECK(egmp_get_car_power(&power));
     CHECK(power.state != CAR_POWER_STATE_CHARGING_SESSION);
-    CHECK(egmp_car_power_state() == CAR_POWER_STATE_REMOTE_WAKE);
+    CHECK(current_car_power_state() == CAR_POWER_STATE_REMOTE_WAKE);
 }
 
 // egmp_car_needs_wake(): a sleeping or not-yet-seen car needs the wake

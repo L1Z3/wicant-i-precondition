@@ -129,10 +129,6 @@ typedef enum {
     CAR_POWER_STATE_REMOTE_WAKE = -3,       // 6 without a charge sample: remote-wake transient
 } egmp_car_power_state_t;
 
-// Latest decoded power state, for display. CAR_POWER_STATE_UNKNOWN until the
-// first power-status frame; never blocks.
-int egmp_car_power_state(void);
-
 // Latest power-status decode, published on every frame rather than only on
 // READY edges, so a reader can tell a live value from one left behind when the
 // bus went quiet.
@@ -144,6 +140,8 @@ typedef struct {
     int64_t updated_at_us;
 } egmp_car_power_t;
 
+// Fill *out from the latest power-status frame. Returns false when no frame
+// has been seen yet; *out is then CAR_POWER_STATE_UNKNOWN with updated_at_us 0.
 bool egmp_get_car_power(egmp_car_power_t *out);
 
 // The 0x038/0x00C03503 power-status frame is sent every 10 ms (DBC
@@ -152,9 +150,14 @@ bool egmp_get_car_power(egmp_car_power_t *out);
 // decisions.
 #define EGMP_CAR_POWER_STALE_US 1000000LL
 
-// True when a car-side wake preamble should be sent before injecting frames:
-// the car is asleep, or its power state is unknown (no power-status frame yet,
-// or the last one is stale).
+// True when this power snapshot needs the car-side wake preamble: the state is
+// unknown (no power-status frame yet, or the last one is stale) or the car is
+// asleep. Takes a snapshot so callers that already have one (the status page)
+// do not peek the queue again.
+bool egmp_car_power_needs_wake(const egmp_car_power_t *power, int64_t now_us);
+
+// Same decision from the latest snapshot, for callers with no snapshot of their
+// own (the charge-limit module's tick and HTTP handler).
 bool egmp_car_needs_wake(void);
 
 #endif

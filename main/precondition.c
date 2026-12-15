@@ -1978,8 +1978,13 @@ static egmp_car_power_state_t decode_power_state(uint16_t power_status, int64_t 
 bool egmp_get_car_power(egmp_car_power_t *out) {
     car_power_snapshot_t snapshot;
 
-    if (out == NULL || car_power_queue == NULL
+    if (out == NULL) {
+        return false;
+    }
+    if (car_power_queue == NULL
             || xQueuePeek(car_power_queue, &snapshot, 0) != pdTRUE) {
+        out->state = CAR_POWER_STATE_UNKNOWN;
+        out->updated_at_us = 0;
         return false;
     }
 
@@ -2045,23 +2050,25 @@ static egmp_car_power_state_t decode_power_state(uint16_t power_status, int64_t 
     }
 }
 
-int egmp_car_power_state(void) {
-    egmp_car_power_t power;
-
-    return egmp_get_car_power(&power) ? power.state : CAR_POWER_STATE_UNKNOWN;
-}
-
-bool egmp_car_needs_wake(void) {
-    egmp_car_power_t power;
-
-    if (!egmp_get_car_power(&power)) {
+bool egmp_car_power_needs_wake(const egmp_car_power_t *power, int64_t now_us) {
+    if (power == NULL || power->state == CAR_POWER_STATE_UNKNOWN) {
         return true;
     }
-    if (esp_timer_get_time() - power.updated_at_us > EGMP_CAR_POWER_STALE_US) {
+    if (now_us - power->updated_at_us > EGMP_CAR_POWER_STALE_US) {
         // The bus went quiet since the last power-status frame; treat the
         // state as unknown, so a kit that booted beside a car that has since
         // fallen asleep still sends the wake preamble.
         return true;
     }
-    return power.state == CAR_POWER_STATE_OFF_ASLEEP;
+    return power->state == CAR_POWER_STATE_OFF_ASLEEP;
+}
+
+bool egmp_car_needs_wake(void) {
+    egmp_car_power_t power;
+    const int64_t now_us = esp_timer_get_time();
+
+    if (!egmp_get_car_power(&power)) {
+        return true;
+    }
+    return egmp_car_power_needs_wake(&power, now_us);
 }
