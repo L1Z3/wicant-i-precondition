@@ -1032,79 +1032,101 @@ static esp_err_t egmp_car_settings_get_handler(httpd_req_t *req)
     return ESP_OK;
 }
 
-// read this more carefully
+// JSON body value must be an integer percent in the allowed range.
+static bool charge_limit_parse_percent(const cJSON *item, uint8_t *out)
+{
+    if (!cJSON_IsNumber(item)) {
+        return false;
+    }
+    const double value = item->valuedouble;
+    if (value != (double)(int)value) {
+        return false;
+    }
+    if (value < EGMP_CHARGE_LIMIT_MIN_PERCENT || value > EGMP_CHARGE_LIMIT_MAX_PERCENT) {
+        return false;
+    }
+    *out = (uint8_t)value;
+    return true;
+}
+
+// POST /charge_limit {"egmp_charge_limit_target_ac_percent": 80,
+// "egmp_charge_limit_target_dc_percent": 90}; an omitted value keeps the
+// current target. The page always sends both.
 static esp_err_t egmp_car_settings_set_handler(httpd_req_t *req)
 {
-    // Accept either a query string (?ac=80&dc=90) or a JSON body
-    // {"egmp_charge_limit_target_ac_percent":80,...}; omitted values keep their current setting.
-    bool has_ac = false, has_dc = false;
-    int ac_val = 0, dc_val = 0;
-    char query[64] = {0};
-    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
-        char val_str[8] = {0};
-        if (httpd_query_key_value(query, "egmp_charge_limit_target_ac_percent", val_str, sizeof(val_str)) == ESP_OK) {
-            ac_val = atoi(val_str);
-            has_ac = true;
-        }
-        if (httpd_query_key_value(query, "egmp_charge_limit_target_dc_percent", val_str, sizeof(val_str)) == ESP_OK) {
-            dc_val = atoi(val_str);
-            has_dc = true;
-        }
+    char buf[128];
+    if (req->content_len <= 0 || req->content_len >= sizeof(buf)) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Expected a small JSON body");
+        return ESP_FAIL;
     }
-    if (req->content_len > 0 && req->content_len < 128) {
-        char buf[128] = {0};
-        if (httpd_req_recv(req, buf, req->content_len) > 0) {
-            buf[req->content_len] = '\0';
-            cJSON *root = cJSON_Parse(buf);
-            if (root) {
-                cJSON *ac_item = cJSON_GetObjectItem(root, "egmp_charge_limit_target_ac_percent");
-                cJSON *dc_item = cJSON_GetObjectItem(root, "egmp_charge_limit_target_dc_percent");
-                if (cJSON_IsNumber(ac_item)) {
-                    ac_val = ac_item->valueint;
-                    has_ac = true;
-                } else if (cJSON_IsString(ac_item) && ac_item->valuestring) {
-                    ac_val = atoi(ac_item->valuestring);
-                    has_ac = true;
-                }
-                if (cJSON_IsNumber(dc_item)) {
-                    dc_val = dc_item->valueint;
-                    has_dc = true;
-                } else if (cJSON_IsString(dc_item) && dc_item->valuestring) {
-                    dc_val = atoi(dc_item->valuestring);
-                    has_dc = true;
-                }
-                cJSON_Delete(root);
-            }
+    size_t received = 0;
+    int retries = 5;
+    while (received < req->content_len) {
+        int ret = httpd_req_recv(req, buf + received, req->content_len - received);
+        if (ret == HTTPD_SOCK_ERR_TIMEOUT && retries-- > 0) {
+            continue;
         }
+        if (ret <= 0) {
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Incomplete request body");
+            return ESP_FAIL;
+        }
+        received += (size_t)ret;
     }
-    if (!has_ac && !has_dc) {
+    buf[received] = '\0';
+
+    cJSON *root = cJSON_Parse(buf);
+    if (root == NULL) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid JSON");
+        return ESP_FAIL;
+    }
+
+    egmp_charge_limit_pair_t target = egmp_charge_limit_get_target();
+    const cJSON *ac_item = cJSON_GetObjectItem(root, "egmp_charge_limit_target_ac_percent");
+    const cJSON *dc_item = cJSON_GetObjectItem(root, "egmp_charge_limit_target_dc_percent");
+    bool has_value = false;
+    bool ok = true;
+    if (ac_item != NULL) {
+        ok = charge_limit_parse_percent(ac_item, &target.ac_percent);
+        has_value = true;
+    }
+    if (ok && dc_item != NULL) {
+        ok = charge_limit_parse_percent(dc_item, &target.dc_percent);
+        has_value = true;
+    }
+    cJSON_Delete(root);
+    if (!ok) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "ac/dc must be whole numbers 50-100");
+        return ESP_FAIL;
+    }
+    if (!has_value) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Missing charge limit target");
         return ESP_FAIL;
     }
-    int new_ac = ac_val;
-    int new_dc = dc_val;
-    egmp_charge_limit_pair_t target = {
-        .ac_percent = (uint8_t)new_ac,
-        .dc_percent = (uint8_t)new_dc,
-    };
+
     // A sleeping car never hears a bare 0x4C5, so egmp_charge_limit_apply() queues
     // the car-side wake preamble ahead of the usual burst. The tick runs in
     // the precondition task, so this returns as soon as the work is queued.
     if (!egmp_charge_limit_apply(target)) {
-        // Out-of-range or otherwise rejected by the API; the only value rule
-        // is the 50-100 percent range, checked by egmp_charge_limit_set_target.
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "ac/dc must be 50-100");
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "ac/dc must be whole numbers 50-100");
         return ESP_FAIL;
     }
     // Same predicate as the status page's egmp_charge_limit_will_wake, so the
     // reply and the page cannot disagree about whether a wake is coming.
     const bool waking = egmp_car_needs_wake();
     cJSON *resp = cJSON_CreateObject();
-    cJSON_AddNumberToObject(resp, "egmp_charge_limit_target_ac_percent", new_ac);
-    cJSON_AddNumberToObject(resp, "egmp_charge_limit_target_dc_percent", new_dc);
+    if (resp == NULL) {
+        httpd_resp_send_500(req);
+        return ESP_FAIL;
+    }
+    cJSON_AddNumberToObject(resp, "egmp_charge_limit_target_ac_percent", target.ac_percent);
+    cJSON_AddNumberToObject(resp, "egmp_charge_limit_target_dc_percent", target.dc_percent);
     cJSON_AddBoolToObject(resp, "egmp_charge_limit_waking", waking);
     char *out = cJSON_PrintUnformatted(resp);
     cJSON_Delete(resp);
+    if (out == NULL) {
+        httpd_resp_send_500(req);
+        return ESP_FAIL;
+    }
     if (waking) {
         // 202: queued, not yet on the bus. The page polls the status for the
         // echo, which is the real confirmation.
