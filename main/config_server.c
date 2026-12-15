@@ -3085,6 +3085,38 @@ void vrestartTimerCallback( TimerHandle_t xTimer )
 //static char* device_config = NULL;
 static uint8_t fs_loaded_flag = 0;
 static httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+// Register every HTTP route, shared by the initial start and a restart.
+static void config_server_register_uri_handlers(httpd_handle_t httpd)
+{
+    httpd_register_uri_handler(httpd, &index_uri);
+    httpd_register_uri_handler(httpd, &store_config_uri);
+    httpd_register_uri_handler(httpd, &check_status_uri);
+    httpd_register_uri_handler(httpd, &load_config_uri);
+    httpd_register_uri_handler(httpd, &reveal_config_uri);
+    httpd_register_uri_handler(httpd, &logo_uri);
+    httpd_register_uri_handler(httpd, &ws);
+    httpd_register_uri_handler(httpd, &file_upload);
+    httpd_register_uri_handler(httpd, &system_reboot);
+    httpd_register_uri_handler(httpd, &precondition_toggle);
+    httpd_register_uri_handler(httpd, &track_popup);
+    httpd_register_uri_handler(httpd, &store_canflt_uri);
+    httpd_register_uri_handler(httpd, &load_canflt_uri);
+    httpd_register_uri_handler(httpd, &store_auto_data_uri);
+    httpd_register_uri_handler(httpd, &load_pid_auto_uri);
+    httpd_register_uri_handler(httpd, &load_pid_auto_conf_uri);
+    httpd_register_uri_handler(httpd, &upload_car_data);
+    httpd_register_uri_handler(httpd, &autopid_data);
+    httpd_register_uri_handler(httpd, &load_car_config_uri);
+    httpd_register_uri_handler(httpd, &store_car_data_uri);
+    httpd_register_uri_handler(httpd, &scan_available_pids_uri);
+    httpd_register_uri_handler(httpd, &egmp_car_settings_get_uri);
+    httpd_register_uri_handler(httpd, &egmp_car_settings_set_uri);
+    ha_webhooks_register_handlers(httpd);
+#if CONFIG_EXAMPLE_BASIC_AUTH
+    httpd_register_basic_auth(httpd);
+#endif
+}
+
 static httpd_handle_t config_server_init(void)
 {
 //	const char* base_path = "/"; //useless?
@@ -3198,33 +3230,7 @@ static httpd_handle_t config_server_init(void)
     {
         // Set URI handlers
         ESP_LOGI(TAG, "Registering URI handlers");
-        httpd_register_uri_handler(server, &index_uri);
-        httpd_register_uri_handler(server, &store_config_uri);
-        httpd_register_uri_handler(server, &check_status_uri);
-        httpd_register_uri_handler(server, &load_config_uri);
-        httpd_register_uri_handler(server, &reveal_config_uri);
-        httpd_register_uri_handler(server, &logo_uri);
-        httpd_register_uri_handler(server, &ws);
-        httpd_register_uri_handler(server, &file_upload);
-		httpd_register_uri_handler(server, &system_reboot);
-		httpd_register_uri_handler(server, &precondition_toggle);
-		httpd_register_uri_handler(server, &track_popup);
-		httpd_register_uri_handler(server, &store_canflt_uri);
-		httpd_register_uri_handler(server, &load_canflt_uri);
-		httpd_register_uri_handler(server, &store_auto_data_uri);
-		httpd_register_uri_handler(server, &load_pid_auto_uri);
-		httpd_register_uri_handler(server, &load_pid_auto_conf_uri);
-		httpd_register_uri_handler(server, &upload_car_data);
-		httpd_register_uri_handler(server, &autopid_data);
-		httpd_register_uri_handler(server, &load_car_config_uri);
-		httpd_register_uri_handler(server, &store_car_data_uri);
-		httpd_register_uri_handler(server, &scan_available_pids_uri);
-		httpd_register_uri_handler(server, &egmp_car_settings_get_uri);
-		httpd_register_uri_handler(server, &egmp_car_settings_set_uri);
-		ha_webhooks_register_handlers(server);
-        #if CONFIG_EXAMPLE_BASIC_AUTH
-        httpd_register_basic_auth(server);
-        #endif
+        config_server_register_uri_handlers(server);
         return server;
     }
 
@@ -3242,30 +3248,7 @@ void config_server_restart(void)
     {
         // Set URI handlers
         ESP_LOGI(TAG, "Registering URI handlers");
-        httpd_register_uri_handler(server, &index_uri);
-        httpd_register_uri_handler(server, &store_config_uri);
-        httpd_register_uri_handler(server, &check_status_uri);
-        httpd_register_uri_handler(server, &load_config_uri);
-        httpd_register_uri_handler(server, &reveal_config_uri);
-        httpd_register_uri_handler(server, &logo_uri);
-        httpd_register_uri_handler(server, &ws);
-        httpd_register_uri_handler(server, &file_upload);
-		httpd_register_uri_handler(server, &system_reboot);
-		httpd_register_uri_handler(server, &precondition_toggle);
-		httpd_register_uri_handler(server, &track_popup);
-		httpd_register_uri_handler(server, &store_canflt_uri);
-		httpd_register_uri_handler(server, &load_canflt_uri);
-		httpd_register_uri_handler(server, &store_auto_data_uri);
-		httpd_register_uri_handler(server, &load_pid_auto_uri);
-		httpd_register_uri_handler(server, &load_pid_auto_conf_uri);
-		httpd_register_uri_handler(server, &upload_car_data);
-		httpd_register_uri_handler(server, &autopid_data);
-		httpd_register_uri_handler(server, &load_car_config_uri);
-		httpd_register_uri_handler(server, &store_car_data_uri);
-		httpd_register_uri_handler(server, &scan_available_pids_uri);
-		httpd_register_uri_handler(server, &egmp_car_settings_get_uri);
-		httpd_register_uri_handler(server, &egmp_car_settings_set_uri);
-		ha_webhooks_register_handlers(server);
+        config_server_register_uri_handlers(server);
         return;
     }
 
