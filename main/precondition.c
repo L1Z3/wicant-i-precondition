@@ -495,13 +495,6 @@ static struct {
     // readers; relaxed accesses suffice because this value does not signal that
     // other shared data is ready to read.
     _Atomic ready_status_t ready_status;
-    // raw bytes behind ready_status, kept for car_in_ready_or_above(): byte 0's
-    // low nibble in the low byte, byte 1 in the high byte. Packed so a reader
-    // cannot mix bytes from two frames; power_status_valid latches on the first
-    // frame that has byte 0. egmp_get_car_power() keeps its own copy in the
-    // snapshot queue.
-    _Atomic uint16_t power_status;
-    _Atomic bool power_status_valid;
     bool car_in_utility;
     // most recent battery conditioning mode reported by the car
     conditioning_mode_t conditioning_mode;
@@ -1614,19 +1607,13 @@ static void precondition_global_rx(sm_t *sm, const twai_message_t *to_push, can_
     if (IS_POWER_STATUS_FRAME(to_push->identifier)
             && rx_bus == CAR_BUS
             && to_push->data_length_code >= 1U) {
-        // Keep the raw bytes too, for car_in_ready_or_above(). A frame with
-        // only byte 0 still updates the state; byte 1 stays zero when the frame
-        // is too short to carry it.
+        // Pack the raw bytes for egmp_get_car_power()/car_in_ready_or_above().
+        // A frame with only byte 0 still updates the state; byte 1 stays zero
+        // when the frame is too short to carry it.
         uint16_t power_status = (uint16_t)(to_push->data[0] & POWER_STATUS_MASK);
         if (to_push->data_length_code >= 2U) {
             power_status |= (uint16_t)to_push->data[1] << 8U;
         }
-        atomic_store_explicit(
-            &platform.power_status, power_status, memory_order_relaxed
-        );
-        atomic_store_explicit(
-            &platform.power_status_valid, true, memory_order_release
-        );
 
         // Publish the bytes; the read decodes the state, including the 0x06
         // charging-session split against a live AC (0x3B7 / 0x0EC3B502) or DC
@@ -1984,11 +1971,13 @@ bool egmp_get_car_power(egmp_car_power_t *out) {
     if (car_power_queue == NULL
             || xQueuePeek(car_power_queue, &snapshot, 0) != pdTRUE) {
         out->state = CAR_POWER_STATE_UNKNOWN;
+        out->power_status = 0;
         out->updated_at_us = 0;
         return false;
     }
 
     out->state = decode_power_state(snapshot.power_status, esp_timer_get_time());
+    out->power_status = snapshot.power_status;
     out->updated_at_us = snapshot.updated_at_us;
     return true;
 }
@@ -2006,26 +1995,11 @@ bool car_in_ready(void) {
            == READY_STATUS_READY;
 }
 
-// Read the packed power-status bytes. The acquire pairs with the release store
-// in precondition_global_rx, so a reader that sees valid also sees the bytes it
-// was set with.
-static bool load_power_status(uint16_t *out) {
-    if (!atomic_load_explicit(&platform.power_status_valid, memory_order_acquire)) {
-        return false;
-    }
-
-    *out = atomic_load_explicit(&platform.power_status, memory_order_relaxed);
-    return true;
-}
-
 bool car_in_ready_or_above(void) {
-    uint16_t power_status;
+    egmp_car_power_t power;
 
-    if (!load_power_status(&power_status)) {
-        return false;
-    }
-
-    return (power_status & POWER_STATUS_MASK) >= 0x04U;
+    return egmp_get_car_power(&power)
+           && (power.power_status & POWER_STATUS_MASK) >= 0x04U;
 }
 
 static egmp_car_power_state_t decode_power_state(uint16_t power_status, int64_t now_us) {

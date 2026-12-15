@@ -137,11 +137,15 @@ typedef struct {
     // decoded on read, so the 0x06 charging/remote-wake split keeps following
     // the charge-power samples between frames.
     egmp_car_power_state_t state;
+    // Raw packed power-status bytes: byte 0's low nibble in the low byte,
+    // byte 1 in the high byte. Kept for car_in_ready_or_above().
+    uint16_t power_status;
     int64_t updated_at_us;
 } egmp_car_power_t;
 
 // Fill *out from the latest power-status frame. Returns false when no frame
-// has been seen yet; *out is then CAR_POWER_STATE_UNKNOWN with updated_at_us 0.
+// has been seen yet; *out is then CAR_POWER_STATE_UNKNOWN with power_status 0
+// and updated_at_us 0.
 bool egmp_get_car_power(egmp_car_power_t *out);
 
 // The 0x038/0x00C03503 power-status frame is sent every 10 ms (DBC
