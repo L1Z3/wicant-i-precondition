@@ -29,8 +29,8 @@ typedef struct {
 uint8_t egmp_charge_limit_percent_to_raw(uint8_t percent);
 uint8_t egmp_charge_limit_raw_to_percent(uint8_t raw);
 
-// egmp_car_settings_init() must run before any other entry point here (it creates
-// the mutex and loads the configured target).
+// egmp_car_settings_init() must run before any other entry point here (it
+// creates the mutex and starts from the default target).
 void egmp_car_settings_init(void);
 void egmp_car_settings_tick(void);
 void egmp_car_settings_bus_up(void);
@@ -40,8 +40,8 @@ void egmp_car_settings_bus_up(void);
 void egmp_car_settings_probe_status(void);
 
 // Configured target: what we want the car's charge limits to be. Sets the RAM
-// copy only; the first 0x1F9 reply after boot replaces it with what the car
-// actually has. Rejects out-of-range percents (returns false).
+// copy only and cancels the startup probe, so the first 0x1F9 reply after boot
+// can no longer replace it. Rejects out-of-range percents (returns false).
 bool egmp_charge_limit_set_target(egmp_charge_limit_pair_t target);
 egmp_charge_limit_pair_t egmp_charge_limit_get_target(void);
 

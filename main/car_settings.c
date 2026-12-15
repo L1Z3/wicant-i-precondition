@@ -10,7 +10,6 @@
 // are enforced with our own frames only.
 #include "car_settings.h"
 #include "car_wake.h"
-#include "config_server.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "precondition.h"
@@ -93,6 +92,15 @@ typedef enum {
     TRIGGER_QUIET,
 } trigger_t;
 
+// One-shot startup probe lifecycle: armed by egmp_car_settings_probe_status(),
+// turned into a passive burst by the tick, then awaiting the first valid 0x1F9
+// reply to adopt as the configured target. An explicit target cancels it.
+typedef enum {
+    PROBE_IDLE = 0,
+    PROBE_PENDING,
+    PROBE_AWAIT_REPLY,
+} probe_state_t;
+
 static SemaphoreHandle_t s_mutex = NULL;
 
 // ---------------------------------------------------------------------------
@@ -129,14 +137,8 @@ static int64_t s_quiet_ref_us;
 // Tracks whether CAN bus is enabled; injection waits for bus-up.
 static bool s_bus_up;
 
-// One-shot startup probe armed by egmp_car_settings_probe_status(): the tick turns
-// it into a passive burst once idle, eliciting a 0x1F9 reply that seeds the
-// status display.
-static bool s_probe_pending;
-
-// Armed when the probe burst is armed; the first valid 0x1F9 reply after that
-// is adopted as the configured target (one-shot).
-static bool s_probe_await_reply;
+// One-shot startup probe state, see probe_state_t.
+static probe_state_t s_probe;
 
 // Last answered conflict (reported, target) pair; tick-only like the burst
 // state below.
@@ -206,6 +208,7 @@ void egmp_car_settings_init(void) {
     s_target.ac_percent = EGMP_CHARGE_LIMIT_DEFAULT_PERCENT;
     s_target.dc_percent = EGMP_CHARGE_LIMIT_DEFAULT_PERCENT;
     s_apply_pending = false;
+    s_probe = PROBE_IDLE;
     egmp_charge_limit_pair_t target = s_target;
     cs_unlock();
 
@@ -229,13 +232,13 @@ void egmp_car_settings_bus_up(void) {
 // Arm the one-shot startup probe: CAR_SETTINGS_BURST_COUNT passive (all 0xFF)
 // 0x4C5 frames. The tick emits them once the bus is up; the car's 0x1F9 reply
 // populates the status display via egmp_car_settings_can_rx_hook. Safe to call
-// before CAN is enabled (attempts fail fast and retry silently). Passive
+// before CAN is enabled: the tick waits for bus-up before emitting it. Passive
 // frames carry no limit, so the probe runs regardless of configured target.
 void egmp_car_settings_probe_status(void) {
     ESP_LOGI(TAG, "probing charge limit status (%ux passive 0x4C5)",
              CAR_SETTINGS_BURST_COUNT);
     cs_lock();
-    s_probe_pending = true;
+    s_probe = PROBE_PENDING;
     cs_unlock();
 }
 
@@ -245,6 +248,9 @@ bool egmp_charge_limit_set_target(egmp_charge_limit_pair_t target) {
     }
     cs_lock();
     s_target = target;
+    // An explicit target supersedes the startup probe, so a late first 0x1F9
+    // reply cannot adopt over the user's apply.
+    s_probe = PROBE_IDLE;
     // Leave the conflict latch untouched: it records the last (reported,
     // target) pair we ANSWERED. The tick compares the live reply against it,
     // so a changed target is what re-arms the burst. Resetting the latch here
@@ -350,8 +356,8 @@ static void cs_rx_reply(const twai_message_t *msg) {
     // adopted as the configured target, matching what the car already has
     // rather than fighting it. Cleared so later ~200 ms periodic replies never
     // re-adopt.
-    if (s_probe_await_reply) {
-        s_probe_await_reply = false;
+    if (s_probe == PROBE_AWAIT_REPLY) {
+        s_probe = PROBE_IDLE;
         s_target = reported;
     }
     cs_unlock();
@@ -460,7 +466,7 @@ static cs_tick_view_t cs_take_view(void) {
     v.reply_seen = s_reply_seen;
     v.quiet_ref_us = s_quiet_ref_us;
     v.bus_up = s_bus_up;
-    v.probe_pending = s_probe_pending;
+    v.probe_pending = s_probe == PROBE_PENDING;
     v.apply_pending = s_apply_pending;
     cs_unlock();
     return v;
@@ -518,15 +524,11 @@ static void cs_step_wake(void) {
 }
 
 // One-shot startup probe: becomes a passive burst once the machine is idle.
-static void cs_arm_probe(const cs_tick_view_t *v) {
-    if (!v->probe_pending || !burst_idle()) {
-        return;
-    }
+static void cs_arm_probe(void) {
     cs_lock();
-    s_probe_pending = false;
     // Arm adoption: the first valid 0x1F9 reply after this burst seeds the
     // configured target (see cs_rx_reply).
-    s_probe_await_reply = true;
+    s_probe = PROBE_AWAIT_REPLY;
     cs_unlock();
     burst_arm(BURST_PASSIVE);
 }
@@ -654,7 +656,7 @@ void egmp_car_settings_tick(void) {
         return;
     }
     if (!v.apply_pending && v.probe_pending) {
-        cs_arm_probe(&v);
+        cs_arm_probe();
     } else {
         trigger_t trigger = cs_decide(&v);
         if (trigger != TRIGGER_NONE) {

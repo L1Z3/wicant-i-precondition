@@ -439,6 +439,36 @@ static void run_probe_burst_and_adoption(void) {
     CHECK(reported_now().ac_percent == 65);
 }
 
+static void run_target_cancels_probe_adoption(void) {
+    // A target set while the startup probe is still pending drops the probe:
+    // no passive burst, and the first echo does not adopt over the target.
+    sent_count = 0;
+    send_fail = false;
+    fake_now = 1000000;
+    egmp_car_settings_init();
+    egmp_car_settings_probe_status();
+    CHECK(egmp_charge_limit_set_target((egmp_charge_limit_pair_t){.ac_percent = 90, .dc_percent = 70}));
+    egmp_car_settings_bus_up();
+    advance_ticks(10);
+    CHECK(sent_count == 0);
+    rx_reply(0x96, 0x96, CAR_BUS);
+    CHECK(egmp_charge_limit_get_target().ac_percent == 90);
+    CHECK(egmp_charge_limit_get_target().dc_percent == 70);
+
+    // A target set while the probe is awaiting its echo cancels adoption too.
+    sent_count = 0;
+    fake_now = 1000000;
+    egmp_car_settings_init();
+    egmp_car_settings_probe_status();
+    egmp_car_settings_bus_up();
+    advance_ticks(3);
+    CHECK(sent_count == 3);
+    CHECK(egmp_charge_limit_set_target((egmp_charge_limit_pair_t){.ac_percent = 80, .dc_percent = 60}));
+    rx_reply(0x96, 0x96, CAR_BUS);
+    CHECK(egmp_charge_limit_get_target().ac_percent == 80);
+    CHECK(egmp_charge_limit_get_target().dc_percent == 60);
+}
+
 static void run_inject_failure_ends_burst(void) {
     start();
     sent_count = 0;
@@ -606,6 +636,7 @@ static const suite_t suites[] = {
     {"short command frame template dlc", run_short_template_dlc},
     {"conflict burst and latch", run_conflict_burst_and_latch},
     {"probe burst and adoption", run_probe_burst_and_adoption},
+    {"target cancels probe adoption", run_target_cancels_probe_adoption},
     {"inject failure ends the active burst", run_inject_failure_ends_burst},
     {"inject failure ends the passive burst", run_passive_inject_failure_ends_burst},
     {"apply to an asleep car wakes first", run_apply_asleep_wakes_first},
