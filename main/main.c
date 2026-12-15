@@ -665,11 +665,12 @@ void app_main(void)
             derived_mac_addr[0], derived_mac_addr[1], derived_mac_addr[2],
             derived_mac_addr[3], derived_mac_addr[4], derived_mac_addr[5]);
 	
+	// Charge settings must exist before the HTTP server can serve /charge_limit.
+	egmp_car_settings_init();
 	config_server_start(&xmsg_ws_tx_queue, &xMsg_Rx_Queue, CONNECTED_LED_GPIO_NUM, (char*)&uid[0]);
 	// These services read wiring and preconditioning settings during initialization.
 	beep_init();
 	precondition_init();
-	egmp_car_settings_init();
 	// Elicit a 0x1F9 status echo to populate the charge-limit display; the
 	// tick emits the frames once CAN is up.
 	egmp_car_settings_probe_status();
@@ -796,7 +797,7 @@ void app_main(void)
 	else if(protocol == AUTO_PID)
 	{
 		can_set_bitrate(CAN_BUS_0, can_datarate);
-        can_enable(CAN_BUS_0);
+		can_enable(CAN_BUS_0);
 		xmsg_obd_rx_queue = xQueueCreate(32, sizeof( twai_message_t) );
 		
 		elm327_init(&autopid_parser, &xmsg_obd_rx_queue, NULL);
