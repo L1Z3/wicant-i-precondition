@@ -1551,7 +1551,7 @@
                                    min="50"
                                    max="100"
                                    step="10"
-                                   oninput="onEgmpChargeLimitAcInput(this.value)">
+                                   oninput="onEgmpChargeLimitInput('ac', this.value)">
                             <span id="egmp_charge_limit_target_ac_percent_value">Reading from car...</span>%
                         </td>
                     </tr>
@@ -1565,7 +1565,7 @@
                                    min="50"
                                    max="100"
                                    step="10"
-                                   oninput="onEgmpChargeLimitDcInput(this.value)">
+                                   oninput="onEgmpChargeLimitInput('dc', this.value)">
                             <span id="egmp_charge_limit_target_dc_percent_value">Reading from car...</span>%
                         </td>
                     </tr>
@@ -3355,9 +3355,13 @@ function loadAutoTable(jsonData) {
 				checkStatus();
 			}, 1000);
 		}
+		['ac', 'dc'].forEach(function (which) {
+			document.getElementById('egmp_charge_limit_' + which + '_percent_status').textContent =
+				obj.egmp_charge_limit_valid
+					? obj['egmp_charge_limit_' + which + '_percent'] + '% (' + formatAge(obj.egmp_charge_limit_age_ms) + ' ago)'
+					: 'Waiting for CAN data';
+		});
 		if (!obj.egmp_charge_limit_valid) {
-			document.getElementById("egmp_charge_limit_ac_percent_status").textContent = "Waiting for CAN data";
-			document.getElementById("egmp_charge_limit_dc_percent_status").textContent = "Waiting for CAN data";
 			// Probe not seen yet: retry until the 0x1F9 reply arrives (bounded).
 			if (!egmpChargeLimitEdited) {
 				window._egmpChargeLimitPoll = (window._egmpChargeLimitPoll || 0) + 1;
@@ -3367,8 +3371,6 @@ function loadAutoTable(jsonData) {
 			}
 			return;
 		}
-		document.getElementById("egmp_charge_limit_ac_percent_status").textContent = obj.egmp_charge_limit_ac_percent + "% (" + formatAge(obj.egmp_charge_limit_age_ms) + " ago)";
-		document.getElementById("egmp_charge_limit_dc_percent_status").textContent = obj.egmp_charge_limit_dc_percent + "% (" + formatAge(obj.egmp_charge_limit_age_ms) + " ago)";
 		// Populate the sliders from the car's actual limit, so the init probe
 		// seeds them after a power cycle - but not once the user has moved or
 		// committed a value (egmpChargeLimitEdited).
@@ -3397,15 +3399,9 @@ function loadAutoTable(jsonData) {
 		}
 		return false;
 	}
-	function onEgmpChargeLimitAcInput(val) {
-		setEgmpChargeLimitDisplay('ac', val);
+	function onEgmpChargeLimitInput(which, val) {
+		setEgmpChargeLimitDisplay(which, val);
 		egmpChargeLimitEdited = true;
-		submit_enable();
-	}
-	function onEgmpChargeLimitDcInput(val) {
-		setEgmpChargeLimitDisplay('dc', val);
-		egmpChargeLimitEdited = true;
-		submit_enable();
 	}
 	// The sliders default to the car's 10% granularity. Unchecking allows any
 	// integer percent; checking snaps whatever is shown back onto the 10% grid.
@@ -3467,37 +3463,40 @@ function loadAutoTable(jsonData) {
 		});
 	}
 
-	// A rejected apply must not leave the page showing a limit the car never
-	// got: put the sliders back on the car's last reply (or the configured
-	// target if no reply has been seen) and resume tracking the live echo.
-	function revertEgmpChargeLimitToCar() {
+	// One read of /charge_limit for the failure revert and the explicit
+	// Refresh from Car button.
+	function egmpChargeLimitFetch(onReply, onError) {
 		fetch('/charge_limit')
 			.then(r => {
 				if (!r.ok) throw new Error('HTTP ' + r.status);
 				return r.json();
-			}).then(obj => {
-				egmpChargeLimitSetFromReply(obj, true);
-				egmpChargeLimitEdited = false;
-			}).catch(e => console.error('Failed to read back charge limits:', e));
+			}).then(onReply)
+			.catch(onError);
+	}
+
+	// A rejected apply must not leave the page showing a limit the car never
+	// got: put the sliders back on the car's last reply (or the configured
+	// target if no reply has been seen) and resume tracking the live echo.
+	function revertEgmpChargeLimitToCar() {
+		egmpChargeLimitFetch(obj => {
+			egmpChargeLimitSetFromReply(obj, true);
+			egmpChargeLimitEdited = false;
+		}, e => console.error('Failed to read back charge limits:', e));
 	}
 
 	// Sync the sliders with the last 0x1F9 car reply (configured target stays
 	// untouched until Apply is pressed).
 	function refreshEgmpChargeLimit() {
-		fetch('/charge_limit')
-			.then(r => {
-				if (!r.ok) throw new Error('HTTP ' + r.status);
-				return r.json();
-			}).then(obj => {
-				if (!egmpChargeLimitSetFromReply(obj, false)) {
-					showNotification('No charge limit reply from the car seen yet', 'yellow');
-					return;
-				}
-				// Explicit "Refresh from Car": resume tracking the live echo.
-				egmpChargeLimitEdited = false;
-				showNotification('Refreshed from car: AC ' + obj.egmp_charge_limit_ac_percent
-					+ '% DC ' + obj.egmp_charge_limit_dc_percent + '%', 'green');
-			}).catch(e => showNotification('Failed to refresh charge limits: ' + e.message, 'red'));
+		egmpChargeLimitFetch(obj => {
+			if (!egmpChargeLimitSetFromReply(obj, false)) {
+				showNotification('No charge limit reply from the car seen yet', 'yellow');
+				return;
+			}
+			// Explicit "Refresh from Car": resume tracking the live echo.
+			egmpChargeLimitEdited = false;
+			showNotification('Refreshed from car: AC ' + obj.egmp_charge_limit_ac_percent
+				+ '% DC ' + obj.egmp_charge_limit_dc_percent + '%', 'green');
+		}, e => showNotification('Failed to refresh charge limits: ' + e.message, 'red'));
 	}
 
     function send_system_command(command) {
