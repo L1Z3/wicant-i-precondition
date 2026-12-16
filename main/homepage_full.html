@@ -886,10 +886,10 @@
                     </div>
                 </div>
                 <div class="divider"></div>
-                <div class="section-title">Remote Unlock</div>
+                <div class="section-title">Remote Commands</div>
                 <table class="form-table">
                     <tr>
-                        <td>Unlock PIN:</td>
+                        <td>Remote command PIN:</td>
                         <td><span id="pin_state">Checking...</span></td>
                     </tr>
                     <tr>
@@ -906,7 +906,7 @@
                     </tr>
                     <tr>
                         <td></td>
-                        <td><button type="button" id="pin_set_button" onclick="setUnlockPin()">Set PIN</button></td>
+                        <td><button type="button" id="pin_set_button" onclick="setRemotePin()">Set PIN</button></td>
                     </tr>
                 </table>
                 <div style="margin: 8px 0;">
@@ -916,7 +916,7 @@
                             <strong style="color: #92400e; font-size: 14px;">Write this PIN down</strong>
                         </div>
                         <div style="color: #78350f; font-size: 13px; line-height: 1.4;">
-                            The PIN is not stored in readable form and cannot be recovered from the device. Write it down in more than one place. The default PIN has to be changed before remote unlock will work.
+                            The PIN is not stored in readable form and cannot be recovered from the device. Write it down in more than one place. The default PIN has to be changed before remote commands will work.
                         </div>
                     </div>
                 </div>
@@ -2944,8 +2944,7 @@ function loadAutoTable(jsonData) {
 			// start/stop replay the car's I-CAN heartbeat, so they only work
 			// in independent bus mode and once a heartbeat has been heard
 			climateGateMode = obj.can_fwd_mode || "mitm";
-			climateCommandsAvailable = climateGateMode === "independent"
-				&& obj.climate_ican_heartbeat === true;
+			climateHeartbeatSeen = obj.climate_ican_heartbeat === true;
 			updateClimateControls(!!obj.remote_climate_active);
 			// car identified from CAN; the button filter uses it when the
 			// vehicle setting is "auto"
@@ -3367,23 +3366,29 @@ function loadAutoTable(jsonData) {
 			+ "&t=" + (tenths / 10).toFixed(1) + "&o=" + options;
 	}
 
-	// Whether the I-CAN-dependent commands can run: independent bus mode plus
-	// at least one 0x39B heartbeat since the device booted. Lock and Unlock do
-	// not use the I-CAN and stay available in every mode.
+	// Start and stop replay the car's I-CAN heartbeat, so they need
+	// Independent bus mode. A start can run before the first 0x39B heartbeat
+	// because its wake preamble brings the telematics unit up; a stop needs a
+	// heartbeat to answer. Lock and Unlock are M-CAN only and stay available
+	// in every mode.
 	var climateGateMode = "mitm";
-	var climateCommandsAvailable = false;
+	var climateHeartbeatSeen = false;
 
 	function updateClimateControls(active) {
-		const gated = active || !climateCommandsAvailable;
-		// start/stop, the options and the setpoint all belong to the same
-		// I-CAN replay
-		for (const id of ["remote_command_0", "remote_command_1",
+		const independent = climateGateMode === "independent";
+		const startGated = active || !independent;
+		const stopGated = active || !independent || !climateHeartbeatSeen;
+		for (const id of ["remote_command_0",
 			"climate_option_front", "climate_option_rear", "climate_option_wheel",
 			"climate_temp"]) {
 			const control = document.getElementById(id);
 			if (control) {
-				control.disabled = gated;
+				control.disabled = startGated;
 			}
+		}
+		const stop = document.getElementById("remote_command_1");
+		if (stop) {
+			stop.disabled = stopGated;
 		}
 		// lock/unlock are M-CAN only; disabled only while a replay runs
 		for (const id of ["remote_command_2", "remote_command_3"]) {
@@ -3395,10 +3400,10 @@ function loadAutoTable(jsonData) {
 		const hint = document.getElementById("climate_gate_hint");
 		if (hint) {
 			let text = "";
-			if (!active && !climateCommandsAvailable) {
-				text = climateGateMode === "independent"
-					? "No I-CAN heartbeat (0x39B) received yet. Check that the second bus is wired to the car's I-CAN."
-					: "Climate start/stop replay the car's I-CAN heartbeat and need CAN Connection Mode set to Independent.";
+			if (!active && !independent) {
+				text = "Climate start/stop need CAN Connection Mode set to Independent.";
+			} else if (!active && !climateHeartbeatSeen) {
+				text = "No I-CAN heartbeat (0x39B) received yet. Start can still wake the car; Stop unlocks once the heartbeat appears.";
 			}
 			hint.textContent = text;
 			hint.style.display = text ? "block" : "none";
@@ -3440,59 +3445,38 @@ function loadAutoTable(jsonData) {
 	}
 
 	function remoteCommand(command) {
-		if (command === 3) {
-			requestUnlockPin();
-			return;
-		}
-		const xhttp = new XMLHttpRequest();
-		updateClimateControls(true);
-		xhttp.onload = function() {
-            if (this.status === 200) {
-                showNotification(this.responseText, "green");
-            } else {
-                // 409: not in independent mode, or no I-CAN heartbeat yet
-                showNotification(this.responseText || "Remote command failed", "red", 8000);
-            }
-            // the sequence takes a few seconds; checkStatus re-enables the
-            // buttons once the device reports it finished (or not available)
-            setTimeout(checkStatus, 200);
-		};
-        xhttp.onerror = function() {
-            showNotification("Failed to send the remote command", "red");
-            setTimeout(checkStatus, 200);
-        };
-		xhttp.open("POST", remoteCommandQuery(command));
-		xhttp.send();
+		requestRemotePin(command);
 	}
 
+	// Every remote command carries the PIN header. The page asks for it each
+	// time instead of caching it, and the device decides (401 wrong PIN,
+	// 409 no PIN set, 429 locked out).
+	var pendingRemoteCommand = 0;
 
-	var pinConfigured = false;
-
-	// The unlock command is the only remote command with a PIN. The page asks
-	// for it every time instead of caching it, and the device is the one that
-	// decides (401 wrong PIN, 409 no PIN set, 429 locked out).
-	function sendUnlockPin(pin, showError) {
+	function sendRemoteCommand(command, pin, showError) {
 		const xhttp = new XMLHttpRequest();
-		xhttp.open("POST", remoteCommandQuery(3));
+		xhttp.open("POST", remoteCommandQuery(command));
 		xhttp.setRequestHeader("X-Remote-Pin", pin);
+		updateClimateControls(true);
 		xhttp.onload = function() {
 			if (xhttp.status === 200) {
 				const dialog = document.getElementById("unlock_pin_dialog");
 				if (dialog && dialog.open) {
 					dialog.close();
 				}
-				updateClimateControls(true);
 				setTimeout(checkStatus, 200);
 				showNotification(this.responseText, "green");
 				return;
 			}
-			let message = "Unlock failed";
+			let message = "Remote command failed";
 			try { message = JSON.parse(this.responseText).error || message; } catch (e) {}
 			if (xhttp.status === 401 && showError) {
 				showError(message);
+				setTimeout(checkStatus, 200);
 				return;
 			}
 			showNotification(message, "red", 8000);
+			setTimeout(checkStatus, 200);
 		};
 		xhttp.onerror = function() {
 			if (showError) {
@@ -3500,15 +3484,17 @@ function loadAutoTable(jsonData) {
 			} else {
 				showNotification("Failed to reach the device", "red");
 			}
+			setTimeout(checkStatus, 200);
 		};
 		xhttp.send();
 	}
 
-	function requestUnlockPin() {
+	function requestRemotePin(command) {
 		if (!pinConfigured) {
-			showNotification("Set a remote unlock PIN in the Settings tab first", "red", 8000);
+			showNotification("Set a remote command PIN in the Settings tab first", "red", 8000);
 			return;
 		}
+		pendingRemoteCommand = command;
 		const dialog = document.getElementById("unlock_pin_dialog");
 		if (dialog && typeof dialog.showModal === "function") {
 			document.getElementById("unlock_pin_error").textContent = "";
@@ -3517,13 +3503,13 @@ function loadAutoTable(jsonData) {
 			document.getElementById("unlock_pin_input").focus();
 			return;
 		}
-		const pin = window.prompt("Remote unlock PIN");
+		const pin = window.prompt("Remote command PIN");
 		if (pin) {
-			sendUnlockPin(pin, null);
+			sendRemoteCommand(command, pin, null);
 		}
 	}
 
-	function submitUnlockPin(event) {
+	function submitRemotePin(event) {
 		event.preventDefault();
 		const input = document.getElementById("unlock_pin_input");
 		const error = document.getElementById("unlock_pin_error");
@@ -3532,7 +3518,7 @@ function loadAutoTable(jsonData) {
 			return;
 		}
 		error.textContent = "";
-		sendUnlockPin(input.value, function (message) {
+		sendRemoteCommand(pendingRemoteCommand, input.value, function (message) {
 			error.textContent = message;
 			if (input.select) {
 				input.select();
@@ -3540,19 +3526,21 @@ function loadAutoTable(jsonData) {
 		});
 	}
 
+	var pinConfigured = false;
+
 	function updatePinState() {
 		const state = document.getElementById("pin_state");
 		if (!state) {
 			return;
 		}
 		state.textContent = pinConfigured
-			? "A PIN is set. Unlock asks for it."
-			: "Not set: the default PIN must be changed before the car can be unlocked.";
+			? "A PIN is set. Remote commands ask for it."
+			: "Not set: the default PIN must be changed before remote commands can run.";
 		state.style.color = pinConfigured ? "" : "#b00020";
 		state.style.fontWeight = pinConfigured ? "" : "600";
 	}
 
-	function setUnlockPin() {
+	function setRemotePin() {
 		const oldPin = document.getElementById("pin_old").value;
 		const newPin = document.getElementById("pin_new").value;
 		const confirmPin = document.getElementById("pin_confirm").value;
@@ -3574,7 +3562,7 @@ function loadAutoTable(jsonData) {
 				document.getElementById("pin_confirm").value = "";
 				pinConfigured = true;
 				updatePinState();
-				showNotification("Unlock PIN set. Write it down in more than one place: it cannot be recovered from the device.", "yellow", 10000);
+				showNotification("Remote command PIN set. Write it down in more than one place: it cannot be recovered from the device.", "yellow", 10000);
 				return;
 			}
 			let message = "Could not set the PIN";
@@ -4292,14 +4280,14 @@ function loadAutoTable(jsonData) {
 	}
     </script>
     <dialog id="unlock_pin_dialog">
-        <h3>Remote unlock</h3>
-        <p style="margin: 0 0 0.25rem 0;">Enter the remote-unlock PIN to unlock the car.</p>
-        <form onsubmit="submitUnlockPin(event)">
+        <h3>Remote command PIN</h3>
+        <p style="margin: 0 0 0.25rem 0;">Enter the PIN to send the remote command.</p>
+        <form onsubmit="submitRemotePin(event)">
             <input type="password" id="unlock_pin_input" autocomplete="current-password" />
             <div id="unlock_pin_error" class="dialog-error"></div>
             <div class="dialog-actions">
                 <button type="button" onclick="document.getElementById('unlock_pin_dialog').close()">Cancel</button>
-                <button type="submit" id="unlock_pin_submit">Unlock</button>
+                <button type="submit" id="unlock_pin_submit">Send</button>
             </div>
         </form>
     </dialog>
