@@ -194,3 +194,36 @@ void remote_pin_note_success(void) {
     pin_failures = 0;
     pin_locked_until_us = 0;
 }
+
+remote_pin_auth_t remote_pin_authorize(const char *header) {
+    if (remote_pin_is_default()) {
+        return REMOTE_PIN_AUTH_DEFAULT;
+    }
+    if (header == NULL || header[0] == 0) {
+        return REMOTE_PIN_AUTH_MISSING;
+    }
+    if (!remote_pin_matches(header)) {
+        remote_pin_note_failure();
+        return REMOTE_PIN_AUTH_WRONG;
+    }
+    remote_pin_note_success();
+    return REMOTE_PIN_AUTH_OK;
+}
+
+remote_pin_change_t remote_pin_change(const char *old_pin, const char *new_pin) {
+    if (!remote_pin_well_formed(new_pin)) {
+        return REMOTE_PIN_CHANGE_BAD_NEW;
+    }
+    bool old_ok = remote_pin_is_default()
+        ? (old_pin != NULL && strcmp(old_pin, REMOTE_PIN_DEFAULT) == 0)
+        : remote_pin_matches(old_pin);
+    if (!old_ok) {
+        remote_pin_note_failure();
+        return REMOTE_PIN_CHANGE_WRONG_OLD;
+    }
+    if (remote_pin_set(new_pin) != ESP_OK) {
+        return REMOTE_PIN_CHANGE_STORE_FAILED;
+    }
+    remote_pin_note_success();
+    return REMOTE_PIN_CHANGE_OK;
+}

@@ -29,6 +29,11 @@ int main(void) {
     CHECK(!remote_pin_matches(REMOTE_PIN_DEFAULT));
     CHECK(!remote_pin_matches(NULL));
     CHECK(remote_pin_locked_out(message, sizeof(message)) == false);
+    CHECK(remote_pin_authorize(NULL) == REMOTE_PIN_AUTH_DEFAULT);
+    CHECK(remote_pin_authorize("anything") == REMOTE_PIN_AUTH_DEFAULT);
+    CHECK(remote_pin_change(REMOTE_PIN_DEFAULT, "12345") == REMOTE_PIN_CHANGE_BAD_NEW);
+    CHECK(remote_pin_change("wrong", "123456") == REMOTE_PIN_CHANGE_WRONG_OLD);
+    remote_pin_note_success();
 
     CHECK(!remote_pin_well_formed(NULL));
     CHECK(!remote_pin_well_formed("12345"));
@@ -50,6 +55,12 @@ int main(void) {
     CHECK(remote_pin_matches("abcdef"));
     CHECK(!remote_pin_matches("abcdeg"));
     CHECK(!remote_pin_matches(REMOTE_PIN_DEFAULT));
+    CHECK(remote_pin_authorize("abcdef") == REMOTE_PIN_AUTH_OK);
+    CHECK(remote_pin_authorize(NULL) == REMOTE_PIN_AUTH_MISSING);
+    CHECK(remote_pin_authorize("") == REMOTE_PIN_AUTH_MISSING);
+    CHECK(remote_pin_authorize("abcdeg") == REMOTE_PIN_AUTH_WRONG);
+    CHECK(remote_pin_matches("abcdef"));
+    remote_pin_note_success();
 
     // The salt and hash reload from NVS on the next boot.
     remote_pin_init();
@@ -84,6 +95,25 @@ int main(void) {
         remote_pin_note_failure();
     }
     CHECK(!remote_pin_locked_out(message, sizeof(message)));
+
+    remote_pin_note_success();
+    CHECK(remote_pin_authorize("ghijkl") == REMOTE_PIN_AUTH_OK);
+    CHECK(remote_pin_authorize("wrong") == REMOTE_PIN_AUTH_WRONG);
+    CHECK(remote_pin_authorize(NULL) == REMOTE_PIN_AUTH_MISSING);
+    CHECK(remote_pin_matches("ghijkl"));
+    remote_pin_note_success();
+
+    // A PIN change validates the new value, checks the active PIN, and only
+    // switches to the new one after it is stored.
+    CHECK(remote_pin_change("ghijkl", "12345") == REMOTE_PIN_CHANGE_BAD_NEW);
+    fake_nvs_set_str_failures = 1;
+    CHECK(remote_pin_change("ghijkl", "mnopqr") == REMOTE_PIN_CHANGE_STORE_FAILED);
+    CHECK(remote_pin_matches("ghijkl"));
+    CHECK(remote_pin_change("wrong", "mnopqr") == REMOTE_PIN_CHANGE_WRONG_OLD);
+    CHECK(remote_pin_matches("ghijkl"));
+    CHECK(remote_pin_change("ghijkl", "mnopqr") == REMOTE_PIN_CHANGE_OK);
+    CHECK(remote_pin_matches("mnopqr"));
+    CHECK(!remote_pin_matches("ghijkl"));
 
     return test_report("test_remote_pin");
 }

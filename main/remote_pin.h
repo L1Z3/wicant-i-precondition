@@ -28,3 +28,27 @@ esp_err_t remote_pin_set(const char *pin);
 bool remote_pin_locked_out(char *message, size_t message_len);
 void remote_pin_note_failure(void);
 void remote_pin_note_success(void);
+
+// Request-side decisions with the HTTP lookup removed. The handler fetches
+// X-Remote-Pin and maps these results to a status; a missing header and a
+// wrong PIN are separate so only a guess counts towards the lockout.
+typedef enum {
+	REMOTE_PIN_AUTH_OK = 0,
+	REMOTE_PIN_AUTH_DEFAULT,
+	REMOTE_PIN_AUTH_MISSING,
+	REMOTE_PIN_AUTH_WRONG,
+} remote_pin_auth_t;
+
+remote_pin_auth_t remote_pin_authorize(const char *header);
+
+// A PIN change decides whether the new PIN is well formed, whether old_pin is
+// the active PIN (the compiled-in default while none is stored), and whether
+// the new one could be stored. The handler owns the JSON and the responses.
+typedef enum {
+	REMOTE_PIN_CHANGE_OK = 0,
+	REMOTE_PIN_CHANGE_BAD_NEW,
+	REMOTE_PIN_CHANGE_WRONG_OLD,
+	REMOTE_PIN_CHANGE_STORE_FAILED,
+} remote_pin_change_t;
+
+remote_pin_change_t remote_pin_change(const char *old_pin, const char *new_pin);

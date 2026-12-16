@@ -605,33 +605,30 @@ static esp_err_t pin_authorize_remote(httpd_req_t *req)
 		httpd_resp_set_hdr(req, "Retry-After", "60");
 		return refuse_and_stop(req, "429 Too Many Requests", message);
 	}
-	if (remote_pin_is_default())
-	{
-		ESP_LOGW(TAG, "Remote command from %s refused: PIN is still the default", ip);
-		return refuse_and_stop(req, "409 Conflict",
-			"Set a remote-command PIN in Settings before sending commands");
-	}
-
 	header[0] = 0;
-	if (httpd_req_get_hdr_value_str(req, "X-Remote-Pin", header, sizeof(header)) != ESP_OK
-			|| header[0] == 0)
-	{
-		// A missing header is a broken client, not a guess: it does not count
-		// towards the lockout, which would otherwise let anyone silence
-		// commands with three empty requests.
-		ESP_LOGW(TAG, "Remote command from %s refused: no PIN", ip);
-		return refuse_and_stop(req, "401 Unauthorized", "Remote command PIN required");
-	}
-	if (!remote_pin_matches(header))
-	{
-		remote_pin_note_failure();
-		ESP_LOGW(TAG, "Remote command from %s refused: wrong PIN", ip);
-		return refuse_and_stop(req, "401 Unauthorized", "Incorrect PIN");
-	}
+	bool have_header = httpd_req_get_hdr_value_str(req, "X-Remote-Pin", header,
+		sizeof(header)) == ESP_OK && header[0] != 0;
 
-	remote_pin_note_success();
-	ESP_LOGW(TAG, "Remote command from %s accepted", ip);
-	return ESP_OK;
+	switch (remote_pin_authorize(have_header ? header : NULL))
+	{
+		case REMOTE_PIN_AUTH_OK:
+			ESP_LOGW(TAG, "Remote command from %s accepted", ip);
+			return ESP_OK;
+		case REMOTE_PIN_AUTH_DEFAULT:
+			ESP_LOGW(TAG, "Remote command from %s refused: PIN is still the default", ip);
+			return refuse_and_stop(req, "409 Conflict",
+				"Set a remote-command PIN in Settings before sending commands");
+		case REMOTE_PIN_AUTH_MISSING:
+			// A missing header is a broken client, not a guess: it does not
+			// count towards the lockout, which would otherwise let anyone
+			// silence commands with three empty requests.
+			ESP_LOGW(TAG, "Remote command from %s refused: no PIN", ip);
+			return refuse_and_stop(req, "401 Unauthorized", "Remote command PIN required");
+		case REMOTE_PIN_AUTH_WRONG:
+			ESP_LOGW(TAG, "Remote command from %s refused: wrong PIN", ip);
+			return refuse_and_stop(req, "401 Unauthorized", "Incorrect PIN");
+	}
+	return refuse_and_stop(req, "500 Internal Server Error", "Remote command decision failed");
 }
 
 #define PIN_BODY_MAX 256
@@ -684,32 +681,24 @@ static esp_err_t remote_pin_handler(httpd_req_t *req)
 	const char *old_pin = cJSON_IsString(old_item) ? old_item->valuestring : "";
 	const char *new_pin = cJSON_IsString(new_item) ? new_item->valuestring : "";
 
-	if (!remote_pin_well_formed(new_pin))
+	remote_pin_change_t change = remote_pin_change(old_pin, new_pin);
+	cJSON_Delete(root);
+	if (change == REMOTE_PIN_CHANGE_BAD_NEW)
 	{
-		cJSON_Delete(root);
 		return send_pin_refusal(req, "400 Bad Request",
 			"The new PIN must be 6 to 32 printable characters");
 	}
-
-	bool old_ok = remote_pin_is_default() ? (strcmp(old_pin, REMOTE_PIN_DEFAULT) == 0) : remote_pin_matches(old_pin);
-	if (!old_ok)
+	if (change == REMOTE_PIN_CHANGE_WRONG_OLD)
 	{
-		remote_pin_note_failure();
-		cJSON_Delete(root);
 		ESP_LOGW(TAG, "Remote PIN change from %s refused: wrong current PIN", ip);
 		return send_pin_refusal(req, "401 Unauthorized", "Current PIN is incorrect");
 	}
-
-	esp_err_t err = remote_pin_set(new_pin);
-	if (err != ESP_OK)
+	if (change == REMOTE_PIN_CHANGE_STORE_FAILED)
 	{
-		cJSON_Delete(root);
-		ESP_LOGE(TAG, "Failed to store the remote PIN: %s", esp_err_to_name(err));
+		ESP_LOGE(TAG, "Failed to store the remote PIN");
 		return send_pin_refusal(req, "500 Internal Server Error", "Could not store the PIN");
 	}
 
-	remote_pin_note_success();
-	cJSON_Delete(root);
 	ESP_LOGW(TAG, "Remote command PIN changed from %s", ip);
 	httpd_resp_set_type(req, "application/json");
 	httpd_resp_sendstr(req, "{\"ok\":true}");
