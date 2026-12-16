@@ -26,6 +26,25 @@ static uint8_t last_command;
 static int16_t last_setpoint;
 static uint16_t last_options;
 
+static const char *fake_body = "";
+static size_t fake_body_len;
+static size_t fake_recv_pos;
+static int fake_recv_timeouts;
+static bool fake_parse_fail;
+static bool fake_has_old;
+static bool fake_has_new;
+static bool fake_old_is_string;
+static bool fake_new_is_string;
+static char fake_old_value[REMOTE_PIN_MAX_LEN + 1];
+static char fake_new_value[REMOTE_PIN_MAX_LEN + 1];
+static cJSON fake_root;
+static cJSON fake_old_item;
+static cJSON fake_new_item;
+static remote_pin_change_t fake_change = REMOTE_PIN_CHANGE_OK;
+static int change_calls;
+static char last_old[REMOTE_PIN_MAX_LEN + 1];
+static char last_new[REMOTE_PIN_MAX_LEN + 1];
+
 static char resp_status[64];
 static char resp_type[64];
 static char resp_body[512];
@@ -150,11 +169,64 @@ char *cJSON_PrintUnformatted(const cJSON *item)
 
 void cJSON_Delete(cJSON *item)
 {
-	if (item == NULL) {
+	if (item == NULL || item == &fake_root) {
 		return;
 	}
 	free(item->valuestring);
 	free(item);
+}
+
+cJSON *cJSON_Parse(const char *value)
+{
+	(void)value;
+	if (fake_parse_fail) {
+		return NULL;
+	}
+	return &fake_root;
+}
+
+cJSON *cJSON_GetObjectItem(const cJSON *object, const char *string)
+{
+	if (object != &fake_root) {
+		return NULL;
+	}
+	if (strcmp(string, "old") == 0) {
+		return fake_has_old ? &fake_old_item : NULL;
+	}
+	if (strcmp(string, "new") == 0) {
+		return fake_has_new ? &fake_new_item : NULL;
+	}
+	return NULL;
+}
+
+int cJSON_IsString(const cJSON *item)
+{
+	if (item == &fake_old_item) {
+		return fake_old_is_string;
+	}
+	if (item == &fake_new_item) {
+		return fake_new_is_string;
+	}
+	return 0;
+}
+
+int httpd_req_recv(httpd_req_t *req, char *buf, size_t buf_len)
+{
+	(void)req;
+	if (fake_recv_timeouts > 0) {
+		fake_recv_timeouts--;
+		return HTTPD_SOCK_ERR_TIMEOUT;
+	}
+	if (fake_recv_pos >= fake_body_len) {
+		return 0;
+	}
+	size_t len = fake_body_len - fake_recv_pos;
+	if (len > buf_len) {
+		len = buf_len;
+	}
+	memcpy(buf, fake_body + fake_recv_pos, len);
+	fake_recv_pos += len;
+	return (int)len;
 }
 
 bool remote_pin_locked_out(char *message, size_t message_len)
@@ -171,6 +243,14 @@ remote_pin_auth_t remote_pin_authorize(const char *header)
 	(void)header;
 	auth_calls++;
 	return fake_auth;
+}
+
+remote_pin_change_t remote_pin_change(const char *old_pin, const char *new_pin)
+{
+	change_calls++;
+	snprintf(last_old, sizeof(last_old), "%s", old_pin ? old_pin : "");
+	snprintf(last_new, sizeof(last_new), "%s", new_pin ? new_pin : "");
+	return fake_change;
 }
 
 esp_err_t climate_request_start_temp(uint8_t command, int16_t setpoint_tenths,
@@ -212,6 +292,23 @@ static void setup(void)
 	last_command = 0xff;
 	last_setpoint = -1;
 	last_options = 0xffff;
+	fake_body = "";
+	fake_body_len = 0;
+	fake_recv_pos = 0;
+	fake_recv_timeouts = 0;
+	fake_parse_fail = false;
+	fake_has_old = true;
+	fake_has_new = true;
+	fake_old_is_string = true;
+	fake_new_is_string = true;
+	snprintf(fake_old_value, sizeof(fake_old_value), "123456");
+	snprintf(fake_new_value, sizeof(fake_new_value), "abcdef");
+	fake_old_item.valuestring = fake_old_value;
+	fake_new_item.valuestring = fake_new_value;
+	fake_change = REMOTE_PIN_CHANGE_OK;
+	change_calls = 0;
+	last_old[0] = 0;
+	last_new[0] = 0;
 	resp_status[0] = 0;
 	resp_type[0] = 0;
 	resp_body[0] = 0;
@@ -395,6 +492,97 @@ static void test_climate_errors(void)
 	CHECK(strcmp(resp_body, "Remote command failed") == 0);
 }
 
+static esp_err_t run_pin(const char *body, size_t content_len, int timeouts)
+{
+	httpd_req_t req = {0};
+	req.content_len = content_len;
+	fake_body = body;
+	fake_body_len = strlen(body);
+	fake_recv_pos = 0;
+	fake_recv_timeouts = timeouts;
+	return remote_http_pin_handler(&req);
+}
+
+static void test_pin_change_success(void)
+{
+	const char *body = "{\"old\":\"123456\",\"new\":\"abcdef\"}";
+	setup();
+	CHECK(run_pin(body, strlen(body), 0) == ESP_OK);
+	expect_status("");
+	CHECK(strcmp(resp_type, "application/json") == 0);
+	CHECK(strcmp(resp_body, "{\"ok\":true}") == 0);
+	CHECK(change_calls == 1);
+	CHECK(strcmp(last_old, "123456") == 0);
+	CHECK(strcmp(last_new, "abcdef") == 0);
+
+	// A body that arrives after two socket timeouts still parses.
+	setup();
+	CHECK(run_pin(body, strlen(body), 2) == ESP_OK);
+	CHECK(strcmp(resp_body, "{\"ok\":true}") == 0);
+
+	// Missing or non-string JSON members become empty strings.
+	setup();
+	fake_has_old = false;
+	fake_has_new = false;
+	CHECK(run_pin("{}", 2, 0) == ESP_OK);
+	CHECK(strcmp(last_old, "") == 0);
+	CHECK(strcmp(last_new, "") == 0);
+}
+
+static void test_pin_change_errors(void)
+{
+	const char *body = "{\"old\":\"123456\",\"new\":\"abcdef\"}";
+
+	setup();
+	CHECK(run_pin("", 0, 0) == ESP_OK);
+	expect_status("400 Bad Request");
+	CHECK(strstr(resp_body, "PIN change body too large") != NULL);
+
+	setup();
+	CHECK(run_pin("", PIN_BODY_MAX + 1U, 0) == ESP_OK);
+	expect_status("400 Bad Request");
+	CHECK(strstr(resp_body, "PIN change body too large") != NULL);
+
+	setup();
+	CHECK(run_pin("ab", 10, 0) == ESP_OK);
+	expect_status("400 Bad Request");
+	CHECK(strstr(resp_body, "PIN change body missing") != NULL);
+
+	setup();
+	fake_parse_fail = true;
+	CHECK(run_pin("{}", 2, 0) == ESP_OK);
+	expect_status("400 Bad Request");
+	CHECK(strstr(resp_body, "Invalid JSON") != NULL);
+	CHECK(change_calls == 0);
+
+	setup();
+	fake_change = REMOTE_PIN_CHANGE_BAD_NEW;
+	CHECK(run_pin(body, strlen(body), 0) == ESP_OK);
+	expect_status("400 Bad Request");
+	CHECK(strstr(resp_body, "new PIN must be 6 to 32") != NULL);
+
+	setup();
+	fake_change = REMOTE_PIN_CHANGE_WRONG_OLD;
+	CHECK(run_pin(body, strlen(body), 0) == ESP_OK);
+	expect_status("401 Unauthorized");
+	CHECK(strstr(resp_body, "Current PIN is incorrect") != NULL);
+
+	setup();
+	fake_change = REMOTE_PIN_CHANGE_STORE_FAILED;
+	CHECK(run_pin(body, strlen(body), 0) == ESP_OK);
+	expect_status("500 Internal Server Error");
+	CHECK(strstr(resp_body, "Could not store the PIN") != NULL);
+
+	setup();
+	fake_locked = true;
+	fake_lock_message = "Too many attempts";
+	CHECK(run_pin(body, strlen(body), 0) == ESP_FAIL);
+	expect_error_status("429 Too Many Requests");
+	CHECK(strcmp(resp_header_name, "Retry-After") == 0);
+	CHECK(strcmp(resp_header_value, "60") == 0);
+	CHECK(change_calls == 0);
+}
+
 int main(void)
 {
 	test_missing_query();
@@ -405,6 +593,8 @@ int main(void)
 	test_stop_success();
 	test_pin_refusals();
 	test_climate_errors();
+	test_pin_change_success();
+	test_pin_change_errors();
 
 	return test_report("test_remote_http");
 }

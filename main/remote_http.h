@@ -23,3 +23,6 @@ esp_err_t remote_http_refuse_and_stop(httpd_req_t *req, const char *status,
 
 // Handler for /precondition_climate_start?c=&t=&o=.
 esp_err_t remote_http_command_handler(httpd_req_t *req);
+
+// Handler for /remote_pin, the Settings -> "Set PIN" endpoint.
+esp_err_t remote_http_pin_handler(httpd_req_t *req);

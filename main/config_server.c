@@ -538,80 +538,6 @@ static void config_redact_secrets(cJSON *obj)
 }
 
 
-#define PIN_BODY_MAX 256
-
-// Settings -> "Set PIN". Changing the PIN needs the current one, and while the
-// default is still active it needs exactly that default, so nobody on the
-// network can claim the car before the owner does.
-static esp_err_t remote_pin_handler(httpd_req_t *req)
-{
-	char body[PIN_BODY_MAX + 1];
-	char ip[32];
-	char message[96];
-
-	remote_http_client_ip(req, ip, sizeof(ip));
-	if (remote_pin_locked_out(message, sizeof(message)))
-	{
-		httpd_resp_set_hdr(req, "Retry-After", "60");
-		return remote_http_refuse_and_stop(req, "429 Too Many Requests", message);
-	}
-	if (req->content_len == 0 || req->content_len > PIN_BODY_MAX)
-	{
-		return remote_http_send_refusal(req, "400 Bad Request", "PIN change body too large");
-	}
-	// The body can arrive in several pieces; read all of it before parsing.
-	size_t received = 0;
-	int timeouts = 0;
-	while (received < (size_t)req->content_len)
-	{
-		int ret = httpd_req_recv(req, body + received, (size_t)req->content_len - received);
-		if (ret == HTTPD_SOCK_ERR_TIMEOUT && ++timeouts < 5)
-		{
-			continue;
-		}
-		if (ret <= 0)
-		{
-			return remote_http_send_refusal(req, "400 Bad Request", "PIN change body missing");
-		}
-		timeouts = 0;
-		received += (size_t)ret;
-	}
-	body[received] = 0;
-
-	cJSON *root = cJSON_Parse(body);
-	if (root == NULL)
-	{
-		return remote_http_send_refusal(req, "400 Bad Request", "Invalid JSON");
-	}
-	cJSON *old_item = cJSON_GetObjectItem(root, "old");
-	cJSON *new_item = cJSON_GetObjectItem(root, "new");
-	const char *old_pin = cJSON_IsString(old_item) ? old_item->valuestring : "";
-	const char *new_pin = cJSON_IsString(new_item) ? new_item->valuestring : "";
-
-	remote_pin_change_t change = remote_pin_change(old_pin, new_pin);
-	cJSON_Delete(root);
-	if (change == REMOTE_PIN_CHANGE_BAD_NEW)
-	{
-		return remote_http_send_refusal(req, "400 Bad Request",
-			"The new PIN must be 6 to 32 printable characters");
-	}
-	if (change == REMOTE_PIN_CHANGE_WRONG_OLD)
-	{
-		ESP_LOGW(TAG, "Remote PIN change from %s refused: wrong current PIN", ip);
-		return remote_http_send_refusal(req, "401 Unauthorized", "Current PIN is incorrect");
-	}
-	if (change == REMOTE_PIN_CHANGE_STORE_FAILED)
-	{
-		ESP_LOGE(TAG, "Failed to store the remote PIN");
-		return remote_http_send_refusal(req, "500 Internal Server Error", "Could not store the PIN");
-	}
-
-	ESP_LOGW(TAG, "Remote command PIN changed from %s", ip);
-	httpd_resp_set_type(req, "application/json");
-	httpd_resp_sendstr(req, "{\"ok\":true}");
-	return ESP_OK;
-}
-
 // Put the stored value back for any secret the body sent as "". Returns 0 and
 // sets *out to a newly allocated body when one had to be restored, 1 when the
 // body can be written as received, and -1 when it cannot be parsed or
@@ -2331,7 +2257,7 @@ static const httpd_uri_t precondition_climate_start = {
 static const httpd_uri_t remote_pin = {
     .uri       = "/remote_pin",
     .method    = HTTP_POST,
-    .handler   = remote_pin_handler,
+    .handler   = remote_http_pin_handler,
     .user_ctx  = NULL
 };
 static const httpd_uri_t track_popup = {

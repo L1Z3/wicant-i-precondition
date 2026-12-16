@@ -10,3 +10,6 @@ cJSON *cJSON_CreateObject(void);
 void cJSON_AddStringToObject(cJSON *item, const char *name, const char *value);
 char *cJSON_PrintUnformatted(const cJSON *item);
 void cJSON_Delete(cJSON *item);
+cJSON *cJSON_Parse(const char *value);
+cJSON *cJSON_GetObjectItem(const cJSON *object, const char *string);
+int cJSON_IsString(const cJSON *item);
