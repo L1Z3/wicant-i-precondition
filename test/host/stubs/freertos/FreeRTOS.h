@@ -14,3 +14,9 @@ typedef unsigned int UBaseType_t;
 // 1 tick == 1 ms, so slcan_get_time()'s pdTICKS_TO_MS() is the identity
 #define pdTICKS_TO_MS(t) ((uint32_t)(t))
 #define configASSERT(x) assert(x)
+
+// critical sections are no-ops in the single-threaded host tests
+typedef int portMUX_TYPE;
+#define portMUX_INITIALIZER_UNLOCKED 0
+#define taskENTER_CRITICAL(lock) ((void)(lock))
+#define taskEXIT_CRITICAL(lock) ((void)(lock))
