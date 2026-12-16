@@ -21,9 +21,19 @@ typedef struct {
 static sent_t sent[MAX_SENT];
 static size_t sent_count;
 static int wrong_bus;
+static bool fail_send;
+static bool buses_enabled = true;
+
+bool can_is_enabled(can_bus_t bus) {
+    (void)bus;
+    return buses_enabled;
+}
 
 esp_err_t can_send(can_bus_t bus, twai_message_t *message, TickType_t ticks_to_wait) {
     (void)ticks_to_wait;
+    if (fail_send) {
+        return ESP_FAIL;
+    }
     // the 0x39B heartbeat is I-CAN (bus 0 here), every command is M-CAN (bus 1)
     if (bus != (message->identifier == 0x39BU ? CAN_BUS_0 : CAN_BUS_1)) {
         wrong_bus++;
@@ -107,45 +117,54 @@ static void run_current_sequence(void) {
     CHECK(!climate_is_active());
 }
 
+static esp_err_t request_command(uint8_t command) {
+    return climate_request_start_temp(command, CLIMATE_SETPOINT_DEFAULT_TENTHS, 0U);
+}
+
 // ********************* suites *********************
 
-// Start and stop replay the car's I-CAN heartbeat, so they are refused unless
-// the buses are independent and a 0x39B has been heard since boot. Lock and
-// unlock are M-CAN only and stay available. This suite runs second, right
-// after suite_logging(): the heartbeat is sticky, so "never seen" can only be
-// tested before anything feeds one. It ends by feeding the heartbeat, which
-// opens the gate for every later suite.
+// Start and stop replay the car's I-CAN heartbeat, so they need independent
+// buses. A stop also needs a 0x39B heartbeat since boot; a start can run before
+// the first heartbeat because its wake preamble brings the telematics unit up.
+// Lock and unlock are M-CAN only. This suite runs second, right after
+// suite_logging(), while the heartbeat is still unseen.
 static void suite_ican_refusals(void) {
     const size_t before = sent_count;
 
+    // age out the 0x4F1 the logging suite fed, so the next start is a cold one
+    for (int i = 0; i < 60; i++) {
+        climate_tick();
+    }
+
     // mitm mode: start and stop never queue, nothing is sent
     CHECK(!climate_ican_heartbeat_seen());
-    CHECK(climate_request_start(0) == ESP_ERR_NOT_SUPPORTED);
-    CHECK(climate_request_start(1) == ESP_ERR_NOT_SUPPORTED);
+    CHECK(request_command(0) == ESP_ERR_NOT_SUPPORTED);
+    CHECK(request_command(1) == ESP_ERR_NOT_SUPPORTED);
     CHECK(!climate_is_active());
     CHECK(sent_count == before);
 
-    // independent mode, but the I-CAN bus has been silent since boot
+    // independent mode, no heartbeat yet: a start runs, a stop does not
     stub_fwd_mode = FWD_MODE_INDEPENDENT;
-    CHECK(climate_request_start(0) == ESP_ERR_NOT_FOUND);
-    CHECK(climate_request_start(1) == ESP_ERR_NOT_FOUND);
+    CHECK(request_command(1) == ESP_ERR_NOT_FOUND);
     CHECK(!climate_is_active());
+    CHECK(request_command(0) == ESP_OK);
+    run_current_sequence();
+    CHECK(sent_count > before);
 
-    // a 0x39B on the head-unit bus is not the car's heartbeat
+    // a 0x39B on the M-CAN bus is not the car's heartbeat
     twai_message_t heartbeat = {0};
     heartbeat.identifier = 0x39BU;
     heartbeat.data_length_code = 8U;
     heartbeat.data[1] = 0x28U;
     climate_rx_hook(&heartbeat, CAN_BUS_1);
     CHECK(!climate_ican_heartbeat_seen());
-    CHECK(climate_request_start(0) == ESP_ERR_NOT_FOUND);
+    CHECK(request_command(1) == ESP_ERR_NOT_FOUND);
 
-    // on the I-CAN bus it is: the gate opens and a start queues and runs
+    // on the I-CAN bus it is: stop opens and runs
     climate_rx_hook(&heartbeat, CAN_BUS_0);
     CHECK(climate_ican_heartbeat_seen());
-    CHECK(climate_request_start(0) == ESP_OK);
+    CHECK(request_command(1) == ESP_OK);
     run_current_sequence();
-    CHECK(sent_count > before);
 }
 
 // The car's answers are only interesting as edges, and they are reported as one
@@ -215,7 +234,7 @@ static void suite_blocking_window(void) {
     frame.identifier = 0x4F1U;
     CHECK(climate_fwd_hook(&frame, CAN_BUS_1) == FWD_PASSTHROUGH);
 
-    CHECK(climate_request_start(0) == ESP_OK);
+    CHECK(request_command(0) == ESP_OK);
     CHECK(climate_is_active());
     CHECK(strcmp(climate_command_label(0), "start") == 0);
     CHECK(climate_command_count() == 4U);
@@ -232,8 +251,8 @@ static void suite_blocking_window(void) {
 
     // a second request while this one is queued is refused, and off the end of
     // the table is an argument error rather than a run
-    CHECK(climate_request_start(0) == ESP_ERR_INVALID_STATE);
-    CHECK(climate_request_start(4) == ESP_ERR_INVALID_ARG);
+    CHECK(request_command(0) == ESP_ERR_INVALID_STATE);
+    CHECK(request_command(4) == ESP_ERR_INVALID_ARG);
 }
 
 // A start from sleep: the 3 s wake preamble, the F3 envelope, a 1.04 s lead
@@ -246,7 +265,7 @@ static void suite_start_sleeping(void) {
         climate_tick();
     }
     sent_count = 0;
-    CHECK(climate_request_start(0) == ESP_OK);
+    CHECK(request_command(0) == ESP_OK);
     CHECK(climate_is_active());
 
     size_t c0 = 0, open = 0, d0 = 0, commit = 0, request = 0;
@@ -356,13 +375,21 @@ static void suite_start_awake(void) {
 
     run_current_sequence();
     const size_t before = sent_count;
-    CHECK(climate_request_start(0) == ESP_OK);
+    CHECK(request_command(0) == ESP_OK);
     for (size_t tick = 0; tick < CLIMATE_TEST_TICKS; tick++) {
         climate_tick();
     }
 
-    size_t announce = 0, running = 0, class1 = 0;
+    size_t announce = 0, running = 0, class1 = 0, envelope = 0, requests = 0;
     for (size_t i = before; i < sent_count; i++) {
+        if (sent[i].id == 0x4A2U) {
+            if (memcmp(sent[i].data, session_open_payload, 8U) == 0
+                    || memcmp(sent[i].data, session_commit_payload, 8U) == 0) {
+                envelope++;
+            } else if (payload_is(i, 0x4A2U, request_payload)) {
+                requests++;
+            }
+        }
         if (sent[i].id != 0x39BU) {
             continue;
         }
@@ -381,6 +408,8 @@ static void suite_start_awake(void) {
     }
     CHECK(announce > 0U && running > 0U);
     CHECK(class1 > 0U);
+    CHECK(envelope == 0U);
+    CHECK(requests == 3U);
     CHECK(!climate_is_active());
 }
 
@@ -390,13 +419,13 @@ static void suite_start_awake(void) {
 // ~90 ms later (captured 2026-11-04 while a real stop went through).
 static void suite_stop(void) {
     const size_t before = sent_count;
-    CHECK(climate_request_start(1) == ESP_OK);
+    CHECK(request_command(1) == ESP_OK);
     for (size_t tick = 0; tick < CLIMATE_TEST_TICKS; tick++) {
         climate_tick();
     }
 
     size_t a2 = 0, c7 = 0, state = 0, tmu_count = 0;
-    size_t preamble = 0, climate = 0, applied = 0, idle = 0;
+    size_t preamble = 0, climate = 0, applied = 0, idle = 0, wake = 0;
     uint8_t counter = 0U;
     for (size_t i = before; i < sent_count; i++) {
         if (sent[i].id == 0x4A2U) {
@@ -405,6 +434,8 @@ static void suite_stop(void) {
             c7++;
         } else if (sent[i].id == 0x4DDU) {
             state++;
+        } else if (sent[i].id == 0x4F1U) {
+            wake++;
         } else if (sent[i].id == 0x39BU) {
             CHECK_MSG(sent[i].data[3] == counter, "0x39B counter %02X at %u",
                       (unsigned)sent[i].data[3], (unsigned)i);
@@ -434,8 +465,9 @@ static void suite_stop(void) {
     CHECK(applied == 3U);
     CHECK(idle == 17U);
     CHECK(tmu_count == 40U);
-    // 3 wake + 3 idle + 41 telegram + 8 keepalives = 55
-    CHECK(sent_count - before == 54U);
+    CHECK(wake == 0U);
+    // 40 telegrams and nothing else
+    CHECK(sent_count - before == 40U);
     CHECK(!climate_is_active());
 }
 
@@ -443,14 +475,14 @@ static void suite_stop(void) {
 // command class are identical, which is the whole reason both buttons exist.
 static void suite_lock_unlock(void) {
     size_t before = sent_count;
-    CHECK(climate_request_start(2) == ESP_OK);
+    CHECK(request_command(2) == ESP_OK);
     for (size_t tick = 0; tick < CLIMATE_TEST_TICKS; tick++) {
         climate_tick();
     }
     const size_t lock_frames = sent_count - before;
-    CHECK(lock_frames == 108U);
+    CHECK(lock_frames == 67U);
 
-    size_t lock_request = 0, lock_apply = 0, wrong_class = 0;
+    size_t lock_request = 0, lock_apply = 0, wrong_class = 0, tmu_count = 0;
     for (size_t i = before; i < sent_count; i++) {
         if (sent[i].id == 0x4A2U) {
             if (payload_is(i, 0x4A2U, lock_request_payload)) {
@@ -458,24 +490,30 @@ static void suite_lock_unlock(void) {
             } else if (payload_is(i, 0x4A2U, lock_apply_payload)) {
                 lock_apply++;
             }
-        } else if (sent[i].id == 0x39BU && (sent[i].data[5] != 0x00U
-                                            || sent[i].data[6] != 0x00U
-                                            || sent[i].data[0] != 0x00U)) {
-            wrong_class++;
+        } else if (sent[i].id == 0x39BU) {
+            tmu_count++;
+            if (sent[i].data[5] != 0x00U || sent[i].data[6] != 0x00U
+                    || sent[i].data[0] != 0x00U) {
+                wrong_class++;
+            }
         }
     }
     CHECK(lock_request == 3U);
     CHECK(lock_apply == 3U);
+    CHECK(tmu_count == 0U);
     CHECK(wrong_class == 0U);
 
     before = sent_count;
-    CHECK(climate_request_start(3) == ESP_OK);
+    CHECK(request_command(3) == ESP_OK);
     for (size_t tick = 0; tick < CLIMATE_TEST_TICKS; tick++) {
         climate_tick();
     }
-    CHECK(sent_count - before == 108U);
-    size_t unlock_request = 0, unlock_apply = 0, lock_nibble = 0;
+    CHECK(sent_count - before == 67U);
+    size_t unlock_request = 0, unlock_apply = 0, lock_nibble = 0, unlock_tmu = 0;
     for (size_t i = before; i < sent_count; i++) {
+        if (sent[i].id == 0x39BU) {
+            unlock_tmu++;
+        }
         if (sent[i].id != 0x4A2U) {
             continue;
         }
@@ -490,6 +528,7 @@ static void suite_lock_unlock(void) {
     CHECK(unlock_request == 3U);
     CHECK(unlock_apply == 3U);
     CHECK(lock_nibble == 0U);
+    CHECK(unlock_tmu == 0U);
     CHECK(!climate_is_active());
 }
 
@@ -580,7 +619,7 @@ static void suite_setpoint(void) {
 static void suite_retry(void) {
     run_current_sequence();
     const size_t before = sent_count;
-    CHECK(climate_request_start(0) == ESP_OK);
+    CHECK(request_command(0) == ESP_OK);
     size_t requests = 0, envelopes = 0, idle = 0;
     twai_message_t frame = {0};
     frame.identifier = 0x2ADU;
@@ -615,7 +654,7 @@ static void suite_retry(void) {
     // a silent car is not retried: the sequence runs once
     run_current_sequence();
     const size_t silent = sent_count;
-    CHECK(climate_request_start(0) == ESP_OK);
+    CHECK(request_command(0) == ESP_OK);
     for (size_t tick = 0; tick < 2U * CLIMATE_TEST_TICKS; tick++) {
         climate_tick();
     }
@@ -629,6 +668,67 @@ static void suite_retry(void) {
     CHECK(!climate_is_active());
 }
 
+// The Status line reports how much of the whole replay is left, including
+// the wake preamble and, for a sleeping car, the F3 envelope.
+static void suite_status_totals(void) {
+    char status[96];
+    twai_message_t frame = {0};
+    frame.identifier = 0x4F1U;
+    frame.data_length_code = 8U;
+    memcpy(frame.data, wake_payload, 8U);
+
+    run_current_sequence();
+    for (int i = 0; i < 60; i++) {
+        climate_tick();
+    }
+    CHECK(request_command(0) == ESP_OK);
+    CHECK(climate_get_status(status, sizeof(status)));
+    CHECK(strstr(status, "queued start") != NULL);
+    climate_tick();
+    CHECK(climate_get_status(status, sizeof(status)));
+    CHECK(strstr(status, "/11.4 s") != NULL);
+    run_current_sequence();
+
+    // an awake start skips the envelope and its total is 3 ticks shorter
+    climate_rx_hook(&frame, CAN_BUS_0);
+    CHECK(request_command(0) == ESP_OK);
+    climate_tick();
+    CHECK(climate_get_status(status, sizeof(status)));
+    CHECK(strstr(status, "/11.3 s") != NULL);
+    CHECK(strstr(status, "(awake)") != NULL);
+    run_current_sequence();
+
+    for (int i = 0; i < 60; i++) {
+        climate_tick();
+    }
+}
+
+// A failed CAN transmit aborts the replay on the next tick instead of running
+// the rest of the sequence against a dead bus.
+static void suite_send_failure(void) {
+    run_current_sequence();
+    for (int i = 0; i < 60; i++) {
+        climate_tick();
+    }
+    fail_send = true;
+    CHECK(request_command(0) == ESP_OK);
+    climate_tick();
+    CHECK(climate_is_active());
+    climate_tick();
+    CHECK(!climate_is_active());
+    fail_send = false;
+}
+
+// A command that needs a disabled CAN bus is refused before it is queued.
+static void suite_bus_disabled(void) {
+    run_current_sequence();
+    buses_enabled = false;
+    CHECK(request_command(0) == ESP_ERR_INVALID_STATE);
+    CHECK(request_command(1) == ESP_ERR_INVALID_STATE);
+    CHECK(!climate_is_active());
+    buses_enabled = true;
+}
+
 int main(void) {
     suite_logging();
     suite_ican_refusals();
@@ -639,6 +739,9 @@ int main(void) {
     suite_lock_unlock();
     suite_options();
     suite_setpoint();
+    suite_status_totals();
+    suite_send_failure();
+    suite_bus_disabled();
     suite_retry();
 
     CHECK(wrong_bus == 0);

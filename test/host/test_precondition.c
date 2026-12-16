@@ -21,6 +21,7 @@
 typedef struct { can_bus_t bus; twai_message_t msg; } sent_t;
 static sent_t sent[4096];
 static int sent_count = 0;
+bool can_is_enabled(can_bus_t bus) { (void)bus; return true; }
 esp_err_t can_send(can_bus_t bus, twai_message_t *message, TickType_t ticks_to_wait) {
     (void)ticks_to_wait;
     if (sent_count < (int)(sizeof(sent) / sizeof(sent[0]))) {

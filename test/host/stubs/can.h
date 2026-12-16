@@ -44,3 +44,4 @@ void can_set_mask(can_bus_t bus, uint32_t m);
 // out from under the bridge.
 bool can_bridge_locked(void);
 uint8_t can_get_bitrate(can_bus_t bus);
+bool can_is_enabled(can_bus_t bus);

@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "esp_err.h"
+#include "can.h"
 #include "hsm.h"
 
 // Remote commands off the car's own bus, replayed by the kit.
@@ -12,7 +13,8 @@
 // announces the session on its second bus, I-CAN, with the telematics frame
 // 0x39B. This module replays both halves: the M-CAN burst that carries the
 // command, and the I-CAN heartbeat that carries the cabin setpoint. A command
-// is queued from the web UI and run by climate_tick() over 8.3 s.
+// is queued from the web UI and run by climate_tick() over 8.3 s of replay,
+// after the 3 s wake preamble and the session envelope a sleeping car needs.
 //
 // Commands:
 //   0 start   climate start, with an optional setpoint and defrost/wheel bits
@@ -34,7 +36,6 @@ typedef enum {
 // The car takes the cabin temperature from 0x39B byte 1 (raw = 2T - 28) and
 // mirrors it to 0x2AC byte 4 and 0x380 bytes 3..6. Tenths of a degree C,
 // 140..320, e.g. 225 = 22.5 C.
-esp_err_t climate_request_start(uint8_t command);
 esp_err_t climate_request_start_temp(uint8_t command, int16_t setpoint_tenths,
                                      uint16_t options);
 
@@ -57,8 +58,9 @@ const char *climate_command_label(uint8_t command);
 bool climate_is_active(void);
 
 // True once the car's I-CAN heartbeat (0x39B) has been received since boot.
-// Start and stop replay that heartbeat alongside the M-CAN burst, so they are
-// refused until at least one has been heard on the I-CAN bus.
+// Stop replays that heartbeat, so it is refused until at least one has been
+// heard on the I-CAN bus. A start can run before the first heartbeat because
+// its wake preamble is what brings the telematics unit up.
 bool climate_ican_heartbeat_seen(void);
 
 // Called from the precondition tick (40 ms) and from the CAN receive path.

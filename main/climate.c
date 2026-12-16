@@ -13,10 +13,10 @@
 
 #if HW_HAS_MCP2515
 // Start and stop replay the I-CAN heartbeat as well as the M-CAN burst, so
-// they are refused unless the buses are independent and a 0x39B has been heard
-// (see climate_request_start_temp); lock and unlock are M-CAN only. The unlock
-// PIN is enforced by the web handler in config_server.c, before a command is
-// ever queued.
+// they need independent buses. A stop also needs a 0x39B heard since boot; a
+// start does not, because its wake preamble brings the telematics unit up
+// (see climate_request_start_temp). Lock and unlock are M-CAN only. The PIN is
+// enforced by the web handler in config_server.c, before a command is queued.
 
 // ********************* what is replayed *********************
 //
@@ -65,8 +65,9 @@
 // From sleep the head unit opens with a preamble before the command: 3.0 s of
 // 0x4F1 00 C0 (the rest bit), then 0x4A2 00 00 F3 43 (session open), then
 // 0x4F1 00 D0 with 0x4A2 00 00 F3 C3 120 ms later, and only then the request
-// at 1.04 s. An awake car ignores the preamble, a sleeping car needs it, so
-// every start sends it. Lock and unlock keep the plain capture shape.
+// at 1.04 s. An awake car ignores the preamble, a sleeping car needs it. Every
+// start sends the 0x4F1 preamble; only a sleeping start sends the 0x4A2
+// session envelope. Lock and unlock keep the plain capture shape.
 //
 // The I-CAN announce shape depends on whether the head unit is talking. When it
 // is (the car is awake and its own session is already open), the announce
@@ -92,14 +93,21 @@
 // The command frames are M-CAN and the heartbeat is I-CAN, so they go out on
 // opposite buses. Which firmware bus carries which is a per-device setting
 // ("Bus 1 / Bus 2 Assignment" in Independent mode); the defaults put I-CAN on
-// bus 0 and M-CAN on bus 1.
+// bus 0 and M-CAN on bus 1. Outside Independent mode the bridge has no
+// I-CAN/M-CAN roles, so keep the fixed default wiring.
 static can_bus_t climate_car_bus(void)
 {
+    if (config_server_get_fwd_mode() != FWD_MODE_INDEPENDENT) {
+        return CAN_BUS_1;
+    }
     return (can_bus_t)config_server_get_mcan_bus();
 }
 
 static can_bus_t climate_tmu_bus(void)
 {
+    if (config_server_get_fwd_mode() != FWD_MODE_INDEPENDENT) {
+        return CAN_BUS_0;
+    }
     return (can_bus_t)config_server_get_ican_bus();
 }
 
@@ -159,8 +167,6 @@ static can_bus_t climate_tmu_bus(void)
 
 typedef struct {
     const char *label;
-    // climate_command_id_t; the table is indexed by it.
-    uint8_t id;
     // 0x39B byte 0 while the command is running: 0x50 climate, 0x40 closing,
     // 0x00 for lock/unlock (and unused for a stop, which has its own telegram).
     uint8_t tmu_state;
@@ -172,27 +178,37 @@ typedef struct {
     uint8_t apply[8];
 } climate_command_t;
 
+// The table is indexed by climate_command_id_t; the command id is the index,
+// so there is no duplicate id field to keep in sync.
 static const climate_command_t climate_commands[] = {
     // A start builds its 0x4A2 payload from the setpoint and the options, and
     // always sends the wake preamble.
-    {"start", CLIMATE_CMD_START, 0x50U,
-     (uint8_t)(CLIMATE_WAKE_LEAD_TICKS + CLIMATE_BURST_TICKS), {0}, {0}},
+    [CLIMATE_CMD_START] = {"start", 0x50U,
+                           (uint8_t)(CLIMATE_WAKE_LEAD_TICKS + CLIMATE_BURST_TICKS),
+                           {0}, {0}},
     // A stop is the I-CAN telegram only; the 0x4A2 FF 43 / FF C3 pair that
     // older notes called the stop never stops the car when replayed.
-    {"stop", CLIMATE_CMD_STOP, 0x00U, 0U, {0}, {0}},
-    {"lock", CLIMATE_CMD_LOCK, 0x00U,
-     (uint8_t)(CLIMATE_WAKE_LEAD_TICKS + CLIMATE_BURST_TICKS),
-     {0x00U, 0x00U, 0xF3U, 0x43U, 0x00U, 0x00U, 0xC0U, 0x00U},
-     {0x00U, 0x00U, 0xF3U, 0xC3U, 0x00U, 0x00U, 0x40U, 0x00U}},
-    {"unlock", CLIMATE_CMD_UNLOCK, 0x00U,
-     (uint8_t)(CLIMATE_WAKE_LEAD_TICKS + CLIMATE_BURST_TICKS),
-     {0x00U, 0x00U, 0xF3U, 0x43U, 0x00U, 0x00U, 0xC0U, 0x00U},
-     {0x00U, 0x00U, 0xF3U, 0xC3U, 0x00U, 0x00U, 0xD0U, 0x00U}},
+    [CLIMATE_CMD_STOP] = {"stop", 0x00U, 0U, {0}, {0}},
+    [CLIMATE_CMD_LOCK] = {"lock", 0x00U,
+                          (uint8_t)(CLIMATE_WAKE_LEAD_TICKS + CLIMATE_BURST_TICKS),
+                          {0x00U, 0x00U, 0xF3U, 0x43U, 0x00U, 0x00U, 0xC0U, 0x00U},
+                          {0x00U, 0x00U, 0xF3U, 0xC3U, 0x00U, 0x00U, 0x40U, 0x00U}},
+    [CLIMATE_CMD_UNLOCK] = {"unlock", 0x00U,
+                            (uint8_t)(CLIMATE_WAKE_LEAD_TICKS + CLIMATE_BURST_TICKS),
+                            {0x00U, 0x00U, 0xF3U, 0x43U, 0x00U, 0x00U, 0xC0U, 0x00U},
+                            {0x00U, 0x00U, 0xF3U, 0xC3U, 0x00U, 0x00U, 0xD0U, 0x00U}},
 };
 
+_Static_assert(CLIMATE_CMD_START == 0 && CLIMATE_CMD_STOP == 1
+                   && CLIMATE_CMD_LOCK == 2 && CLIMATE_CMD_UNLOCK == 3,
+               "climate command IDs must match the table indexes");
 _Static_assert(sizeof(climate_commands) / sizeof(climate_commands[0])
                    == CLIMATE_CMD_COUNT,
                "climate_commands must have one row per CLIMATE_CMD_*");
+
+static uint8_t command_id(const climate_command_t *command) {
+    return (uint8_t)(command - climate_commands);
+}
 
 // ********************* state *********************
 
@@ -236,6 +252,8 @@ typedef struct {
     _Atomic uint8_t car_climate;
     // Retries already spent on the running sequence.
     uint8_t retries;
+    // Set by the sender when can_send() rejects a frame; tick-only.
+    bool tx_failed;
 } climate_state_t;
 
 static climate_state_t climate;
@@ -273,7 +291,13 @@ static void send_frame_on(can_bus_t bus, uint32_t identifier,
     packet.identifier = identifier;
     packet.data_length_code = 8U;
     memcpy(packet.data, data, 8U);
-    can_send(bus, &packet, 1);
+    if (can_send(bus, &packet, 1) != ESP_OK) {
+        if (!climate.tx_failed) {
+            ESP_LOGE(TAG, "remote command: CAN send failed on bus %d",
+                     (int)bus);
+        }
+        climate.tx_failed = true;
+    }
 }
 
 static void send_climate_frame(uint32_t identifier, const uint8_t data[8]) {
@@ -334,7 +358,7 @@ static void build_climate_payload(uint8_t out[8], bool apply) {
 }
 
 static void send_climate_burst(const climate_command_t *command, bool apply) {
-    if (command->id == CLIMATE_CMD_START) {
+    if (command_id(command) == CLIMATE_CMD_START) {
         uint8_t payload[8];
         build_climate_payload(payload, apply);
         send_climate_frame(CLIMATE_REQUEST_FRAME_ID, payload);
@@ -385,7 +409,7 @@ static uint8_t start_announce_class(void) {
 // offsets inside a 200 ms period.
 static void send_session_frames(const climate_command_t *command, uint32_t tick) {
     const uint32_t phase = tick % CLIMATE_SESSION_PERIOD_TICKS;
-    if (command->id == CLIMATE_CMD_STOP) {
+    if (command_id(command) == CLIMATE_CMD_STOP) {
         // A stop is this telegram and nothing else. The car reports "not
         // running, no setpoint" while it executes, so bytes 0..1 are zero.
         if (phase == 0U) {
@@ -403,7 +427,12 @@ static void send_session_frames(const climate_command_t *command, uint32_t tick)
             }
         }
     } else if (phase == 3U) {
-        if (command->id == CLIMATE_CMD_START && tick < CLIMATE_TRAILER_TICK) {
+        if (command_id(command) == CLIMATE_CMD_LOCK
+                || command_id(command) == CLIMATE_CMD_UNLOCK) {
+            // Lock and unlock are M-CAN only; leave the car's I-CAN
+            // heartbeat to the telematics unit so the two never interleave.
+        } else if (command_id(command) == CLIMATE_CMD_START
+                   && tick < CLIMATE_TRAILER_TICK) {
             const uint8_t cls = (tick < CLIMATE_WAKE_LEAD_TICKS)
                                     ? start_announce_class() : 0x03U;
             send_start_announce(cls);
@@ -412,7 +441,7 @@ static void send_session_frames(const climate_command_t *command, uint32_t tick)
             // setpoint; lock, unlock and the idle states announce 0x00, which
             // is how the car reports "no setpoint".
             const bool running = tick >= command->state_tick;
-            const uint8_t setpoint = (command->id == CLIMATE_CMD_START)
+            const uint8_t setpoint = (command_id(command) == CLIMATE_CMD_START)
                                          ? climate.setpoint_raw : 0x00U;
             send_tmu(running ? command->tmu_state : 0x00U, setpoint, 0x00U,
                      0x00U);
@@ -421,13 +450,14 @@ static void send_session_frames(const climate_command_t *command, uint32_t tick)
         // A start on an awake car is the case the car ignores; show it the
         // pending marker the head unit raises for its own requests, then let
         // the byte fall back to 0x00 once the apply has gone out.
-        if (command->id == CLIMATE_CMD_START && tick < CLIMATE_TRAILER_TICK) {
+        if (command_id(command) == CLIMATE_CMD_START && tick < CLIMATE_TRAILER_TICK) {
             send_climate_frame(CLIMATE_STATE_FRAME_ID, state_pending_data);
         } else {
             send_climate_frame(CLIMATE_STATE_FRAME_ID, state_data);
         }
     }
-    if ((tick % CLIMATE_KEEPALIVE_TICKS) == 11U) {
+    if (command_id(command) != CLIMATE_CMD_STOP
+            && (tick % CLIMATE_KEEPALIVE_TICKS) == 11U) {
         send_wake_frame();
     }
 }
@@ -538,6 +568,7 @@ static void begin_command(uint32_t now, bool retry) {
     atomic_store_explicit(&climate.started, true, memory_order_relaxed);
     atomic_store_explicit(&climate.car_climate, 0U, memory_order_relaxed);
     atomic_store_explicit(&climate.event_valid, false, memory_order_relaxed);
+    climate.tx_failed = false;
     climate.session_counter = 0U;
     climate.car_awake =
         atomic_load_explicit(&climate.hu_4f1_seen, memory_order_relaxed)
@@ -560,15 +591,22 @@ void climate_tick(void) {
         begin_command(now, false);
     }
 
+    if (climate.tx_failed) {
+        climate.tx_failed = false;
+        atomic_store_explicit(&climate.active, false, memory_order_relaxed);
+        ESP_LOGW(TAG, "remote command: CAN send failed, aborting %s",
+                 current_command()->label);
+        return;
+    }
+
     const climate_command_t *command = current_command();
     uint32_t t = atomic_fetch_add_explicit(
         &climate.tick, 1U, memory_order_relaxed);
 
-    // Every start opens with the wake preamble: 3 s of 0x4F1 00 C0, then the
-    // 0x4A2 F3 43 / F3 C3 session envelope, then 0x4F1 00 D0. A car that is
-    // already awake ignores it, and a sleeping car needs it, so there is no
-    // reason to guess which state the car is in.
-    if (command->id == CLIMATE_CMD_START) {
+    // Every start opens with the wake preamble: 3 s of 0x4F1 00 C0, then (for
+    // a sleeping car) the 0x4A2 F3 43 / F3 C3 session envelope, then the
+    // 0x4F1 00 D0 burst. An already-awake car gets no F3 pair.
+    if (command_id(command) == CLIMATE_CMD_START) {
         if (t < CLIMATE_PREWAKE_TICKS) {
             if (t < CLIMATE_BURST_TICKS
                     || (t % CLIMATE_KEEPALIVE_TICKS) == 0U) {
@@ -576,44 +614,51 @@ void climate_tick(void) {
             }
             return;
         }
-        const uint32_t since = t - CLIMATE_PREWAKE_TICKS;
-        if (since < CLIMATE_BURST_TICKS) {
-            if (since == 0U) {
-                // the I-CAN announce opens with the session envelope, ~1 s
-                // before the climate request
-                send_start_announce(start_announce_class());
+        uint32_t since = t - CLIMATE_PREWAKE_TICKS;
+        if (!climate.car_awake) {
+            if (since < CLIMATE_BURST_TICKS) {
+                if (since == 0U) {
+                    // the I-CAN announce opens with the session envelope, ~1 s
+                    // before the climate request
+                    send_start_announce(start_announce_class());
+                }
+                send_climate_frame(CLIMATE_REQUEST_FRAME_ID,
+                                   session_open_data);
+                return;
             }
-            send_climate_frame(CLIMATE_REQUEST_FRAME_ID, session_open_data);
-            return;
+            if (since < 2U * CLIMATE_BURST_TICKS) {
+                send_wake_frame();
+                send_climate_frame(CLIMATE_REQUEST_FRAME_ID,
+                                   session_commit_data);
+                return;
+            }
+            // Past the wake edge: same schedule as an awake start, with t = 0
+            // at the 0x4F1 00 D0 burst.
+            since -= CLIMATE_BURST_TICKS;
         }
-        if (since < 2U * CLIMATE_BURST_TICKS) {
-            send_wake_frame();
-            send_climate_frame(CLIMATE_REQUEST_FRAME_ID, session_commit_data);
-            return;
-        }
-        // Past the wake edge: same schedule as an awake start, with t = 0 at
-        // the 0x4F1 00 D0 burst.
-        t = since - CLIMATE_BURST_TICKS;
+        t = since;
     }
 
     if (t < CLIMATE_BURST_TICKS) {
-        send_wake_frame();
+        if (command_id(command) != CLIMATE_CMD_STOP) {
+            send_wake_frame();
+        }
     } else if (t < CLIMATE_WAKE_LEAD_TICKS) {
         send_session_frames(command, t);
     } else if (t < CLIMATE_TRAILER_TICK - CLIMATE_BURST_TICKS) {
-        if (command->id != CLIMATE_CMD_STOP) {
+        if (command_id(command) != CLIMATE_CMD_STOP) {
             send_climate_burst(command, false);
         }
         send_session_frames(command, t);
     } else if (t < CLIMATE_TRAILER_TICK) {
-        if (command->id != CLIMATE_CMD_STOP) {
+        if (command_id(command) != CLIMATE_CMD_STOP) {
             send_climate_burst(command, true);
             send_climate_frame(CLIMATE_OPCODE_FRAME_ID, opcode_data);
         }
         send_session_frames(command, t);
     } else if (t < CLIMATE_SESSION_TICK) {
         // The opcode trailer closes the 0x0C7 pair; a stop sends no 0x0C7.
-        if (command->id != CLIMATE_CMD_STOP) {
+        if (command_id(command) != CLIMATE_CMD_STOP) {
             send_climate_frame(CLIMATE_OPCODE_FRAME_ID, trailer_data);
         }
         send_session_frames(command, t);
@@ -621,16 +666,18 @@ void climate_tick(void) {
         send_session_frames(command, t);
     } else if (t < CLIMATE_CLEAR_TICKS) {
         // close the session the way the head unit does, so the car does not
-        // think a remote request is still open
-        send_idle_frame();
+        // think a remote request is still open; a stop is I-CAN only
+        if (command_id(command) != CLIMATE_CMD_STOP) {
+            send_idle_frame();
+        }
     } else {
         // Grade the attempt from the car's own 0x2AD: a start that left the
         // climate off or a stop that left it on is retried once. If no 0x2AD
         // was seen at all, the car is silent and is left alone.
         const uint8_t reported = atomic_load_explicit(
             &climate.car_climate, memory_order_relaxed);
-        const uint8_t want = command->id == CLIMATE_CMD_START ? 1U
-                             : command->id == CLIMATE_CMD_STOP ? 2U : 0U;
+        const uint8_t want = command_id(command) == CLIMATE_CMD_START ? 1U
+                             : command_id(command) == CLIMATE_CMD_STOP ? 2U : 0U;
         if (want != 0U && reported != 0U && reported != want
                 && climate.retries < CLIMATE_RETRIES) {
             climate.retries++;
@@ -751,14 +798,20 @@ esp_err_t climate_request_start_temp(uint8_t command, int16_t setpoint_tenths,
     }
     // Start and stop replay the I-CAN heartbeat as well as the M-CAN burst, so
     // they only work when both buses are wired as independent channels; lock
-    // and unlock are M-CAN only and run in any mode. Without a heartbeat the
-    // I-CAN telegram would go out with nothing to answer it, which is what the
-    // kit uses to tell a missing second bus from a sleeping car.
+    // and unlock are M-CAN only and run in any mode. A stop needs the car's
+    // heartbeat to answer, but a start must be able to run before the first
+    // heartbeat so its wake preamble can bring the telematics unit up.
     if (command == CLIMATE_CMD_START || command == CLIMATE_CMD_STOP) {
         if (config_server_get_fwd_mode() != FWD_MODE_INDEPENDENT) {
             return ESP_ERR_NOT_SUPPORTED;
         }
-        if (!atomic_load_explicit(&climate.tmu_seen, memory_order_relaxed)) {
+        if (!can_is_enabled(climate_car_bus())
+                || !can_is_enabled(climate_tmu_bus())) {
+            return ESP_ERR_INVALID_STATE;
+        }
+        if (command == CLIMATE_CMD_STOP
+                && !atomic_load_explicit(&climate.tmu_seen,
+                                         memory_order_relaxed)) {
             return ESP_ERR_NOT_FOUND;
         }
     }
@@ -779,11 +832,11 @@ esp_err_t climate_request_start_temp(uint8_t command, int16_t setpoint_tenths,
             !atomic_load_explicit(&climate.active, memory_order_relaxed);
         // A stop is still sending its class telegrams until its apply end;
         // the other commands finish at the first heartbeat tick.
-        const uint32_t done_tick = climate_commands[cur].id == CLIMATE_CMD_STOP
+        const uint32_t done_tick = cur == CLIMATE_CMD_STOP
             ? (uint32_t)CLIMATE_STOP_APPLY_END + 1U
             : (uint32_t)CLIMATE_SESSION_TICK;
         if (command == CLIMATE_CMD_START
-                && climate_commands[cur].id != CLIMATE_CMD_START
+                && cur != CLIMATE_CMD_START
                 && (picking_up || t >= done_tick)) {
             atomic_store_explicit(&climate.active, false, memory_order_relaxed);
             atomic_store_explicit(&climate.requested, false,
@@ -801,10 +854,6 @@ esp_err_t climate_request_start_temp(uint8_t command, int16_t setpoint_tenths,
     atomic_store_explicit(&climate.command, command, memory_order_release);
     atomic_store_explicit(&climate.requested, true, memory_order_release);
     return ESP_OK;
-}
-
-esp_err_t climate_request_start(uint8_t command) {
-    return climate_request_start_temp(command, CLIMATE_SETPOINT_DEFAULT_TENTHS, 0U);
 }
 
 uint8_t climate_command_count(void) {
@@ -841,7 +890,14 @@ bool climate_get_status(char *out, size_t len) {
     char phase[64];
     if (active) {
         const uint32_t elapsed = tick * 4U / 10U;
-        const uint32_t total = (uint32_t)CLIMATE_CLEAR_TICKS * 4U / 10U;
+        uint32_t total_ticks = (uint32_t)CLIMATE_CLEAR_TICKS;
+        if (command_id(current_command()) == CLIMATE_CMD_START) {
+            total_ticks += CLIMATE_PREWAKE_TICKS;
+            if (!climate.car_awake) {
+                total_ticks += CLIMATE_BURST_TICKS;
+            }
+        }
+        const uint32_t total = total_ticks * 4U / 10U;
         snprintf(phase, sizeof(phase), "replaying %s %u.%u/%u.%u s%s", label,
                  (unsigned)(elapsed / 10U), (unsigned)(elapsed % 10U),
                  (unsigned)(total / 10U), (unsigned)(total % 10U),
@@ -898,11 +954,6 @@ void climate_rx_hook(const twai_message_t *msg, can_bus_t rx_bus) {
 
 bool climate_ican_heartbeat_seen(void) {
     return false;
-}
-
-esp_err_t climate_request_start(uint8_t command) {
-    (void)command;
-    return ESP_ERR_NOT_SUPPORTED;
 }
 
 esp_err_t climate_request_start_temp(uint8_t command, int16_t setpoint_tenths,
