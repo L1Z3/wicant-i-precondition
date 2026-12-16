@@ -459,6 +459,23 @@ static void test_pin_refusals(void)
 	CHECK(climate_calls == 0);
 }
 
+static void test_require_pin_helper(void)
+{
+	httpd_req_t req = {0};
+
+	setup();
+	fake_auth = REMOTE_PIN_AUTH_OK;
+	CHECK(remote_http_require_pin(&req, "Show passwords") == ESP_OK);
+	CHECK(auth_calls == 1);
+
+	setup();
+	fake_auth = REMOTE_PIN_AUTH_WRONG;
+	CHECK(remote_http_require_pin(&req, "Show passwords") == ESP_FAIL);
+	expect_error_status("401 Unauthorized");
+	CHECK(strstr(resp_body, "Incorrect PIN") != NULL);
+	CHECK(auth_calls == 1);
+}
+
 static void test_climate_errors(void)
 {
 	setup();
@@ -592,6 +609,7 @@ int main(void)
 	test_setpoint_defaults_and_clamp();
 	test_stop_success();
 	test_pin_refusals();
+	test_require_pin_helper();
 	test_climate_errors();
 	test_pin_change_success();
 	test_pin_change_errors();

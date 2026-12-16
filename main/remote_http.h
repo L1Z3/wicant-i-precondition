@@ -21,6 +21,10 @@ esp_err_t remote_http_send_refusal(httpd_req_t *req, const char *status,
 esp_err_t remote_http_refuse_and_stop(httpd_req_t *req, const char *status,
                                       const char *message);
 
+// Authorize a request against X-Remote-Pin. Sends the refusal and returns
+// non-OK when denied. Used for remote commands and the password reveal.
+esp_err_t remote_http_require_pin(httpd_req_t *req, const char *action);
+
 // Handler for /precondition_climate_start?c=&t=&o=.
 esp_err_t remote_http_command_handler(httpd_req_t *req);
 

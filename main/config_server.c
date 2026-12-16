@@ -921,6 +921,12 @@ static esp_err_t load_config_handler(httpd_req_t *req)
 // serialises, so a broken config cannot leave the device unredacted.
 static esp_err_t reveal_config_handler(httpd_req_t *req)
 {
+	esp_err_t pin_err = remote_http_require_pin(req, "Show passwords");
+	if (pin_err != ESP_OK)
+	{
+		return pin_err;
+	}
+
 	httpd_resp_set_type(req, "application/json");
 	httpd_resp_set_hdr(req, "Cache-Control", "no-store");
 

@@ -886,7 +886,7 @@
                     </div>
                 </div>
                 <div class="divider"></div>
-                <div class="section-title">Remote Commands</div>
+                <div class="section-title">Secure Access</div>
                 <table class="form-table">
                     <tr>
                         <td>Remote command PIN:</td>
@@ -3373,8 +3373,25 @@ function loadAutoTable(jsonData) {
 	// in every mode.
 	var climateGateMode = "mitm";
 	var climateHeartbeatSeen = false;
+	var climateCommandReleaseTimer = null;
+	const CLIMATE_COMMAND_SETTLE_MS = 12000;
 
 	function updateClimateControls(active) {
+		if (active) {
+			// A status poll right after the command sees it running and leaves
+			// the buttons disabled. Release them after the longest replay even
+			// if no later status poll arrives.
+			if (climateCommandReleaseTimer === null) {
+				climateCommandReleaseTimer = setTimeout(function() {
+					climateCommandReleaseTimer = null;
+					updateClimateControls(false);
+					checkStatus();
+				}, CLIMATE_COMMAND_SETTLE_MS);
+			}
+		} else if (climateCommandReleaseTimer !== null) {
+			clearTimeout(climateCommandReleaseTimer);
+			climateCommandReleaseTimer = null;
+		}
 		const independent = climateGateMode === "independent";
 		const startGated = active || !independent;
 		const stopGated = active || !independent || !climateHeartbeatSeen;
@@ -3452,6 +3469,7 @@ function loadAutoTable(jsonData) {
 	// time instead of caching it, and the device decides (401 wrong PIN,
 	// 409 no PIN set, 429 locked out).
 	var pendingRemoteCommand = 0;
+	var pendingReveal = false;
 
 	function sendRemoteCommand(command, pin, showError) {
 		const xhttp = new XMLHttpRequest();
@@ -3495,8 +3513,12 @@ function loadAutoTable(jsonData) {
 			return;
 		}
 		pendingRemoteCommand = command;
+		pendingReveal = false;
 		const dialog = document.getElementById("unlock_pin_dialog");
 		if (dialog && typeof dialog.showModal === "function") {
+			document.getElementById("pin_dialog_message").textContent =
+				"Enter the PIN to send the remote command.";
+			document.getElementById("unlock_pin_submit").textContent = "Send";
 			document.getElementById("unlock_pin_error").textContent = "";
 			document.getElementById("unlock_pin_input").value = "";
 			dialog.showModal();
@@ -3518,18 +3540,27 @@ function loadAutoTable(jsonData) {
 			return;
 		}
 		error.textContent = "";
-		sendRemoteCommand(pendingRemoteCommand, input.value, function (message) {
+		const showError = function (message) {
 			error.textContent = message;
 			if (input.select) {
 				input.select();
 			}
-		});
+		};
+		if (pendingReveal) {
+			sendRevealRequest(input.value, showError);
+		} else {
+			sendRemoteCommand(pendingRemoteCommand, input.value, showError);
+		}
 	}
 
 	var pinConfigured = false;
 
 	function updatePinState() {
 		const state = document.getElementById("pin_state");
+		const oldPin = document.getElementById("pin_old");
+		if (oldPin) {
+			oldPin.placeholder = pinConfigured ? "" : "letmeatem (default)";
+		}
 		if (!state) {
 			return;
 		}
@@ -3634,18 +3665,61 @@ function loadAutoTable(jsonData) {
     };
     let revealTimer = null;
 
-    async function revealPasswords() {
+    function revealPasswords() {
+        if (!pinConfigured) {
+            showNotification("Set a remote command PIN in Settings first", "red", 8000);
+            return;
+        }
+        requestRevealPin();
+    }
+
+    function requestRevealPin() {
+        pendingReveal = true;
+        pendingRemoteCommand = 0;
+        const dialog = document.getElementById("unlock_pin_dialog");
+        if (dialog && typeof dialog.showModal === "function") {
+            document.getElementById("pin_dialog_message").textContent =
+                "Enter the PIN to show the passwords.";
+            document.getElementById("unlock_pin_submit").textContent = "Show";
+            document.getElementById("unlock_pin_error").textContent = "";
+            document.getElementById("unlock_pin_input").value = "";
+            dialog.showModal();
+            document.getElementById("unlock_pin_input").focus();
+            return;
+        }
+        const pin = window.prompt("Remote command PIN");
+        if (pin) {
+            sendRevealRequest(pin, null);
+        }
+    }
+
+    async function sendRevealRequest(pin, showError) {
         const button = document.getElementById("show_passwords_button");
         const status = document.getElementById("show_passwords_status");
         button.disabled = true;
         status.textContent = "Requesting passwords...";
 
         try {
-            const response = await fetch("/reveal_config", { method: "POST" });
+            const response = await fetch("/reveal_config", {
+                method: "POST",
+                headers: { "X-Remote-Pin": pin }
+            });
             if (!response.ok) {
-                throw new Error(`HTTP ${response.status}`);
+                let message = `HTTP ${response.status}`;
+                try {
+                    const body = await response.json();
+                    if (body && body.error) {
+                        message = body.error;
+                    }
+                } catch (e) {}
+                throw new Error(message);
             }
             const cfg = await response.json();
+
+            const dialog = document.getElementById("unlock_pin_dialog");
+            if (dialog && dialog.open) {
+                dialog.close();
+            }
 
             for (const [key, id] of Object.entries(REVEAL_FIELDS)) {
                 const field = document.getElementById(id);
@@ -3670,7 +3744,11 @@ function loadAutoTable(jsonData) {
         } catch (error) {
             button.disabled = false;
             status.textContent = "Passwords are hidden.";
-            showNotification(`Could not show passwords: ${error.message}`, "red");
+            if (showError) {
+                showError(error.message);
+            } else {
+                showNotification(`Could not show passwords: ${error.message}`, "red");
+            }
         }
     }
 
@@ -4281,7 +4359,7 @@ function loadAutoTable(jsonData) {
     </script>
     <dialog id="unlock_pin_dialog">
         <h3>Remote command PIN</h3>
-        <p style="margin: 0 0 0.25rem 0;">Enter the PIN to send the remote command.</p>
+        <p id="pin_dialog_message" style="margin: 0 0 0.25rem 0;">Enter the PIN to send the remote command.</p>
         <form onsubmit="submitRemotePin(event)">
             <input type="password" id="unlock_pin_input" autocomplete="current-password" />
             <div id="unlock_pin_error" class="dialog-error"></div>

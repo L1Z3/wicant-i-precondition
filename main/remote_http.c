@@ -63,9 +63,9 @@ esp_err_t remote_http_refuse_and_stop(httpd_req_t *req, const char *status,
 	return err == ESP_OK ? ESP_FAIL : err;
 }
 
-// Returns ESP_OK when the request may run a remote command; otherwise sends the
+// Returns ESP_OK when the request carries a valid PIN; otherwise sends the
 // refusal and returns non-OK.
-static esp_err_t remote_http_authorize(httpd_req_t *req)
+esp_err_t remote_http_require_pin(httpd_req_t *req, const char *action)
 {
 	char ip[32];
 	char message[96];
@@ -75,7 +75,7 @@ static esp_err_t remote_http_authorize(httpd_req_t *req)
 
 	if (remote_pin_locked_out(message, sizeof(message)))
 	{
-		ESP_LOGW(TAG, "Remote command from %s refused: locked out", ip);
+		ESP_LOGW(TAG, "%s from %s refused: locked out", action, ip);
 		httpd_resp_set_hdr(req, "Retry-After", "60");
 		return remote_http_refuse_and_stop(req, "429 Too Many Requests", message);
 	}
@@ -86,20 +86,20 @@ static esp_err_t remote_http_authorize(httpd_req_t *req)
 	switch (remote_pin_authorize(have_header ? header : NULL))
 	{
 		case REMOTE_PIN_AUTH_OK:
-			ESP_LOGW(TAG, "Remote command from %s accepted", ip);
+			ESP_LOGW(TAG, "%s from %s accepted", action, ip);
 			return ESP_OK;
 		case REMOTE_PIN_AUTH_DEFAULT:
-			ESP_LOGW(TAG, "Remote command from %s refused: PIN is still the default", ip);
+			ESP_LOGW(TAG, "%s from %s refused: PIN is still the default", action, ip);
 			return remote_http_refuse_and_stop(req, "409 Conflict",
-				"Set a remote-command PIN in Settings before sending commands");
+				"Set a remote-command PIN in Settings before continuing");
 		case REMOTE_PIN_AUTH_MISSING:
 			// A missing header is a broken client, not a guess: it does not
 			// count towards the lockout, which would otherwise let anyone
 			// silence commands with three empty requests.
-			ESP_LOGW(TAG, "Remote command from %s refused: no PIN", ip);
+			ESP_LOGW(TAG, "%s from %s refused: no PIN", action, ip);
 			return remote_http_refuse_and_stop(req, "401 Unauthorized", "Remote command PIN required");
 		case REMOTE_PIN_AUTH_WRONG:
-			ESP_LOGW(TAG, "Remote command from %s refused: wrong PIN", ip);
+			ESP_LOGW(TAG, "%s from %s refused: wrong PIN", action, ip);
 			return remote_http_refuse_and_stop(req, "401 Unauthorized", "Incorrect PIN");
 	}
 	return remote_http_refuse_and_stop(req, "500 Internal Server Error", "Remote command decision failed");
@@ -226,7 +226,7 @@ esp_err_t remote_http_command_handler(httpd_req_t *req)
 		return ESP_OK;
 	}
 
-	esp_err_t pin_err = remote_http_authorize(req);
+	esp_err_t pin_err = remote_http_require_pin(req, "Remote command");
 	if (pin_err != ESP_OK) {
 		return pin_err;
 	}
