@@ -24,6 +24,7 @@ MAIN := ../../main
 FW_FILES := utf8_utf16_converter.c utf8_utf16_converter.h hsm.c hsm.h beep.c beep.h \
 	isotp_tx.c isotp_tx.h track_popup.c track_popup.h \
 	precondition.c precondition.h climate.c climate.h remote_command.c remote_command.h remote_pin.c remote_pin.h remote_http.c remote_http.h \
+	dev_status.h comm_server.h types.h wifi_network.h ble.h sleep_mode.h autopid.h wc_mdns.h \
 	persistent_settings.c persistent_settings.h \
 	slcan.c slcan.h
 # firmware sources linked into every test binary (tests that #include a
@@ -40,6 +41,12 @@ SINGLE_BUS_BINS := build/test_precondition_1bus build/test_beep_single_bus
 TEST_BINS := $(patsubst %.c,build/%,$(wildcard test_*.c)) $(SINGLE_BUS_BINS)
 FW_COPIES := $(addprefix build/src/,$(FW_FILES))
 HEADERS := $(wildcard stubs/*.h stubs/*/*.h support/*.h)
+
+# config_server.c needs the real config_server.h (device_config_t) but the other
+# firmware sources must keep seeing stubs/config_server.h, so it is compiled
+# from its own copy directory with the real header next to it.
+CONFIG_SERVER_DIR := build/config_server
+CONFIG_SERVER_COPIES := $(CONFIG_SERVER_DIR)/config_server.c $(CONFIG_SERVER_DIR)/config_server.h
 
 .PHONY: all build run clean
 
@@ -61,6 +68,12 @@ build/src/%: $(MAIN)/% | build/src
 build/src:
 	mkdir -p build/src
 
+$(CONFIG_SERVER_DIR)/%: $(MAIN)/% | $(CONFIG_SERVER_DIR)
+	cp $< $@
+
+$(CONFIG_SERVER_DIR):
+	mkdir -p $(CONFIG_SERVER_DIR)
+
 build/test_beep_single_bus: test_beep.c $(FW_COPIES) $(HEADERS) | build/src
 	$(CC) $(CFLAGS) $(CPPFLAGS) -DCAN_BUS_COUNT=1 -o $@ $<
 
@@ -79,3 +92,10 @@ build/test_precondition_1bus: test_precondition.c $(FW_COPIES) $(HEADERS) | buil
 
 clean:
 	rm -rf build
+
+# config_server.c is included by the test to reach the static handlers. Only
+# the tested handlers survive --gc-sections, so the rest of the 4k-line file
+# does not pull in every firmware dependency.
+build/test_config_server: test_config_server.c $(FW_COPIES) $(HEADERS) $(CONFIG_SERVER_COPIES) | build/src
+	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections \
+		-DEXPECT_CAN_BUS_COUNT=2 -o $@ $< $(LINK_SRCS)
