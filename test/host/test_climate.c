@@ -725,6 +725,8 @@ static void suite_bus_disabled(void) {
     buses_enabled = false;
     CHECK(request_command(0) == ESP_ERR_INVALID_STATE);
     CHECK(request_command(1) == ESP_ERR_INVALID_STATE);
+    CHECK(request_command(2) == ESP_ERR_INVALID_STATE);
+    CHECK(request_command(3) == ESP_ERR_INVALID_STATE);
     CHECK(!climate_is_active());
     buses_enabled = true;
 }

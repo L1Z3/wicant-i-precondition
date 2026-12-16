@@ -798,22 +798,24 @@ esp_err_t climate_request_start_temp(uint8_t command, int16_t setpoint_tenths,
     }
     // Start and stop replay the I-CAN heartbeat as well as the M-CAN burst, so
     // they only work when both buses are wired as independent channels; lock
-    // and unlock are M-CAN only and run in any mode. A stop needs the car's
-    // heartbeat to answer, but a start must be able to run before the first
-    // heartbeat so its wake preamble can bring the telematics unit up.
-    if (command == CLIMATE_CMD_START || command == CLIMATE_CMD_STOP) {
-        if (config_server_get_fwd_mode() != FWD_MODE_INDEPENDENT) {
-            return ESP_ERR_NOT_SUPPORTED;
-        }
-        if (!can_is_enabled(climate_car_bus())
-                || !can_is_enabled(climate_tmu_bus())) {
-            return ESP_ERR_INVALID_STATE;
-        }
-        if (command == CLIMATE_CMD_STOP
-                && !atomic_load_explicit(&climate.tmu_seen,
-                                         memory_order_relaxed)) {
-            return ESP_ERR_NOT_FOUND;
-        }
+    // and unlock are M-CAN only and run in any mode. All of them need their
+    // M-CAN bus enabled. A stop needs the car's heartbeat to answer, but a
+    // start must be able to run before the first heartbeat so its wake preamble
+    // can bring the telematics unit up.
+    const bool needs_tmu = command == CLIMATE_CMD_START || command == CLIMATE_CMD_STOP;
+    if (needs_tmu && config_server_get_fwd_mode() != FWD_MODE_INDEPENDENT) {
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    if (!can_is_enabled(climate_car_bus())) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (needs_tmu && !can_is_enabled(climate_tmu_bus())) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (command == CLIMATE_CMD_STOP
+            && !atomic_load_explicit(&climate.tmu_seen,
+                                     memory_order_relaxed)) {
+        return ESP_ERR_NOT_FOUND;
     }
     // A request that is still waiting for the tick to pick it up counts as
     // busy too: the UI disables its buttons on climate_is_active(), which is
