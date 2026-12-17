@@ -242,12 +242,6 @@ esp_err_t remote_http_command_handler(httpd_req_t *req)
 		httpd_resp_set_status(req, "409 Conflict");
 		snprintf(resp_str, sizeof(resp_str),
 				 "Climate start/stop need Independent Bus Mode (Settings: CAN Connection Mode)");
-	} else if (err == ESP_ERR_NOT_FOUND) {
-		// nothing on the I-CAN bus since boot: the second bus is not wired, or
-		// the car is not transmitting on it
-		httpd_resp_set_status(req, "409 Conflict");
-		snprintf(resp_str, sizeof(resp_str),
-				 "No I-CAN heartbeat (0x39B) received yet; check the second bus wiring");
 	} else if (err == ESP_ERR_INVALID_ARG) {
 		httpd_resp_set_status(req, "400 Bad Request");
 		snprintf(resp_str, sizeof(resp_str), "Unknown remote command %u",

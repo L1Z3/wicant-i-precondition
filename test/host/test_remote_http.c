@@ -485,12 +485,6 @@ static void test_climate_errors(void)
 	CHECK(strstr(resp_body, "Independent Bus Mode") != NULL);
 
 	setup();
-	fake_climate_err = ESP_ERR_NOT_FOUND;
-	CHECK(run("c=0") == ESP_OK);
-	expect_status("409 Conflict");
-	CHECK(strstr(resp_body, "No I-CAN heartbeat") != NULL);
-
-	setup();
 	fake_climate_err = ESP_ERR_INVALID_ARG;
 	CHECK(run("c=0") == ESP_OK);
 	expect_status("400 Bad Request");

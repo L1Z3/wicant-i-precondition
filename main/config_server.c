@@ -140,8 +140,8 @@ const char device_config_default[] = R"json({
 "can1_mode":"normal",
 "can1_en":"enable",
 "can_fwd_mode":"mitm",
-"can_role_bus0":"ican",
-"can_role_bus1":"mcan",
+"can_role_bus0":"auto",
+"can_role_bus1":"auto",
 "port_type":"tcp",
 "port":"3333",
 "ap_pass":"@meatpi#",
@@ -438,14 +438,31 @@ int8_t config_server_get_fwd_en(void)
 
 // Which bus carries the I-CAN in Independent mode. Bus 0's stored role is the
 // source of truth; bus 1 always takes the opposite role, so a half-written or
-// duplicated pair still resolves to a usable mapping.
+// duplicated pair still resolves to a usable mapping. "auto" follows the bus
+// traffic, falling back to the default wiring until both roles are known.
 uint8_t config_server_get_ican_bus(void)
 {
+	if (strcmp(device_config.can_role_bus0, "auto") == 0) {
+		uint8_t ican = 0;
+		uint8_t mcan = 1;
+		if (climate_get_bus_roles(&ican, &mcan)) {
+			return ican;
+		}
+		return 0;
+	}
 	return (strcmp(device_config.can_role_bus0, "mcan") == 0) ? 1 : 0;
 }
 
 uint8_t config_server_get_mcan_bus(void)
 {
+	if (strcmp(device_config.can_role_bus0, "auto") == 0) {
+		uint8_t ican = 0;
+		uint8_t mcan = 1;
+		if (climate_get_bus_roles(&ican, &mcan)) {
+			return mcan;
+		}
+		return 1;
+	}
 	return (config_server_get_ican_bus() == 0) ? 1 : 0;
 }
 
@@ -476,6 +493,10 @@ int32_t config_server_get_port(void)
 static esp_err_t index_handler(httpd_req_t *req)
 {
     httpd_resp_set_type(req, "text/html");
+    // The page is embedded at build time; never let the browser keep an older
+    // client after a firmware update, because its requests may not match the
+    // current API (for example the remote-command PIN header).
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     
     const size_t homepage_size = homepage_end - homepage_start;
     
@@ -1276,6 +1297,14 @@ char *config_server_get_status_json(bool remove_sensitive_info)
 	cJSON_AddStringToObject(root, "can_fwd_mode", device_config.can_fwd_mode);
 	cJSON_AddStringToObject(root, "can_role_bus0", device_config.can_role_bus0);
 	cJSON_AddStringToObject(root, "can_role_bus1", device_config.can_role_bus1);
+	{
+		uint8_t ican = 0;
+		uint8_t mcan = 1;
+		if (climate_get_bus_roles(&ican, &mcan)) {
+			cJSON_AddStringToObject(root, "can_role_bus0_detected", ican == 0 ? "ican" : "mcan");
+			cJSON_AddStringToObject(root, "can_role_bus1_detected", mcan == 0 ? "ican" : "mcan");
+		}
+	}
 #endif
 	cJSON_AddStringToObject(root, "port_type", device_config.port_type);
 	cJSON_AddStringToObject(root, "port", device_config.port);
@@ -1458,6 +1487,7 @@ char *config_server_get_status_json(bool remove_sensitive_info)
 	// shown by the web UI in place of the car-on sense voltage on boards
 	// without the sense pin.
 	cJSON_AddStringToObject(root, "can_ready_state", car_power_state_name(egmp_car_power_state()));
+	cJSON_AddNumberToObject(root, "car_power_state", egmp_car_power_state());
 
 	egmp_car_power_t car_power;
 
@@ -2857,21 +2887,40 @@ static void config_server_load_cfg(char *cfg)
 
 	//*****
 	// Per-port bus role for Independent mode. Optional (older config files do
-	// not have it); the pair is kept consistent, so a missing or malformed
-	// entry cannot leave both ports claiming the same bus.
+	// not have it); "auto" follows the observed traffic, otherwise the pair is
+	// kept consistent so a missing or malformed entry cannot leave both ports
+	// claiming the same bus.
+	int roles_auto = 0;
 	key = cJSON_GetObjectItem(root,"can_role_bus0");
 	if(key == 0 || !cJSON_IsString(key) ||
 	   (strcmp(key->valuestring, "ican") != 0 &&
-	    strcmp(key->valuestring, "mcan") != 0))
+	    strcmp(key->valuestring, "mcan") != 0 &&
+	    strcmp(key->valuestring, "auto") != 0))
 	{
-		strcpy(device_config.can_role_bus0, "ican");
+		strcpy(device_config.can_role_bus0, "auto");
+		roles_auto = 1;
+	}
+	else if (strcmp(key->valuestring, "auto") == 0)
+	{
+		strcpy(device_config.can_role_bus0, "auto");
+		roles_auto = 1;
 	}
 	else
 	{
 		strlcpy(device_config.can_role_bus0, key->valuestring, sizeof(device_config.can_role_bus0));
 	}
 	key = cJSON_GetObjectItem(root,"can_role_bus1");
-	if(key == 0 || !cJSON_IsString(key) ||
+	if (key != 0 && cJSON_IsString(key) &&
+	    strcmp(key->valuestring, "auto") == 0)
+	{
+		strcpy(device_config.can_role_bus0, "auto");
+		roles_auto = 1;
+	}
+	if (roles_auto)
+	{
+		strcpy(device_config.can_role_bus1, "auto");
+	}
+	else if(key == 0 || !cJSON_IsString(key) ||
 	   (strcmp(key->valuestring, "ican") != 0 &&
 	    strcmp(key->valuestring, "mcan") != 0) ||
 	   strcmp(key->valuestring, device_config.can_role_bus0) == 0)

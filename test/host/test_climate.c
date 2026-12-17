@@ -124,10 +124,10 @@ static esp_err_t request_command(uint8_t command) {
 // ********************* suites *********************
 
 // Start and stop replay the car's I-CAN heartbeat, so they need independent
-// buses. A stop also needs a 0x39B heartbeat since boot; a start can run before
-// the first heartbeat because its wake preamble brings the telematics unit up.
-// Lock and unlock are M-CAN only. This suite runs second, right after
-// suite_logging(), while the heartbeat is still unseen.
+// buses. Neither needs a 0x39B heartbeat since boot: a start runs its wake
+// preamble, and a stop is what puts an asleep car back to sleep. Lock and
+// unlock are M-CAN only. This suite runs second, right after suite_logging(),
+// while the heartbeat is still unseen.
 static void suite_ican_refusals(void) {
     const size_t before = sent_count;
 
@@ -143,13 +143,14 @@ static void suite_ican_refusals(void) {
     CHECK(!climate_is_active());
     CHECK(sent_count == before);
 
-    // independent mode, no heartbeat yet: a start runs, a stop does not
+    // independent mode, no heartbeat yet: both start and stop run
     stub_fwd_mode = FWD_MODE_INDEPENDENT;
-    CHECK(request_command(1) == ESP_ERR_NOT_FOUND);
-    CHECK(!climate_is_active());
-    CHECK(request_command(0) == ESP_OK);
+    CHECK(request_command(1) == ESP_OK);
+    CHECK(climate_is_active());
     run_current_sequence();
     CHECK(sent_count > before);
+    CHECK(request_command(0) == ESP_OK);
+    run_current_sequence();
 
     // a 0x39B on the M-CAN bus is not the car's heartbeat
     twai_message_t heartbeat = {0};
@@ -158,13 +159,32 @@ static void suite_ican_refusals(void) {
     heartbeat.data[1] = 0x28U;
     climate_rx_hook(&heartbeat, CAN_BUS_1);
     CHECK(!climate_ican_heartbeat_seen());
-    CHECK(request_command(1) == ESP_ERR_NOT_FOUND);
 
-    // on the I-CAN bus it is: stop opens and runs
+    // on the I-CAN bus it is
     climate_rx_hook(&heartbeat, CAN_BUS_0);
     CHECK(climate_ican_heartbeat_seen());
-    CHECK(request_command(1) == ESP_OK);
-    run_current_sequence();
+}
+
+// The roles follow the head unit's 0x4F1 traffic in Independent mode. Only the
+// first observed bus is latched; later frames on the other bus do not move it.
+static void suite_bus_roles(void) {
+    uint8_t ican = 99, mcan = 99;
+    twai_message_t frame = {0};
+
+    CHECK(!climate_get_bus_roles(&ican, &mcan));
+
+    frame.identifier = 0x4F1U;
+    frame.data_length_code = 8U;
+    memcpy(frame.data, wake_payload, 8U);
+    climate_rx_hook(&frame, CAN_BUS_1);
+    CHECK(climate_get_bus_roles(&ican, &mcan));
+    CHECK(mcan == CAN_BUS_1);
+    CHECK(ican == CAN_BUS_0);
+
+    climate_rx_hook(&frame, CAN_BUS_0);
+    CHECK(climate_get_bus_roles(&ican, &mcan));
+    CHECK(mcan == CAN_BUS_1);
+    CHECK(ican == CAN_BUS_0);
 }
 
 // The car's answers are only interesting as edges, and they are reported as one
@@ -734,6 +754,7 @@ static void suite_bus_disabled(void) {
 int main(void) {
     suite_logging();
     suite_ican_refusals();
+    suite_bus_roles();
     suite_blocking_window();
     suite_start_sleeping();
     suite_start_awake();

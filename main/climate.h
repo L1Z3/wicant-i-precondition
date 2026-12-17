@@ -58,10 +58,13 @@ const char *climate_command_label(uint8_t command);
 bool climate_is_active(void);
 
 // True once the car's I-CAN heartbeat (0x39B) has been received since boot.
-// Stop replays that heartbeat, so it is refused until at least one has been
-// heard on the I-CAN bus. A start can run before the first heartbeat because
-// its wake preamble is what brings the telematics unit up.
+// The web page uses this to avoid offering start/stop before the car has been
+// awake; the replay itself only needs the bus enabled.
 bool climate_ican_heartbeat_seen(void);
+
+// True once the M-CAN bus has been identified from the head unit's 0x4F1
+// traffic in Independent mode. The I-CAN is the other bus.
+bool climate_get_bus_roles(uint8_t *ican_bus, uint8_t *mcan_bus);
 
 // Called from the precondition tick (40 ms) and from the CAN receive path.
 void climate_tick(void);
