@@ -35,6 +35,7 @@
 #include "esp_eth.h"
 #include "esp_tls_crypto.h"
 #include <esp_http_server.h>
+#include "lwip/sockets.h"
 #include "freertos/timers.h"
 #include "esp_err.h"
 #include "esp_timer.h"
