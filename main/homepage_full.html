@@ -1593,7 +1593,8 @@
                     <td>Bus 1 Assignment:</td>
                     <td>
                         <select id="can_role_bus0" name="can_role_bus0" onchange="canRoleChanged(this);">
-                            <option value="ican" selected>I-CAN</option>
+                            <option id="can_role_bus0_auto" value="auto" selected>Auto</option>
+                            <option value="ican">I-CAN</option>
                             <option value="mcan">M-CAN</option>
                         </select>
                     </td>
@@ -1602,8 +1603,9 @@
                     <td>Bus 2 Assignment:</td>
                     <td>
                         <select id="can_role_bus1" name="can_role_bus1" onchange="canRoleChanged(this);">
+                            <option id="can_role_bus1_auto" value="auto" selected>Auto</option>
                             <option value="ican">I-CAN</option>
-                            <option value="mcan" selected>M-CAN</option>
+                            <option value="mcan">M-CAN</option>
                         </select>
                     </td>
                 </tr>
@@ -2885,6 +2887,7 @@ function loadAutoTable(jsonData) {
 				if (obj.can_role_bus1) {
 					document.getElementById("can_role_bus1").value = obj.can_role_bus1;
 				}
+				updateCanRoleAutoText(obj.can_role_bus0_detected, obj.can_role_bus1_detected);
 				updateCanRoleRows();
 			}
             // The CAN-derived READY state is shown on every board: it is the
@@ -2942,10 +2945,22 @@ function loadAutoTable(jsonData) {
 			document.getElementById("remote_climate_status").textContent =
 				obj.remote_climate_status || "Not available";
 			// start/stop replay the car's I-CAN heartbeat, so they only work
-			// in independent bus mode and once a heartbeat has been heard
+			// in independent bus mode. The latch remembers a car that was
+			// awake without any I-CAN frames: it stays blocked until a
+			// heartbeat arrives, even if the car later goes back to sleep.
 			climateGateMode = obj.can_fwd_mode || "mitm";
-			climateHeartbeatSeen = obj.climate_ican_heartbeat === true;
+			if (obj.climate_ican_heartbeat === true) {
+				climateIcanLatch = false;
+			} else if (typeof obj.car_power_state === "number" && obj.car_power_state > 0) {
+				climateIcanLatch = true;
+			}
 			updateClimateControls(!!obj.remote_climate_active);
+			if (obj.remote_climate_active) {
+				scheduleClimateStatusPoll();
+			} else if (climateStatusPollTimer !== null) {
+				clearTimeout(climateStatusPollTimer);
+				climateStatusPollTimer = null;
+			}
 			// car identified from CAN; the button filter uses it when the
 			// vehicle setting is "auto"
 			const carSelect = document.getElementById("egmp_car_model");
@@ -3367,25 +3382,25 @@ function loadAutoTable(jsonData) {
 	}
 
 	// Start and stop replay the car's I-CAN heartbeat, so they need
-	// Independent bus mode. A start can run before the first 0x39B heartbeat
-	// because its wake preamble brings the telematics unit up; a stop needs a
-	// heartbeat to answer. Lock and Unlock are M-CAN only and stay available
-	// in every mode.
+	// Independent bus mode. Neither needs a 0x39B heartbeat since boot: a
+	// start runs its wake preamble, and a stop is what puts an asleep car back
+	// to sleep. Lock and Unlock are M-CAN only and stay available in every
+	// mode.
 	var climateGateMode = "mitm";
-	var climateHeartbeatSeen = false;
+	var climateIcanLatch = false;
 	var climateCommandReleaseTimer = null;
+	var climateStatusPollTimer = null;
 	const CLIMATE_COMMAND_SETTLE_MS = 12000;
+	const CLIMATE_STATUS_POLL_MS = 1000;
 
 	function updateClimateControls(active) {
 		if (active) {
-			// A status poll right after the command sees it running and leaves
-			// the buttons disabled. Release them after the longest replay even
-			// if no later status poll arrives.
+			// Release the buttons after the longest replay even if the status
+			// polling below gets stuck.
 			if (climateCommandReleaseTimer === null) {
 				climateCommandReleaseTimer = setTimeout(function() {
 					climateCommandReleaseTimer = null;
 					updateClimateControls(false);
-					checkStatus();
 				}, CLIMATE_COMMAND_SETTLE_MS);
 			}
 		} else if (climateCommandReleaseTimer !== null) {
@@ -3393,8 +3408,8 @@ function loadAutoTable(jsonData) {
 			climateCommandReleaseTimer = null;
 		}
 		const independent = climateGateMode === "independent";
-		const startGated = active || !independent;
-		const stopGated = active || !independent || !climateHeartbeatSeen;
+		const startGated = active || !independent || climateIcanLatch;
+		const stopGated = active || !independent || climateIcanLatch;
 		for (const id of ["remote_command_0",
 			"climate_option_front", "climate_option_rear", "climate_option_wheel",
 			"climate_temp"]) {
@@ -3419,12 +3434,22 @@ function loadAutoTable(jsonData) {
 			let text = "";
 			if (!active && !independent) {
 				text = "Climate start/stop need CAN Connection Mode set to Independent.";
-			} else if (!active && !climateHeartbeatSeen) {
-				text = "No I-CAN heartbeat (0x39B) received yet. Start can still wake the car; Stop unlocks once the heartbeat appears.";
+			} else if (!active && climateIcanLatch) {
+				text = "Start/Stop unavailable: the car is awake but no I-CAN frames (0x39B) have been seen.";
 			}
 			hint.textContent = text;
 			hint.style.display = text ? "block" : "none";
 		}
+	}
+
+	function scheduleClimateStatusPoll() {
+		if (climateStatusPollTimer !== null) {
+			return;
+		}
+		climateStatusPollTimer = setTimeout(function() {
+			climateStatusPollTimer = null;
+			checkStatus();
+		}, CLIMATE_STATUS_POLL_MS);
 	}
 
 	// Bus assignment is only meaningful in Independent mode, where each port is
@@ -3447,11 +3472,19 @@ function loadAutoTable(jsonData) {
 	}
 
 	// One bus must be I-CAN and the other M-CAN. Rather than refuse the change,
-	// flip the other select: the user just said which bus this one is.
+	// flip the other select: the user just said which bus this one is. Auto
+	// keeps both selects auto; don't carry auto into the manual flip.
 	function canRoleChanged(changed) {
 		const index = changed.id === "can_role_bus0" ? 0 : 1;
 		const other = document.getElementById("can_role_bus" + (1 - index));
-		if (!other || other.value !== changed.value) {
+		if (changed.value === "auto") {
+			if (other) {
+				other.value = "auto";
+			}
+			showNotification("Both buses will be auto-detected from CAN traffic.", "yellow");
+			return;
+		}
+		if (!other || (other.value !== changed.value && other.value !== "auto")) {
 			return;
 		}
 		other.value = changed.value === "ican" ? "mcan" : "ican";
@@ -3459,6 +3492,26 @@ function loadAutoTable(jsonData) {
 		showNotification(otherName + " is now " +
 			(other.value === "ican" ? "I-CAN" : "M-CAN") +
 			": one bus must be I-CAN and the other M-CAN.", "yellow");
+	}
+
+	function updateCanRoleAutoText(bus0, bus1) {
+		const roleName = function(value) {
+			if (value === "ican") return "I-CAN";
+			if (value === "mcan") return "M-CAN";
+			return null;
+		};
+		const auto0 = document.getElementById("can_role_bus0_auto");
+		const auto1 = document.getElementById("can_role_bus1_auto");
+		if (auto0) {
+			auto0.textContent = roleName(bus0)
+				? "Auto (detected: " + roleName(bus0) + ")"
+				: "Auto (not detected yet)";
+		}
+		if (auto1) {
+			auto1.textContent = roleName(bus1)
+				? "Auto (detected: " + roleName(bus1) + ")"
+				: "Auto (not detected yet)";
+		}
 	}
 
 	function remoteCommand(command) {
@@ -3488,7 +3541,8 @@ function loadAutoTable(jsonData) {
 			}
 			let message = "Remote command failed";
 			try { message = JSON.parse(this.responseText).error || message; } catch (e) {}
-			if (xhttp.status === 401 && showError) {
+			if ((xhttp.status === 401 || xhttp.status === 409 || xhttp.status === 429)
+					&& showError) {
 				showError(message);
 				setTimeout(checkStatus, 200);
 				return;
@@ -3508,10 +3562,6 @@ function loadAutoTable(jsonData) {
 	}
 
 	function requestRemotePin(command) {
-		if (!pinConfigured) {
-			showNotification("Set a remote command PIN in the Settings tab first", "red", 8000);
-			return;
-		}
 		pendingRemoteCommand = command;
 		pendingReveal = false;
 		const dialog = document.getElementById("unlock_pin_dialog");
@@ -3666,10 +3716,6 @@ function loadAutoTable(jsonData) {
     let revealTimer = null;
 
     function revealPasswords() {
-        if (!pinConfigured) {
-            showNotification("Set a remote command PIN in Settings first", "red", 8000);
-            return;
-        }
         requestRevealPin();
     }
 
