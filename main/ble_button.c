@@ -75,7 +75,7 @@ static QueueHandle_t s_gattc_queue;
 static bool s_started;
 static volatile bool s_stop_req;
 static volatile bool s_disconnect_req;
-static bool s_learning;
+static volatile bool s_learning;
 static bool s_registered;
 static bool s_connected;
 static bool s_connecting;
@@ -367,7 +367,7 @@ static void discover_chars(void)
 
 static void handle_notify(const gattc_msg_t *m)
 {
-    if (!s_subscribed || m->notify_len == 0) {
+    if (!s_subscribed || m->notify_len == 0 || s_learning || !s_have_bound) {
         return;
     }
     int64_t now = esp_timer_get_time();
@@ -699,17 +699,41 @@ done:
     s_learning = false;
     s_learn_deadline_us = 0;
     s_started = false;
-    s_task = NULL;
     if (s_stopped != NULL) {
         xSemaphoreGive(s_stopped);
     }
+    s_task = NULL;
     vTaskDelete(NULL);
+}
+
+static void reset_runtime_state(void)
+{
+    s_registered = false;
+    s_connected = false;
+    s_connecting = false;
+    s_wait_close = false;
+    s_closing = false;
+    s_cancel_open = false;
+    s_subscribed = false;
+    s_scanning = false;
+    s_learning = false;
+    s_found_flag = false;
+    s_gattc_if = 0;
+    s_conn_id = 0;
+    s_notify_count = 0;
+    s_learn_deadline_us = 0;
+    s_scan_started_us = 0;
+    s_last_connect_attempt_us = 0;
 }
 
 bool ble_button_init(void)
 {
     if (s_started) {
         return true;
+    }
+    if (s_task != NULL) {
+        ESP_LOGW(TAG, "previous button task is still stopping");
+        return false;
     }
     if (config_server_get_ble_config() != 1) {
         ESP_LOGW(TAG, "ble_status is not enabled; BLE button listener disabled");
@@ -735,8 +759,9 @@ bool ble_button_init(void)
     }
 
     load_bound();
+    reset_runtime_state();
     s_stop_req = false;
-    s_scanning = false;
+    s_disconnect_req = false;
     BaseType_t ok = xTaskCreate(button_task, "ble_button", 4096, NULL, 4, &s_task);
     if (ok != pdPASS) {
         ESP_LOGE(TAG, "task create failed");
@@ -754,17 +779,41 @@ bool ble_button_init(void)
 void ble_button_stop(void)
 {
     if (!s_started || s_task == NULL) {
+        if (!s_started && s_task == NULL) {
+            if (s_gattc_queue != NULL) {
+                vQueueDelete(s_gattc_queue);
+                s_gattc_queue = NULL;
+            }
+            if (s_stopped != NULL) {
+                vSemaphoreDelete(s_stopped);
+                s_stopped = NULL;
+            }
+        }
         return;
     }
     s_stop_req = true;
     s_disconnect_req = true;
     s_learning = false;
+    bool stopped = false;
     if (s_stopped != NULL) {
-        if (xSemaphoreTake(s_stopped, pdMS_TO_TICKS(10000)) != pdTRUE) {
+        if (xSemaphoreTake(s_stopped, pdMS_TO_TICKS(10000)) == pdTRUE) {
+            stopped = true;
+        } else {
             ESP_LOGW(TAG, "button task did not stop");
         }
     }
     s_started = false;
+    if (stopped) {
+        reset_runtime_state();
+        if (s_gattc_queue != NULL) {
+            vQueueDelete(s_gattc_queue);
+            s_gattc_queue = NULL;
+        }
+        if (s_stopped != NULL) {
+            vSemaphoreDelete(s_stopped);
+            s_stopped = NULL;
+        }
+    }
 }
 
 void ble_button_learn(void)

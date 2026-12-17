@@ -414,6 +414,13 @@ bool ble_scan_stack_ready(void)
 
 void ble_scan_stack_down(void)
 {
+    if (s_scan_lock != NULL && s_scan_active) {
+        esp_ble_gap_stop_scanning();
+        s_obs = NULL;
+        s_obs_ctx = NULL;
+        s_scan_active = false;
+        xSemaphoreGive(s_scan_lock);
+    }
     s_stack_ready = false;
 }
 

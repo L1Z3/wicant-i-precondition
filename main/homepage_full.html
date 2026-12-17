@@ -3191,6 +3191,7 @@ function loadAutoTable(jsonData) {
 	let blePairSeconds = 0;
 	let blePairingStarted = false;
 	let blePairStartSeq = 0;
+	let blePairRequest = 0;
 	let blePeripheralsEnabled = false;
 
 	function updateBleButtonVisibility() {
@@ -3277,6 +3278,7 @@ function loadAutoTable(jsonData) {
 
 	function pairBleButton() {
 		if (!blePeripheralsEnabled) return;
+		blePairRequest += 1;
 		const modal = document.getElementById('ble_pair_modal');
 		const statusEl = document.getElementById('ble_pair_modal_status');
 		const startBtn = document.getElementById('ble_pair_start');
@@ -3304,10 +3306,13 @@ function loadAutoTable(jsonData) {
 		blePairSeconds = 30;
 		startBtn.disabled = true;
 		statusEl.textContent = 'Searching… 30 s remaining';
+		const request = blePairRequest;
+		const current = () => request === blePairRequest;
 
 		fetch('/ble_button?action=status')
 			.then(response => response.ok ? response.json() : null)
 			.then(obj => {
+				if (!current()) return null;
 				if (!obj || typeof obj.pair_seq !== 'number') {
 					throw new Error('pairing failed');
 				}
@@ -3315,11 +3320,13 @@ function loadAutoTable(jsonData) {
 				return fetch('/ble_button?action=learn', { method: 'POST' });
 			})
 			.then(response => {
+				if (!current() || response === null) return null;
 				if (response.status === 409) throw new Error('busy');
 				if (!response.ok) throw new Error('pairing failed');
 				return response.json();
 			})
 			.then(() => {
+				if (!current()) return;
 				blePairTimer = setInterval(() => {
 					if (blePairSeconds <= 0) {
 						finishBlePairTimeout();
@@ -3330,6 +3337,7 @@ function loadAutoTable(jsonData) {
 					fetch('/ble_button?action=status')
 						.then(response => response.json())
 						.then(obj => {
+							if (!current()) return;
 							if (!obj.learning && obj.bound_addr &&
 								typeof obj.pair_seq === 'number' &&
 								obj.pair_seq !== blePairStartSeq) {
@@ -3342,6 +3350,7 @@ function loadAutoTable(jsonData) {
 				}, 1000);
 			})
 			.catch(err => {
+				if (!current()) return;
 				clearInterval(blePairTimer);
 				blePairTimer = null;
 				blePairingStarted = false;
@@ -3353,6 +3362,7 @@ function loadAutoTable(jsonData) {
 	}
 
 	function finishBlePairSuccess(addr) {
+		blePairRequest += 1;
 		clearInterval(blePairTimer);
 		blePairTimer = null;
 		blePairingStarted = false;
@@ -3366,9 +3376,11 @@ function loadAutoTable(jsonData) {
 	}
 
 	function finishBlePairTimeout() {
+		blePairRequest += 1;
 		clearInterval(blePairTimer);
 		blePairTimer = null;
 		blePairingStarted = false;
+		fetch('/ble_button?action=cancel', { method: 'POST' }).catch(() => {});
 		const startBtn = document.getElementById('ble_pair_start');
 		if (startBtn) startBtn.disabled = false;
 		closeBlePairModal();
@@ -3380,6 +3392,7 @@ function loadAutoTable(jsonData) {
 	}
 
 	function cancelBlePairing() {
+		blePairRequest += 1;
 		clearInterval(blePairTimer);
 		blePairTimer = null;
 		if (blePairingStarted) {
