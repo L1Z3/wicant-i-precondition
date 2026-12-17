@@ -23,8 +23,6 @@ typedef enum {
 ble_scan_json_result_t ble_scan_json(uint32_t ms, const char *name,
                                      const char *uuid, char **out);
 
-bool ble_scan_stack_ready(void);
-
 /* Bring up the controller + Bluedroid and the GAP scan callback once. */
 bool ble_scan_ensure_stack(void);
 

@@ -2607,6 +2607,12 @@ function loadAutoTable(jsonData) {
 
 	function submit_enable() {
         console.log("sumbit_enable");
+		/* Historical gate: the WiCAN GATT server calls wifi_network_deinit()
+		 * when a phone connects, so BLE Status is kept off outside AP mode.
+		 * The button listener (ble_peripherals=enable) uses the central role
+		 * and does not tear down Wi-Fi, but this gate still hides it in
+		 * station/APStation mode. Keep this in mind when testing button
+		 * pairing while connected to a station network. */
 		if(document.getElementById("wifi_mode").value == "AP") {
 			document.getElementById("ssid_value").disabled = true;
 			document.getElementById("pass_value").disabled = true;

@@ -22,14 +22,15 @@ bool ble_button_init(void);
 void ble_button_stop(void);
 
 /* Start a Pair window: bind the next 0xFFE0/0xFFE3 device, keeping the old
- * address until a new one is found. */
-void ble_button_learn(void);
+ * address until a new one is found.  Returns false if the listener is not
+ * running or the request could not be delivered. */
+bool ble_button_learn(void);
 
 /* Stop a Pair window; resume the old pairing if one exists. */
-void ble_button_cancel_learn(void);
+bool ble_button_cancel_learn(void);
 
 /* Forget the stored address and disconnect. */
-void ble_button_forget(void);
+bool ble_button_forget(void);
 
 /* malloc'd JSON; caller frees. */
 char *ble_button_status_json(void);

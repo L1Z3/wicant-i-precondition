@@ -1058,22 +1058,30 @@ static esp_err_t ble_button_action_handler(httpd_req_t *req)
         return ESP_FAIL;
     }
 
+    bool ok = false;
     if (strcmp(action, "learn") == 0)
     {
-        ble_button_learn();
+        ok = ble_button_learn();
     }
     else if (strcmp(action, "cancel") == 0)
     {
-        ble_button_cancel_learn();
+        ok = ble_button_cancel_learn();
     }
     else if (strcmp(action, "forget") == 0)
     {
-        ble_button_forget();
+        ok = ble_button_forget();
     }
     else
     {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
                             "action must be learn, cancel or forget");
+        return ESP_FAIL;
+    }
+    if (!ok)
+    {
+        httpd_resp_set_status(req, "503 Service Unavailable");
+        httpd_resp_send(req, "BLE button listener unavailable",
+                        HTTPD_RESP_USE_STRLEN);
         return ESP_FAIL;
     }
 

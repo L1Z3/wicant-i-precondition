@@ -407,11 +407,6 @@ static bool stack_ensure(void)
     return true;
 }
 
-bool ble_scan_stack_ready(void)
-{
-    return s_stack_ready;
-}
-
 void ble_scan_stack_down(void)
 {
     if (s_scan_lock != NULL && s_scan_active) {

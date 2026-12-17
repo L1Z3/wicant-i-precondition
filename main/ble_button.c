@@ -60,8 +60,18 @@ typedef struct {
 } notify_char_t;
 
 /* GATTC callbacks run in the Bluetooth task.  Copy each event into this
- * message and let button_task apply it; no state is changed in the callback. */
+ * message and let button_task apply it; no state is changed in the callback.
+ * The same queue carries the HTTP control actions, so they are applied by the
+ * task in order with the link events instead of racing the task from HTTP. */
+enum {
+    BUTTON_MSG_GATTC = 0,
+    BUTTON_MSG_LEARN,
+    BUTTON_MSG_CANCEL,
+    BUTTON_MSG_FORGET,
+};
+
 typedef struct {
+    uint8_t kind;
     esp_gattc_cb_event_t event;
     esp_gatt_if_t gattc_if;
     esp_ble_gattc_cb_param_t param;
@@ -71,6 +81,8 @@ typedef struct {
 
 static TaskHandle_t s_task;
 static SemaphoreHandle_t s_stopped;
+static SemaphoreHandle_t s_cmd_done;
+static SemaphoreHandle_t s_cmd_lock;
 static QueueHandle_t s_gattc_queue;
 static bool s_started;
 static volatile bool s_stop_req;
@@ -119,10 +131,80 @@ static char s_last_addr[18];
 
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
 
+/* Status is built from a snapshot published by the button task.  This keeps
+ * the HTTP status handler from reading task-owned connection state (or an
+ * NVS update) while the task is in the middle of changing it. */
+typedef struct {
+    bool started;
+    bool learning;
+    bool scanning;
+    bool registered;
+    bool connecting;
+    bool connected;
+    bool subscribed;
+    uint16_t conn_id;
+    bool paired;
+    uint8_t bound_bda[6];
+    uint32_t pair_seq;
+    uint8_t notify_chars;
+    uint32_t press_count;
+    uint32_t connect_fails;
+    int64_t last_trigger_us;
+    int64_t last_seen_us;
+    int64_t last_notify_us;
+    char last_addr[18];
+    uint8_t last_value[NOTIFY_DATA_MAX];
+    uint16_t last_len;
+} ble_button_status_snapshot_t;
+
+static ble_button_status_snapshot_t s_status;
+static portMUX_TYPE s_status_mux = portMUX_INITIALIZER_UNLOCKED;
+
 static void addr_to_str(const uint8_t bda[6], char out[18])
 {
     snprintf(out, 18, "%02x:%02x:%02x:%02x:%02x:%02x",
              bda[0], bda[1], bda[2], bda[3], bda[4], bda[5]);
+}
+
+static void publish_status(void)
+{
+    ble_button_status_snapshot_t snap;
+    memset(&snap, 0, sizeof(snap));
+
+    snap.started = s_started;
+    snap.learning = s_learning;
+    snap.scanning = s_scanning;
+    snap.registered = s_registered;
+    snap.connecting = s_connecting;
+    snap.connected = s_connected;
+    snap.subscribed = s_subscribed;
+    snap.conn_id = s_conn_id;
+    snap.paired = s_have_bound;
+    if (s_have_bound) {
+        memcpy(snap.bound_bda, s_bound_bda, sizeof(snap.bound_bda));
+    }
+    snap.pair_seq = s_pair_seq;
+    snap.notify_chars = s_notify_count;
+    snap.press_count = s_press_count;
+    snap.connect_fails = s_connect_fails;
+    snap.last_trigger_us = s_last_trigger_us;
+    snap.last_notify_us = s_last_notify_us;
+    memcpy(snap.last_addr, s_last_addr, sizeof(snap.last_addr));
+    snap.last_len = s_last_len;
+    if (snap.last_len > sizeof(snap.last_value)) {
+        snap.last_len = sizeof(snap.last_value);
+    }
+    if (snap.last_len > 0) {
+        memcpy(snap.last_value, s_last_value, snap.last_len);
+    }
+
+    portENTER_CRITICAL(&s_mux);
+    snap.last_seen_us = s_last_seen_us;
+    portEXIT_CRITICAL(&s_mux);
+
+    portENTER_CRITICAL(&s_status_mux);
+    s_status = snap;
+    portEXIT_CRITICAL(&s_status_mux);
 }
 
 static bool uuid_is_button_service(const esp_bt_uuid_t *u)
@@ -201,32 +283,50 @@ static void load_bound(void)
     nvs_close(h);
 }
 
-static void save_bound(const uint8_t bda[6], uint8_t addr_type)
+static bool save_bound(const uint8_t bda[6], uint8_t addr_type)
 {
     nvs_handle_t h;
     if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h) != ESP_OK) {
         ESP_LOGW(TAG, "nvs open failed; association not saved");
-        return;
+        return false;
     }
-    if (nvs_set_blob(h, NVS_KEY_BDA, bda, 6) != ESP_OK ||
-        nvs_set_u8(h, NVS_KEY_TYPE, addr_type) != ESP_OK ||
-        nvs_commit(h) != ESP_OK) {
-        ESP_LOGW(TAG, "nvs write failed; association not saved");
+    esp_err_t err = nvs_set_blob(h, NVS_KEY_BDA, bda, 6);
+    if (err == ESP_OK) {
+        err = nvs_set_u8(h, NVS_KEY_TYPE, addr_type);
+    }
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
     }
     nvs_close(h);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "nvs write failed (%s); association not saved",
+                 esp_err_to_name(err));
+        return false;
+    }
     memcpy(s_bound_bda, bda, 6);
     s_bound_type = addr_type;
     s_have_bound = true;
+    return true;
 }
 
 static void clear_bound(void)
 {
     nvs_handle_t h;
     if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h) == ESP_OK) {
-        nvs_erase_key(h, NVS_KEY_BDA);
-        nvs_erase_key(h, NVS_KEY_TYPE);
-        nvs_commit(h);
+        esp_err_t err = nvs_erase_key(h, NVS_KEY_BDA);
+        if (err == ESP_OK || err == ESP_ERR_NVS_NOT_FOUND) {
+            err = nvs_erase_key(h, NVS_KEY_TYPE);
+        }
+        if (err == ESP_OK || err == ESP_ERR_NVS_NOT_FOUND) {
+            err = nvs_commit(h);
+        }
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "nvs erase failed (%s); pairing may return after reboot",
+                     esp_err_to_name(err));
+        }
         nvs_close(h);
+    } else {
+        ESP_LOGW(TAG, "nvs open failed; pairing may return after reboot");
     }
     s_have_bound = false;
 }
@@ -239,7 +339,13 @@ static void scan_cb(const ble_scan_report_t *r, void *ctx)
 
     /* Scanning is only a Pair operation.  Accept the first device that either
      * is the existing pairing or advertises the button service; the old
-     * pairing stays valid until button_task finishes the association. */
+     * pairing stays valid until button_task finishes the association.
+     *
+     * NOTE for testing multiple buttons: the currently paired address is
+     * accepted here before the service UUID is checked.  Since the old button
+     * advertises periodically, pressing Re-pair can immediately select the
+     * old button instead of the new one.  Unpair (forget) first when switching
+     * between buttons. */
     if (!s_learning) {
         return;
     }
@@ -250,9 +356,9 @@ static void scan_cb(const ble_scan_report_t *r, void *ctx)
     int64_t now = esp_timer_get_time();
     char astr[18];
     addr_to_str(r->bda, astr);
-    s_last_seen_us = now;
 
     portENTER_CRITICAL(&s_mux);
+    s_last_seen_us = now;
     if (!s_found_flag) {
         memcpy(s_found.bda, r->bda, 6);
         s_found.addr_type = r->addr_type;
@@ -523,6 +629,7 @@ static void gattc_cb(esp_gattc_cb_event_t event, esp_gatt_if_t gattc_if,
     }
     gattc_msg_t m;
     memset(&m, 0, sizeof(m));
+    m.kind = BUTTON_MSG_GATTC;
     m.event = event;
     m.gattc_if = gattc_if;
     if (p != NULL) {
@@ -568,6 +675,43 @@ static void connect_to(const found_dev_t *f)
     }
 }
 
+/* Applied by button_task, never by the HTTP task. */
+static void apply_command(uint8_t kind)
+{
+    if (s_scanning) {
+        ble_scan_stop();
+        s_scanning = false;
+    }
+    if (kind == BUTTON_MSG_LEARN) {
+        /* Keep an existing pairing until a new button is actually found. */
+        s_learning = true;
+        s_learn_deadline_us = esp_timer_get_time() + PAIR_TIMEOUT_US;
+        s_last_trigger_us = 0;
+        s_press_count = 0;
+        s_connect_fails = 0;
+        portENTER_CRITICAL(&s_mux);
+        s_found_flag = false;
+        s_last_seen_us = 0;
+        portEXIT_CRITICAL(&s_mux);
+        s_disconnect_req = true;
+    } else if (kind == BUTTON_MSG_CANCEL) {
+        s_learning = false;
+        s_learn_deadline_us = 0;
+        portENTER_CRITICAL(&s_mux);
+        s_found_flag = false;
+        portEXIT_CRITICAL(&s_mux);
+        s_disconnect_req = true;
+    } else if (kind == BUTTON_MSG_FORGET) {
+        s_learning = false;
+        s_learn_deadline_us = 0;
+        portENTER_CRITICAL(&s_mux);
+        s_found_flag = false;
+        portEXIT_CRITICAL(&s_mux);
+        clear_bound();
+        s_disconnect_req = true;
+    }
+}
+
 static void button_task(void *arg)
 {
     (void)arg;
@@ -596,6 +740,7 @@ static void button_task(void *arg)
     }
 
     while (!s_stop_req) {
+        publish_status();
         if (s_disconnect_req) {
             s_disconnect_req = false;
             disconnect_now();
@@ -603,7 +748,15 @@ static void button_task(void *arg)
 
         gattc_msg_t m;
         if (xQueueReceive(s_gattc_queue, &m, pdMS_TO_TICKS(100)) == pdTRUE) {
-            handle_gattc_event(&m);
+            if (m.kind == BUTTON_MSG_GATTC) {
+                handle_gattc_event(&m);
+            } else {
+                apply_command(m.kind);
+                publish_status();
+                if (s_cmd_done != NULL) {
+                    xSemaphoreGive(s_cmd_done);
+                }
+            }
             continue;
         }
         if (s_stop_req) {
@@ -647,7 +800,14 @@ static void button_task(void *arg)
                     s_scanning = false;
                     char astr[18];
                     addr_to_str(f.bda, astr);
-                    save_bound(f.bda, f.addr_type);
+                    if (!save_bound(f.bda, f.addr_type)) {
+                        /* Do not advertise a pairing that will disappear on
+                         * reboot.  The previous pairing, if any, is intact. */
+                        s_learning = false;
+                        s_learn_deadline_us = 0;
+                        publish_status();
+                        continue;
+                    }
                     s_pair_seq++;
                     s_learning = false;
                     s_learn_deadline_us = 0;
@@ -699,6 +859,7 @@ done:
     s_learning = false;
     s_learn_deadline_us = 0;
     s_started = false;
+    publish_status();
     if (s_stopped != NULL) {
         xSemaphoreGive(s_stopped);
     }
@@ -745,7 +906,12 @@ bool ble_button_init(void)
     }
     s_gattc_queue = xQueueCreate(GATTC_QUEUE_DEPTH, sizeof(gattc_msg_t));
     s_stopped = xSemaphoreCreateBinary();
-    if (s_gattc_queue == NULL || s_stopped == NULL) {
+    s_cmd_done = xSemaphoreCreateBinary();
+    if (s_cmd_lock == NULL) {
+        s_cmd_lock = xSemaphoreCreateMutex();
+    }
+    if (s_gattc_queue == NULL || s_stopped == NULL ||
+        s_cmd_done == NULL || s_cmd_lock == NULL) {
         ESP_LOGE(TAG, "queue/semaphore create failed");
         if (s_gattc_queue != NULL) {
             vQueueDelete(s_gattc_queue);
@@ -754,6 +920,14 @@ bool ble_button_init(void)
         if (s_stopped != NULL) {
             vSemaphoreDelete(s_stopped);
             s_stopped = NULL;
+        }
+        if (s_cmd_done != NULL) {
+            vSemaphoreDelete(s_cmd_done);
+            s_cmd_done = NULL;
+        }
+        if (s_cmd_lock != NULL) {
+            vSemaphoreDelete(s_cmd_lock);
+            s_cmd_lock = NULL;
         }
         return false;
     }
@@ -767,27 +941,72 @@ bool ble_button_init(void)
         ESP_LOGE(TAG, "task create failed");
         vQueueDelete(s_gattc_queue);
         vSemaphoreDelete(s_stopped);
+        if (s_cmd_done != NULL) {
+            vSemaphoreDelete(s_cmd_done);
+        }
+        if (s_cmd_lock != NULL) {
+            vSemaphoreDelete(s_cmd_lock);
+        }
         s_gattc_queue = NULL;
         s_stopped = NULL;
+        s_cmd_done = NULL;
+        s_cmd_lock = NULL;
         return false;
     }
     s_started = true;
+    publish_status();
     ESP_LOGI(TAG, "listener started; service UUID 0xFFE0/0xFFE3");
     return true;
 }
 
+static bool post_command(uint8_t kind)
+{
+    if (s_cmd_lock == NULL || s_cmd_done == NULL) {
+        return false;
+    }
+    if (xSemaphoreTake(s_cmd_lock, pdMS_TO_TICKS(2000)) != pdTRUE) {
+        return false;
+    }
+    bool ok = false;
+    if (s_started && !s_stop_req && s_gattc_queue != NULL) {
+        xSemaphoreTake(s_cmd_done, 0);
+        gattc_msg_t m;
+        memset(&m, 0, sizeof(m));
+        m.kind = kind;
+        if (xQueueSend(s_gattc_queue, &m, pdMS_TO_TICKS(100)) == pdTRUE) {
+            /* Wait for button_task to apply it so the HTTP response reflects
+             * the new state and two actions cannot overtake each other. */
+            ok = xSemaphoreTake(s_cmd_done, pdMS_TO_TICKS(2000)) == pdTRUE;
+        }
+    }
+    xSemaphoreGive(s_cmd_lock);
+    return ok;
+}
+
 void ble_button_stop(void)
 {
-    if (!s_started || s_task == NULL) {
-        if (!s_started && s_task == NULL) {
-            if (s_gattc_queue != NULL) {
-                vQueueDelete(s_gattc_queue);
-                s_gattc_queue = NULL;
-            }
-            if (s_stopped != NULL) {
-                vSemaphoreDelete(s_stopped);
-                s_stopped = NULL;
-            }
+    if (s_cmd_lock != NULL) {
+        if (xSemaphoreTake(s_cmd_lock, pdMS_TO_TICKS(2000)) != pdTRUE) {
+            ESP_LOGW(TAG, "could not serialize button stop with commands");
+        }
+    }
+    if (s_task == NULL) {
+        if (s_gattc_queue != NULL) {
+            vQueueDelete(s_gattc_queue);
+            s_gattc_queue = NULL;
+        }
+        if (s_stopped != NULL) {
+            vSemaphoreDelete(s_stopped);
+            s_stopped = NULL;
+        }
+        if (s_cmd_done != NULL) {
+            vSemaphoreDelete(s_cmd_done);
+            s_cmd_done = NULL;
+        }
+        s_started = false;
+        publish_status();
+        if (s_cmd_lock != NULL) {
+            xSemaphoreGive(s_cmd_lock);
         }
         return;
     }
@@ -813,90 +1032,88 @@ void ble_button_stop(void)
             vSemaphoreDelete(s_stopped);
             s_stopped = NULL;
         }
+        if (s_cmd_done != NULL) {
+            vSemaphoreDelete(s_cmd_done);
+            s_cmd_done = NULL;
+        }
+    }
+    publish_status();
+    if (s_cmd_lock != NULL) {
+        xSemaphoreGive(s_cmd_lock);
     }
 }
 
-void ble_button_learn(void)
+bool ble_button_learn(void)
 {
-    /* Keep an existing pairing until a new button is actually found. */
-    s_learning = true;
-    s_learn_deadline_us = esp_timer_get_time() + PAIR_TIMEOUT_US;
-    s_last_trigger_us = 0;
-    s_last_seen_us = 0;
-    s_press_count = 0;
-    s_connect_fails = 0;
-    s_found_flag = false;
-    s_disconnect_req = true;
+    return post_command(BUTTON_MSG_LEARN);
 }
 
-void ble_button_cancel_learn(void)
+bool ble_button_cancel_learn(void)
 {
-    s_learning = false;
-    s_learn_deadline_us = 0;
-    s_found_flag = false;
-    s_disconnect_req = true;
+    return post_command(BUTTON_MSG_CANCEL);
 }
 
-void ble_button_forget(void)
+bool ble_button_forget(void)
 {
-    clear_bound();
-    s_learning = false;
-    s_learn_deadline_us = 0;
-    s_found_flag = false;
-    s_disconnect_req = true;
+    return post_command(BUTTON_MSG_FORGET);
 }
 
 char *ble_button_status_json(void)
 {
+    ble_button_status_snapshot_t st;
+    portENTER_CRITICAL(&s_status_mux);
+    st = s_status;
+    portEXIT_CRITICAL(&s_status_mux);
+
     cJSON *root = cJSON_CreateObject();
     if (root == NULL) {
         return NULL;
     }
 
     char bound[18] = "";
-    if (s_have_bound) {
-        addr_to_str(s_bound_bda, bound);
+    if (st.paired) {
+        addr_to_str(st.bound_bda, bound);
     }
 
-    cJSON_AddBoolToObject(root, "started", s_started);
+    cJSON_AddBoolToObject(root, "started", st.started);
     cJSON_AddBoolToObject(root, "enabled",
                          config_server_get_ble_config() == 1 &&
                          config_server_get_ble_peripherals() == 1);
-    cJSON_AddBoolToObject(root, "learning", s_learning);
-    cJSON_AddBoolToObject(root, "scanning", s_scanning);
-    cJSON_AddBoolToObject(root, "registered", s_registered);
-    cJSON_AddBoolToObject(root, "connecting", s_connecting);
-    cJSON_AddBoolToObject(root, "connected", s_connected);
-    cJSON_AddBoolToObject(root, "subscribed", s_subscribed);
-    cJSON_AddNumberToObject(root, "conn_id", s_conn_id);
+    cJSON_AddBoolToObject(root, "learning", st.learning);
+    cJSON_AddBoolToObject(root, "scanning", st.scanning);
+    cJSON_AddBoolToObject(root, "registered", st.registered);
+    cJSON_AddBoolToObject(root, "connecting", st.connecting);
+    cJSON_AddBoolToObject(root, "connected", st.connected);
+    cJSON_AddBoolToObject(root, "subscribed", st.subscribed);
+    cJSON_AddNumberToObject(root, "conn_id", st.conn_id);
     cJSON_AddStringToObject(root, "service_uuid", "0000ffe0-0000-1000-8000-00805f9b34fb");
     cJSON_AddStringToObject(root, "service_uuid_alt", "0000ffe3-0000-1000-8000-00805f9b34fb");
     cJSON_AddStringToObject(root, "bound_addr", bound);
-    cJSON_AddBoolToObject(root, "paired", s_have_bound);
-    cJSON_AddNumberToObject(root, "pair_seq", s_pair_seq);
-    cJSON_AddNumberToObject(root, "notify_chars", s_notify_count);
+    cJSON_AddBoolToObject(root, "paired", st.paired);
+    cJSON_AddNumberToObject(root, "pair_seq", st.pair_seq);
+    cJSON_AddNumberToObject(root, "notify_chars", st.notify_chars);
     cJSON_AddStringToObject(root, "trigger", "notification");
-    cJSON_AddNumberToObject(root, "press_count", s_press_count);
-    cJSON_AddNumberToObject(root, "connect_fails", s_connect_fails);
-    if (s_last_trigger_us != 0) {
+    cJSON_AddNumberToObject(root, "press_count", st.press_count);
+    cJSON_AddNumberToObject(root, "connect_fails", st.connect_fails);
+    if (st.last_trigger_us != 0) {
         cJSON_AddNumberToObject(root, "last_press_age_ms",
-                                (double)(esp_timer_get_time() - s_last_trigger_us) / 1000.0);
+                                (double)(esp_timer_get_time() - st.last_trigger_us) / 1000.0);
     }
-    if (s_last_seen_us != 0) {
+    if (st.last_seen_us != 0) {
         cJSON_AddNumberToObject(root, "last_seen_age_ms",
-                                (double)(esp_timer_get_time() - s_last_seen_us) / 1000.0);
+                                (double)(esp_timer_get_time() - st.last_seen_us) / 1000.0);
     }
 
     char hex[20 * 2 + 1] = "";
     size_t pos = 0;
-    for (uint16_t i = 0; i < s_last_len && pos + 2 < sizeof(hex); i++) {
-        pos += (size_t)snprintf(hex + pos, sizeof(hex) - pos, "%02x", s_last_value[i]);
+    for (uint16_t i = 0; i < st.last_len && pos + 2 < sizeof(hex); i++) {
+        pos += (size_t)snprintf(hex + pos, sizeof(hex) - pos, "%02x", st.last_value[i]);
     }
-    cJSON_AddStringToObject(root, "last_addr", s_last_addr);
+    cJSON_AddStringToObject(root, "last_addr", st.last_addr);
     cJSON_AddStringToObject(root, "last_value", hex);
-    if (s_last_notify_us != 0) {
+    if (st.last_notify_us != 0) {
         cJSON_AddNumberToObject(root, "last_notify_age_ms",
-                                (double)(esp_timer_get_time() - s_last_notify_us) / 1000.0);
+                                (double)(esp_timer_get_time() - st.last_notify_us) / 1000.0);
     }
 
     char *out = cJSON_PrintUnformatted(root);
