@@ -412,6 +412,11 @@ bool ble_scan_stack_ready(void)
     return s_stack_ready;
 }
 
+void ble_scan_stack_down(void)
+{
+    s_stack_ready = false;
+}
+
 bool ble_scan_ensure_stack(void)
 {
     return stack_ensure();

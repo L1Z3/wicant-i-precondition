@@ -11,14 +11,15 @@
  * connects as a GATT client, subscribes, and toggles preconditioning on each
  * debounced 0x01 notification.
  *
- * Pairing is explicit: outside a Pair request the listener only targets the
- * stored address.  The address is stored in NVS; Unpair is the only automatic
- * reset.  A Pair attempt keeps the old address if it times out.
+ * Scanning is only used to find a new button during Pair.  On boot, a stored
+ * pairing connects directly to the saved address; there is no background GAP
+ * scan.  The address is stored in NVS and survives reboots.  A Pair attempt
+ * keeps the old address if it times out.
  */
 bool ble_button_init(void);
 
-void ble_button_set_paused(bool paused);
-bool ble_button_paused(void);
+/* Stop the task and its connection before the Bluetooth stack is torn down. */
+void ble_button_stop(void);
 
 /* Start a Pair window: bind the next 0xFFE0/0xFFE3 device, keeping the old
  * address until a new one is found. */

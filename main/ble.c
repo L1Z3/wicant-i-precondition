@@ -52,6 +52,7 @@
 #include "dev_status.h"
 #include "hw_config.h"
 #include "ble_ota.h"
+#include "ble_scan.h"
 
 /* Attributes State Machine */
 enum
@@ -954,6 +955,7 @@ void ble_disable(void)
 	esp_bluedroid_deinit();
 	esp_bt_controller_disable();
 	esp_bt_controller_deinit();
+	ble_scan_stack_down();
 }
 void ble_enable(void)
 {

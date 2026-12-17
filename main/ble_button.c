@@ -8,6 +8,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
+#include "freertos/queue.h"
 
 #include "esp_bt.h"
 #include "esp_bt_main.h"
@@ -34,9 +35,10 @@
 #define MAX_NOTIFY_CHARS 8
 #define NOTIFY_DEBOUNCE_US (1500 * 1000)
 #define NOTIFY_SETTLE_US (2500 * 1000)
-#define CONNECT_TIMEOUT_US (20 * 1000 * 1000)
 #define PAIR_TIMEOUT_US (30 * 1000 * 1000)
 #define RECONNECT_DELAY_MS 3000
+#define GATTC_QUEUE_DEPTH 32
+#define NOTIFY_DATA_MAX 20
 /* The iTAG advertises continuously even when untouched, and the advertisement
  * is byte-identical for idle and pressed.  A press is only visible as a GATT
  * notification on 0xFFE1 (value 0x01).  Keep a connection open and trigger on
@@ -57,9 +59,21 @@ typedef struct {
     bool indicate;
 } notify_char_t;
 
+/* GATTC callbacks run in the Bluetooth task.  Copy each event into this
+ * message and let button_task apply it; no state is changed in the callback. */
+typedef struct {
+    esp_gattc_cb_event_t event;
+    esp_gatt_if_t gattc_if;
+    esp_ble_gattc_cb_param_t param;
+    uint8_t notify_data[NOTIFY_DATA_MAX];
+    uint16_t notify_len;
+} gattc_msg_t;
+
 static TaskHandle_t s_task;
+static SemaphoreHandle_t s_stopped;
+static QueueHandle_t s_gattc_queue;
 static bool s_started;
-static bool s_paused;
+static volatile bool s_stop_req;
 static volatile bool s_disconnect_req;
 static bool s_learning;
 static bool s_registered;
@@ -68,10 +82,12 @@ static bool s_connecting;
 static volatile bool s_closing;
 static volatile bool s_cancel_open;
 static bool s_subscribed;
+static bool s_scanning;
 static uint16_t s_gattc_if;
 static uint16_t s_conn_id;
-static int64_t s_connect_us;
 static int64_t s_learn_deadline_us;
+static int64_t s_scan_started_us;
+static int64_t s_last_connect_attempt_us;
 
 static found_dev_t s_found;
 static volatile bool s_found_flag;
@@ -79,7 +95,7 @@ static volatile bool s_found_flag;
 static uint8_t s_bound_bda[6];
 static uint8_t s_bound_type;
 static bool s_have_bound;
-static uint8_t s_connect_fails;
+static uint32_t s_connect_fails;
 
 static uint16_t s_svc_start;
 static uint16_t s_svc_end;
@@ -216,15 +232,13 @@ static void scan_cb(const ble_scan_report_t *r, void *ctx)
     bool addr_match = s_have_bound && memcmp(r->bda, s_bound_bda, 6) == 0;
     bool uuid_match = uuid_text_has_button_service(r->uuid);
 
-    /* Outside Pair, only the stored button is a target: a nearby button that
-     * advertises the same service must not win.  While Pair is running, accept
-     * the first device that advertises the button service (the old pairing is
-     * kept until a new device is actually found). */
-    if (s_learning) {
-        if (!uuid_match && !addr_match) {
-            return;
-        }
-    } else if (!s_have_bound || !addr_match) {
+    /* Scanning is only a Pair operation.  Accept the first device that either
+     * is the existing pairing or advertises the button service; the old
+     * pairing stays valid until button_task finishes the association. */
+    if (!s_learning) {
+        return;
+    }
+    if (!uuid_match && !addr_match) {
         return;
     }
 
@@ -234,29 +248,18 @@ static void scan_cb(const ble_scan_report_t *r, void *ctx)
     s_last_seen_us = now;
 
     portENTER_CRITICAL(&s_mux);
-    memcpy(s_found.bda, r->bda, 6);
-    s_found.addr_type = r->addr_type;
-    strlcpy(s_found.name, r->name, sizeof(s_found.name));
-    strlcpy(s_found.uuid, r->uuid, sizeof(s_found.uuid));
+    if (!s_found_flag) {
+        memcpy(s_found.bda, r->bda, 6);
+        s_found.addr_type = r->addr_type;
+        strlcpy(s_found.name, r->name, sizeof(s_found.name));
+        strlcpy(s_found.uuid, r->uuid, sizeof(s_found.uuid));
+        /* Set the discovery flag only after this report has been accepted as
+         * the device being paired. */
+        s_found_flag = true;
+    }
     portEXIT_CRITICAL(&s_mux);
 
     ESP_LOGI(TAG, "ad %s type %u rssi %d uuid '%s'", astr, r->addr_type, r->rssi, r->uuid);
-
-    /* The press that wakes the button is consumed by association.  Pair only
-     * runs after the user pressed Pair, never because an advertisement was
-     * seen.  After the connection is up, every 0xFFE1 notification is a real
-     * press. */
-    if (s_learning) {
-        save_bound(r->bda, r->addr_type);
-        s_learning = false;
-        s_learn_deadline_us = 0;
-        ESP_LOGI(TAG, "associated %s (addr_type %u, rssi %d)",
-                 astr, r->addr_type, r->rssi);
-    }
-
-    /* Set the discovery flag only after this report has been accepted as the
-     * bound button (or the device being paired). */
-    s_found_flag = true;
 }
 
 static void disconnect_now(void)
@@ -357,29 +360,26 @@ static void discover_chars(void)
     }
 }
 
-static void handle_notify(esp_ble_gattc_cb_param_t *p)
+static void handle_notify(const gattc_msg_t *m)
 {
-    if (!s_subscribed) {
+    if (!s_subscribed || m->notify_len == 0) {
         return;
     }
     int64_t now = esp_timer_get_time();
     if (s_subscribed_us != 0 && now - s_subscribed_us < NOTIFY_SETTLE_US) {
         return; /* initial value pushed right after CCCD write */
     }
-    if (p->notify.value_len == 0) {
-        return;
-    }
     if (now - s_last_notify_us < NOTIFY_DEBOUNCE_US) {
         return;
     }
 
-    uint8_t value = p->notify.value[0];
+    uint8_t value = m->notify_data[0];
     s_last_notify_us = now;
-    s_last_len = p->notify.value_len > sizeof(s_last_value)
+    s_last_len = m->notify_len > sizeof(s_last_value)
                      ? sizeof(s_last_value)
-                     : p->notify.value_len;
-    memcpy(s_last_value, p->notify.value, s_last_len);
-    addr_to_str(p->notify.remote_bda, s_last_addr);
+                     : m->notify_len;
+    memcpy(s_last_value, m->notify_data, s_last_len);
+    addr_to_str(m->param.notify.remote_bda, s_last_addr);
 
     if (value != 0x01) {
         ESP_LOGI(TAG, "notification 0x%02x ignored (not a press)", value);
@@ -389,29 +389,28 @@ static void handle_notify(esp_ble_gattc_cb_param_t *p)
     s_last_trigger_us = now;
     s_press_count++;
     ESP_LOGI(TAG, "button press from %s (handle 0x%04x, count %u)",
-             s_last_addr, p->notify.handle, (unsigned)s_press_count);
+             s_last_addr, m->param.notify.handle, (unsigned)s_press_count);
     precondition_toggle_request();
 }
 
-static void gattc_cb(esp_gattc_cb_event_t event, esp_gatt_if_t gattc_if,
-                     esp_ble_gattc_cb_param_t *p)
+static void handle_gattc_event(const gattc_msg_t *m)
 {
-    switch (event) {
+    switch (m->event) {
     case ESP_GATTC_REG_EVT:
-        if (p->reg.status == ESP_GATT_OK) {
-            s_gattc_if = gattc_if;
+        if (m->param.reg.status == ESP_GATT_OK) {
+            s_gattc_if = m->gattc_if;
             s_registered = true;
-            ESP_LOGI(TAG, "GATTC registered, interface %u", gattc_if);
+            ESP_LOGI(TAG, "GATTC registered, interface %u", m->gattc_if);
         } else {
-            ESP_LOGE(TAG, "GATTC registration failed: %d", p->reg.status);
+            ESP_LOGE(TAG, "GATTC registration failed: %d", m->param.reg.status);
         }
         break;
 
     case ESP_GATTC_OPEN_EVT:
         s_connecting = false;
         s_closing = false;
-        if (p->open.status == ESP_GATT_OK) {
-            s_conn_id = p->open.conn_id;
+        if (m->param.open.status == ESP_GATT_OK) {
+            s_conn_id = m->param.open.conn_id;
             s_connected = true;
             s_connect_fails = 0;
             if (s_cancel_open) {
@@ -423,19 +422,20 @@ static void gattc_cb(esp_gattc_cb_event_t event, esp_gatt_if_t gattc_if,
             s_svc_found = false;
             s_notify_count = 0;
             ESP_LOGI(TAG, "connected, conn_id %u", s_conn_id);
-            esp_ble_gattc_search_service(gattc_if, s_conn_id, NULL);
+            esp_ble_gattc_search_service(m->gattc_if, s_conn_id, NULL);
         } else {
             s_connected = false;
             s_cancel_open = false;
             s_connect_fails++;
-            ESP_LOGW(TAG, "connect failed: %d (attempt %u)", p->open.status, s_connect_fails);
+            ESP_LOGW(TAG, "connect failed: %d (attempt %u)", m->param.open.status,
+                     s_connect_fails);
         }
         break;
 
     case ESP_GATTC_SEARCH_RES_EVT:
-        if (uuid_is_button_service(&p->search_res.srvc_id.uuid)) {
-            s_svc_start = p->search_res.start_handle;
-            s_svc_end = p->search_res.end_handle;
+        if (uuid_is_button_service(&m->param.search_res.srvc_id.uuid)) {
+            s_svc_start = m->param.search_res.start_handle;
+            s_svc_end = m->param.search_res.end_handle;
             s_svc_found = true;
             ESP_LOGI(TAG, "button service handles 0x%04x-0x%04x",
                      s_svc_start, s_svc_end);
@@ -443,42 +443,53 @@ static void gattc_cb(esp_gattc_cb_event_t event, esp_gatt_if_t gattc_if,
         break;
 
     case ESP_GATTC_SEARCH_CMPL_EVT:
-        if (p->search_cmpl.status == ESP_GATT_OK && s_svc_found) {
+        if (m->param.search_cmpl.status == ESP_GATT_OK && s_svc_found) {
             discover_chars();
         } else {
             ESP_LOGW(TAG, "service discovery incomplete (status %d, found %d)",
-                     p->search_cmpl.status, s_svc_found);
+                     m->param.search_cmpl.status, s_svc_found);
             disconnect_now();
         }
         break;
 
     case ESP_GATTC_REG_FOR_NOTIFY_EVT:
-        if (p->reg_for_notify.status == ESP_GATT_OK) {
-            enable_cccd(p->reg_for_notify.handle);
+        if (m->param.reg_for_notify.status == ESP_GATT_OK) {
+            enable_cccd(m->param.reg_for_notify.handle);
         } else {
-            ESP_LOGW(TAG, "register_for_notify failed: %d", p->reg_for_notify.status);
+            ESP_LOGW(TAG, "register_for_notify failed: %d",
+                     m->param.reg_for_notify.status);
         }
         break;
 
     case ESP_GATTC_WRITE_DESCR_EVT:
-        if (p->write.status == ESP_GATT_OK) {
+        if (m->param.write.status == ESP_GATT_OK) {
             s_subscribed = true;
             s_subscribed_us = esp_timer_get_time();
             ESP_LOGI(TAG, "notifications enabled");
         } else {
-            ESP_LOGW(TAG, "CCCD write status %d", p->write.status);
+            ESP_LOGW(TAG, "CCCD write status %d", m->param.write.status);
         }
         break;
 
     case ESP_GATTC_NOTIFY_EVT:
-        handle_notify(p);
+        handle_notify(m);
         break;
 
     case ESP_GATTC_CLOSE_EVT:
+        ESP_LOGW(TAG, "connection closed (reason %d, conn_id %u)",
+                 (int)m->param.close.reason, m->param.close.conn_id);
+        s_connected = false;
+        s_connecting = false;
+        s_closing = false;
+        s_subscribed = false;
+        s_svc_found = false;
+        s_notify_count = 0;
+        s_subscribed_us = 0;
+        break;
+
     case ESP_GATTC_DISCONNECT_EVT:
-        if (s_connected || s_connecting || s_closing) {
-            ESP_LOGW(TAG, "disconnected");
-        }
+        ESP_LOGW(TAG, "disconnected (reason %d, conn_id %u)",
+                 (int)m->param.disconnect.reason, m->param.disconnect.conn_id);
         s_connected = false;
         s_connecting = false;
         s_closing = false;
@@ -493,34 +504,59 @@ static void gattc_cb(esp_gattc_cb_event_t event, esp_gatt_if_t gattc_if,
     }
 }
 
-static void connect_found(void)
+/* The callback only copies the event and wakes button_task.  In particular the
+ * notification value is copied because p->notify.value points at a Bluedroid
+ * buffer that is not valid after the callback returns. */
+static void gattc_cb(esp_gattc_cb_event_t event, esp_gatt_if_t gattc_if,
+                     esp_ble_gattc_cb_param_t *p)
 {
-    found_dev_t f;
-    portENTER_CRITICAL(&s_mux);
-    f = s_found;
-    portEXIT_CRITICAL(&s_mux);
-
-    char astr[18];
-    addr_to_str(f.bda, astr);
-    ESP_LOGI(TAG, "connecting %s (addr_type %u, name '%s')", astr, f.addr_type, f.name);
-
-    if (s_learning || !s_have_bound || memcmp(s_bound_bda, f.bda, 6) != 0) {
-        save_bound(f.bda, f.addr_type);
+    if (s_gattc_queue == NULL) {
+        return;
     }
-    s_learning = false;
-    s_learn_deadline_us = 0;
+    gattc_msg_t m;
+    memset(&m, 0, sizeof(m));
+    m.event = event;
+    m.gattc_if = gattc_if;
+    if (p != NULL) {
+        m.param = *p;
+        if (event == ESP_GATTC_NOTIFY_EVT) {
+            uint16_t len = p->notify.value_len;
+            if (p->notify.value != NULL && len > 0) {
+                if (len > sizeof(m.notify_data)) {
+                    len = sizeof(m.notify_data);
+                }
+                memcpy(m.notify_data, p->notify.value, len);
+                m.notify_len = len;
+            }
+            /* Be explicit: this pointer is not valid in the task context. */
+            m.param.notify.value = NULL;
+        }
+    }
+    if (xQueueSend(s_gattc_queue, &m, 0) != pdTRUE) {
+        ESP_LOGW(TAG, "GATTC event queue full; dropped event %d", (int)event);
+    }
+}
+
+static void connect_to(const found_dev_t *f)
+{
+    char astr[18];
+    addr_to_str(f->bda, astr);
+    ESP_LOGI(TAG, "connecting %s (addr_type %u, name '%s')", astr, f->addr_type, f->name);
 
     s_cancel_open = false;
     s_connecting = true;
-    s_connect_us = esp_timer_get_time();
-    esp_err_t ret = esp_ble_gattc_open(s_gattc_if, f.bda,
-                                       (esp_ble_addr_type_t)f.addr_type, true);
+    s_closing = false;
+    s_last_connect_attempt_us = esp_timer_get_time();
+
+    uint8_t bda[6];
+    memcpy(bda, f->bda, sizeof(bda));
+    esp_err_t ret = esp_ble_gattc_open(s_gattc_if, bda,
+                                       (esp_ble_addr_type_t)f->addr_type, true);
     if (ret != ESP_OK) {
         s_connecting = false;
         s_cancel_open = false;
         s_connect_fails++;
         ESP_LOGW(TAG, "open failed: %s (attempt %u)", esp_err_to_name(ret), s_connect_fails);
-        vTaskDelay(pdMS_TO_TICKS(RECONNECT_DELAY_MS));
     }
 }
 
@@ -528,12 +564,18 @@ static void button_task(void *arg)
 {
     (void)arg;
     bool logged_disabled = false;
-    while (!ble_scan_ensure_stack()) {
+    while (!s_stop_req) {
+        if (ble_scan_ensure_stack()) {
+            break;
+        }
         if (!logged_disabled) {
             ESP_LOGW(TAG, "BLE stack unavailable (ble_peripherals=enable?); listener idle");
             logged_disabled = true;
         }
-        vTaskDelay(pdMS_TO_TICKS(5000));
+        vTaskDelay(pdMS_TO_TICKS(500));
+    }
+    if (s_stop_req) {
+        goto done;
     }
 
     esp_err_t ret = esp_ble_gattc_register_callback(gattc_cb);
@@ -545,67 +587,114 @@ static void button_task(void *arg)
         ESP_LOGE(TAG, "GATTC app registration failed: %s", esp_err_to_name(ret));
     }
 
-    while (1) {
+    while (!s_stop_req) {
         if (s_disconnect_req) {
             s_disconnect_req = false;
             disconnect_now();
         }
-        if (s_paused) {
-            if (s_connected || s_connecting) {
-                disconnect_now();
-            }
-            vTaskDelay(pdMS_TO_TICKS(500));
+
+        gattc_msg_t m;
+        if (xQueueReceive(s_gattc_queue, &m, pdMS_TO_TICKS(100)) == pdTRUE) {
+            handle_gattc_event(&m);
             continue;
+        }
+        if (s_stop_req) {
+            break;
         }
         if (!s_registered) {
-            vTaskDelay(pdMS_TO_TICKS(200));
-            continue;
-        }
-        if (s_connected) {
-            vTaskDelay(pdMS_TO_TICKS(500));
-            continue;
-        }
-        if (!s_have_bound && !s_learning) {
-            vTaskDelay(pdMS_TO_TICKS(500));
-            continue;
-        }
-        if (s_learning && s_learn_deadline_us != 0 &&
-            esp_timer_get_time() > s_learn_deadline_us) {
-            ESP_LOGW(TAG, "pairing window expired");
-            s_learning = false;
-            s_learn_deadline_us = 0;
-            s_paused = !s_have_bound;
-            vTaskDelay(pdMS_TO_TICKS(500));
-            continue;
-        }
-        if (s_connecting) {
-            if (esp_timer_get_time() - s_connect_us > CONNECT_TIMEOUT_US) {
-                ESP_LOGW(TAG, "connect timeout (attempt %u)", s_connect_fails + 1);
-                s_connect_fails++;
-                s_connecting = false;
-                s_cancel_open = true;
-            }
             vTaskDelay(pdMS_TO_TICKS(100));
             continue;
         }
 
-        s_found_flag = false;
-        if (!ble_scan_start(SCAN_SECONDS, scan_cb, NULL)) {
-            vTaskDelay(pdMS_TO_TICKS(1000));
+        int64_t now = esp_timer_get_time();
+        if (s_learning) {
+            if (s_connected || s_connecting) {
+                vTaskDelay(pdMS_TO_TICKS(100));
+                continue;
+            }
+            if (s_learn_deadline_us != 0 && now > s_learn_deadline_us) {
+                if (s_scanning) {
+                    ble_scan_stop();
+                    s_scanning = false;
+                }
+                s_found_flag = false;
+                s_learning = false;
+                s_learn_deadline_us = 0;
+                ESP_LOGW(TAG, "pairing window expired");
+                continue;
+            }
+            if (s_scanning) {
+                bool found = false;
+                found_dev_t f;
+                portENTER_CRITICAL(&s_mux);
+                if (s_found_flag) {
+                    f = s_found;
+                    s_found_flag = false;
+                    found = true;
+                }
+                portEXIT_CRITICAL(&s_mux);
+
+                if (found) {
+                    ble_scan_stop();
+                    s_scanning = false;
+                    char astr[18];
+                    addr_to_str(f.bda, astr);
+                    save_bound(f.bda, f.addr_type);
+                    s_learning = false;
+                    s_learn_deadline_us = 0;
+                    ESP_LOGI(TAG, "associated %s (addr_type %u)", astr, f.addr_type);
+                    connect_to(&f);
+                } else if (now - s_scan_started_us >= (int64_t)SCAN_SECONDS * 1000000) {
+                    ble_scan_stop();
+                    s_scanning = false;
+                }
+                continue;
+            }
+
+            s_found_flag = false;
+            if (ble_scan_start(SCAN_SECONDS, scan_cb, NULL)) {
+                s_scanning = true;
+                s_scan_started_us = now;
+            } else {
+                vTaskDelay(pdMS_TO_TICKS(500));
+            }
             continue;
         }
 
-        vTaskDelay(pdMS_TO_TICKS(SCAN_SECONDS * 1000));
-        ble_scan_stop();
-        vTaskDelay(pdMS_TO_TICKS(300));
-
-        if (s_found_flag) {
-            connect_found();
-        } else {
-            s_connect_fails = 0;
+        if (s_scanning) {
+            ble_scan_stop();
+            s_scanning = false;
         }
-        vTaskDelay(pdMS_TO_TICKS(200));
+        if (s_connected || s_connecting) {
+            continue;
+        }
+        if (s_have_bound &&
+            (s_last_connect_attempt_us == 0 ||
+             now - s_last_connect_attempt_us >= (int64_t)RECONNECT_DELAY_MS * 1000)) {
+            found_dev_t f;
+            memset(&f, 0, sizeof(f));
+            memcpy(f.bda, s_bound_bda, sizeof(f.bda));
+            f.addr_type = s_bound_type;
+            connect_to(&f);
+        }
     }
+
+done:
+    if (s_scanning) {
+        ble_scan_stop();
+        s_scanning = false;
+    }
+    if (s_connected || s_connecting) {
+        disconnect_now();
+    }
+    s_learning = false;
+    s_learn_deadline_us = 0;
+    s_started = false;
+    s_task = NULL;
+    if (s_stopped != NULL) {
+        xSemaphoreGive(s_stopped);
+    }
+    vTaskDelete(NULL);
 }
 
 bool ble_button_init(void)
@@ -621,10 +710,31 @@ bool ble_button_init(void)
         ESP_LOGW(TAG, "ble_peripherals is disabled; BLE button listener disabled");
         return false;
     }
+    s_gattc_queue = xQueueCreate(GATTC_QUEUE_DEPTH, sizeof(gattc_msg_t));
+    s_stopped = xSemaphoreCreateBinary();
+    if (s_gattc_queue == NULL || s_stopped == NULL) {
+        ESP_LOGE(TAG, "queue/semaphore create failed");
+        if (s_gattc_queue != NULL) {
+            vQueueDelete(s_gattc_queue);
+            s_gattc_queue = NULL;
+        }
+        if (s_stopped != NULL) {
+            vSemaphoreDelete(s_stopped);
+            s_stopped = NULL;
+        }
+        return false;
+    }
+
     load_bound();
+    s_stop_req = false;
+    s_scanning = false;
     BaseType_t ok = xTaskCreate(button_task, "ble_button", 4096, NULL, 4, &s_task);
     if (ok != pdPASS) {
         ESP_LOGE(TAG, "task create failed");
+        vQueueDelete(s_gattc_queue);
+        vSemaphoreDelete(s_stopped);
+        s_gattc_queue = NULL;
+        s_stopped = NULL;
         return false;
     }
     s_started = true;
@@ -632,14 +742,20 @@ bool ble_button_init(void)
     return true;
 }
 
-void ble_button_set_paused(bool paused)
+void ble_button_stop(void)
 {
-    s_paused = paused;
-}
-
-bool ble_button_paused(void)
-{
-    return s_paused;
+    if (!s_started || s_task == NULL) {
+        return;
+    }
+    s_stop_req = true;
+    s_disconnect_req = true;
+    s_learning = false;
+    if (s_stopped != NULL) {
+        if (xSemaphoreTake(s_stopped, pdMS_TO_TICKS(10000)) != pdTRUE) {
+            ESP_LOGW(TAG, "button task did not stop");
+        }
+    }
+    s_started = false;
 }
 
 void ble_button_learn(void)
@@ -647,7 +763,6 @@ void ble_button_learn(void)
     /* Keep an existing pairing until a new button is actually found. */
     s_learning = true;
     s_learn_deadline_us = esp_timer_get_time() + PAIR_TIMEOUT_US;
-    s_paused = false;
     s_last_trigger_us = 0;
     s_last_seen_us = 0;
     s_press_count = 0;
@@ -660,7 +775,7 @@ void ble_button_cancel_learn(void)
 {
     s_learning = false;
     s_learn_deadline_us = 0;
-    s_paused = !s_have_bound;
+    s_found_flag = false;
     s_disconnect_req = true;
 }
 
@@ -669,7 +784,7 @@ void ble_button_forget(void)
     clear_bound();
     s_learning = false;
     s_learn_deadline_us = 0;
-    s_paused = true;
+    s_found_flag = false;
     s_disconnect_req = true;
 }
 
@@ -689,9 +804,10 @@ char *ble_button_status_json(void)
     cJSON_AddBoolToObject(root, "enabled",
                          config_server_get_ble_config() == 1 &&
                          config_server_get_ble_peripherals() == 1);
-    cJSON_AddBoolToObject(root, "paused", s_paused);
     cJSON_AddBoolToObject(root, "learning", s_learning);
+    cJSON_AddBoolToObject(root, "scanning", s_scanning);
     cJSON_AddBoolToObject(root, "registered", s_registered);
+    cJSON_AddBoolToObject(root, "connecting", s_connecting);
     cJSON_AddBoolToObject(root, "connected", s_connected);
     cJSON_AddBoolToObject(root, "subscribed", s_subscribed);
     cJSON_AddNumberToObject(root, "conn_id", s_conn_id);

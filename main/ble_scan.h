@@ -28,6 +28,9 @@ bool ble_scan_stack_ready(void);
 /* Bring up the controller + Bluedroid and the GAP scan callback once. */
 bool ble_scan_ensure_stack(void);
 
+/* Mark the stack down after ble_disable() tears it down (e.g. before sleep). */
+void ble_scan_stack_down(void);
+
 typedef struct {
     uint8_t bda[6];
     uint8_t addr_type;

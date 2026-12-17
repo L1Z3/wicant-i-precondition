@@ -3249,10 +3249,8 @@ function loadAutoTable(jsonData) {
 							conn = 'Connected';
 						} else if (obj.connected) {
 							conn = 'Connected, subscribing';
-						} else if (obj.paused) {
-							conn = 'Paused';
 						} else if (obj.learning) {
-							conn = 'Pairing';
+							conn = obj.scanning ? 'Pairing' : 'Searching for button';
 						} else {
 							conn = 'Searching';
 						}
@@ -3399,7 +3397,7 @@ function loadAutoTable(jsonData) {
 				return response.json();
 			})
 			.then(() => {
-				if (statusEl) statusEl.textContent = 'Unpaired. The listener is paused until you pair again.';
+				if (statusEl) statusEl.textContent = 'Unpaired. The listener is idle until you pair again.';
 				if (unpairBtn) unpairBtn.disabled = false;
 				refreshBleButtonStatus();
 			})

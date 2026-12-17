@@ -39,6 +39,7 @@
 #include "slcan.h"
 #include "can.h"
 #include "ble.h"
+#include "ble_button.h"
 #include "wifi_network.h"
 #include "esp_mac.h"
 #include "esp_ota_ops.h"
@@ -578,6 +579,7 @@ static void adc_task(void *pvParameters)
 					// down; waking is a restart, which locks it again
 					can_park();
 					wifi_network_deinit();
+					ble_button_stop();
 					ble_disable();
 				}
 				esp_sleep_enable_timer_wakeup(2*1000000);

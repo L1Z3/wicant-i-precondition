@@ -978,7 +978,7 @@ static esp_err_t ble_scan_handler(httpd_req_t *req)
     char val[128] = {0};
     char name[128] = {0};
     char uuid[128] = {0};
-    uint32_t ms = 15000;
+    uint32_t ms = 30000;
 
     if (httpd_req_get_url_query_str(req, qbuf, sizeof(qbuf)) == ESP_OK)
     {
@@ -1054,7 +1054,7 @@ static esp_err_t ble_button_action_handler(httpd_req_t *req)
         httpd_query_key_value(qbuf, "action", action, sizeof(action)) != ESP_OK)
     {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
-                            "action must be learn, cancel, forget, pause or resume");
+                            "action must be learn, cancel or forget");
         return ESP_FAIL;
     }
 
@@ -1070,18 +1070,10 @@ static esp_err_t ble_button_action_handler(httpd_req_t *req)
     {
         ble_button_forget();
     }
-    else if (strcmp(action, "pause") == 0)
-    {
-        ble_button_set_paused(true);
-    }
-    else if (strcmp(action, "resume") == 0)
-    {
-        ble_button_set_paused(false);
-    }
     else
     {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
-                            "action must be learn, cancel, forget, pause or resume");
+                            "action must be learn, cancel or forget");
         return ESP_FAIL;
     }
 
