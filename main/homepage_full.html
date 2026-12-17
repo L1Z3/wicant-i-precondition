@@ -3190,6 +3190,7 @@ function loadAutoTable(jsonData) {
 	let blePairTimer = null;
 	let blePairSeconds = 0;
 	let blePairingStarted = false;
+	let blePairStartSeq = 0;
 	let blePeripheralsEnabled = false;
 
 	function updateBleButtonVisibility() {
@@ -3304,7 +3305,15 @@ function loadAutoTable(jsonData) {
 		startBtn.disabled = true;
 		statusEl.textContent = 'Searching… 30 s remaining';
 
-		fetch('/ble_button?action=learn', { method: 'POST' })
+		fetch('/ble_button?action=status')
+			.then(response => response.ok ? response.json() : null)
+			.then(obj => {
+				if (!obj || typeof obj.pair_seq !== 'number') {
+					throw new Error('pairing failed');
+				}
+				blePairStartSeq = obj.pair_seq;
+				return fetch('/ble_button?action=learn', { method: 'POST' });
+			})
 			.then(response => {
 				if (response.status === 409) throw new Error('busy');
 				if (!response.ok) throw new Error('pairing failed');
@@ -3321,7 +3330,9 @@ function loadAutoTable(jsonData) {
 					fetch('/ble_button?action=status')
 						.then(response => response.json())
 						.then(obj => {
-							if (!obj.learning && obj.bound_addr) {
+							if (!obj.learning && obj.bound_addr &&
+								typeof obj.pair_seq === 'number' &&
+								obj.pair_seq !== blePairStartSeq) {
 								finishBlePairSuccess(obj.bound_addr);
 							} else if (blePairSeconds <= 0) {
 								finishBlePairTimeout();

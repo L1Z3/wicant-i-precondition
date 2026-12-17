@@ -37,7 +37,7 @@
 #define NOTIFY_SETTLE_US (2500 * 1000)
 #define PAIR_TIMEOUT_US (30 * 1000 * 1000)
 #define RECONNECT_DELAY_MS 3000
-#define GATTC_QUEUE_DEPTH 32
+#define GATTC_QUEUE_DEPTH 64
 #define NOTIFY_DATA_MAX 20
 /* The iTAG advertises continuously even when untouched, and the advertisement
  * is byte-identical for idle and pressed.  A press is only visible as a GATT
@@ -79,6 +79,10 @@ static bool s_learning;
 static bool s_registered;
 static bool s_connected;
 static bool s_connecting;
+/* A peer disconnect generates DISCONNECT_EVT then CLOSE_EVT.  Wait for the
+ * close before opening a new connection, or the late close would clear the
+ * state of the connection that replaced it. */
+static bool s_wait_close;
 static volatile bool s_closing;
 static volatile bool s_cancel_open;
 static bool s_subscribed;
@@ -108,6 +112,7 @@ static int64_t s_last_notify_us;
 static int64_t s_last_trigger_us;
 static int64_t s_last_seen_us;
 static uint32_t s_press_count;
+static uint32_t s_pair_seq;
 static uint8_t s_last_value[20];
 static uint16_t s_last_len;
 static char s_last_addr[18];
@@ -409,6 +414,7 @@ static void handle_gattc_event(const gattc_msg_t *m)
     case ESP_GATTC_OPEN_EVT:
         s_connecting = false;
         s_closing = false;
+        s_wait_close = false;
         if (m->param.open.status == ESP_GATT_OK) {
             s_conn_id = m->param.open.conn_id;
             s_connected = true;
@@ -480,6 +486,7 @@ static void handle_gattc_event(const gattc_msg_t *m)
                  (int)m->param.close.reason, m->param.close.conn_id);
         s_connected = false;
         s_connecting = false;
+        s_wait_close = false;
         s_closing = false;
         s_subscribed = false;
         s_svc_found = false;
@@ -492,6 +499,7 @@ static void handle_gattc_event(const gattc_msg_t *m)
                  (int)m->param.disconnect.reason, m->param.disconnect.conn_id);
         s_connected = false;
         s_connecting = false;
+        s_wait_close = true;
         s_closing = false;
         s_subscribed = false;
         s_svc_found = false;
@@ -608,7 +616,7 @@ static void button_task(void *arg)
 
         int64_t now = esp_timer_get_time();
         if (s_learning) {
-            if (s_connected || s_connecting) {
+            if (s_connected || s_connecting || s_wait_close) {
                 vTaskDelay(pdMS_TO_TICKS(100));
                 continue;
             }
@@ -640,6 +648,7 @@ static void button_task(void *arg)
                     char astr[18];
                     addr_to_str(f.bda, astr);
                     save_bound(f.bda, f.addr_type);
+                    s_pair_seq++;
                     s_learning = false;
                     s_learn_deadline_us = 0;
                     ESP_LOGI(TAG, "associated %s (addr_type %u)", astr, f.addr_type);
@@ -665,7 +674,7 @@ static void button_task(void *arg)
             ble_scan_stop();
             s_scanning = false;
         }
-        if (s_connected || s_connecting) {
+        if (s_connected || s_connecting || s_wait_close) {
             continue;
         }
         if (s_have_bound &&
@@ -815,6 +824,7 @@ char *ble_button_status_json(void)
     cJSON_AddStringToObject(root, "service_uuid_alt", "0000ffe3-0000-1000-8000-00805f9b34fb");
     cJSON_AddStringToObject(root, "bound_addr", bound);
     cJSON_AddBoolToObject(root, "paired", s_have_bound);
+    cJSON_AddNumberToObject(root, "pair_seq", s_pair_seq);
     cJSON_AddNumberToObject(root, "notify_chars", s_notify_count);
     cJSON_AddStringToObject(root, "trigger", "notification");
     cJSON_AddNumberToObject(root, "press_count", s_press_count);
