@@ -126,8 +126,8 @@ static esp_err_t request_command(uint8_t command) {
 // Start and stop replay the car's I-CAN heartbeat, so they need independent
 // buses. Neither needs a 0x39B heartbeat since boot: a start runs its wake
 // preamble, and a stop is what puts an asleep car back to sleep. Lock and
-// unlock are M-CAN only. This suite runs second, right after suite_logging(),
-// while the heartbeat is still unseen.
+// unlock are M-CAN only. This suite runs right after suite_bus_roles(), while
+// the heartbeat is still unseen.
 static void suite_ican_refusals(void) {
     const size_t before = sent_count;
 
@@ -165,26 +165,44 @@ static void suite_ican_refusals(void) {
     CHECK(climate_ican_heartbeat_seen());
 }
 
-// The roles follow the head unit's 0x4F1 traffic in Independent mode. Only the
-// first observed bus is latched; later frames on the other bus do not move it.
+// The I-CAN is identified from 0x39B and the M-CAN from 0x4F1 in Independent
+// mode. Each role latches independently; seeing one bus does not decide the
+// other role, and later frames do not move an already detected bus.
 static void suite_bus_roles(void) {
     uint8_t ican = 99, mcan = 99;
     twai_message_t frame = {0};
 
-    CHECK(!climate_get_bus_roles(&ican, &mcan));
+    stub_fwd_mode = FWD_MODE_INDEPENDENT;
+    CHECK(!climate_get_ican_bus(&ican));
+    CHECK(!climate_get_mcan_bus(&mcan));
 
+    // The I-CAN is detected from its own 0x39B traffic. This bus 1 placement
+    // is deliberately not the default bus 0.
+    frame.identifier = 0x39BU;
+    frame.data_length_code = 8U;
+    climate_rx_hook(&frame, CAN_BUS_1);
+    CHECK(climate_get_ican_bus(&ican));
+    CHECK(ican == CAN_BUS_1);
+    CHECK(!climate_get_mcan_bus(&mcan));
+
+    // The M-CAN is detected separately from 0x4F1, on its own bus.
     frame.identifier = 0x4F1U;
     frame.data_length_code = 8U;
     memcpy(frame.data, wake_payload, 8U);
-    climate_rx_hook(&frame, CAN_BUS_1);
-    CHECK(climate_get_bus_roles(&ican, &mcan));
-    CHECK(mcan == CAN_BUS_1);
-    CHECK(ican == CAN_BUS_0);
-
     climate_rx_hook(&frame, CAN_BUS_0);
-    CHECK(climate_get_bus_roles(&ican, &mcan));
-    CHECK(mcan == CAN_BUS_1);
-    CHECK(ican == CAN_BUS_0);
+    CHECK(climate_get_mcan_bus(&mcan));
+    CHECK(mcan == CAN_BUS_0);
+    CHECK(climate_get_ican_bus(&ican));
+    CHECK(ican == CAN_BUS_1);
+
+    // A later 0x4F1 on the other bus does not move the M-CAN role.
+    climate_rx_hook(&frame, CAN_BUS_1);
+    CHECK(climate_get_mcan_bus(&mcan));
+    CHECK(mcan == CAN_BUS_0);
+    CHECK(climate_get_ican_bus(&ican));
+    CHECK(ican == CAN_BUS_1);
+
+    stub_fwd_mode = FWD_MODE_MITM;
 }
 
 // The car's answers are only interesting as edges, and they are reported as one
@@ -753,8 +771,8 @@ static void suite_bus_disabled(void) {
 
 int main(void) {
     suite_logging();
-    suite_ican_refusals();
     suite_bus_roles();
+    suite_ican_refusals();
     suite_blocking_window();
     suite_start_sleeping();
     suite_start_awake();

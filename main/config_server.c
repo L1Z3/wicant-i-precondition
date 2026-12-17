@@ -438,14 +438,14 @@ int8_t config_server_get_fwd_en(void)
 
 // Which bus carries the I-CAN in Independent mode. Bus 0's stored role is the
 // source of truth; bus 1 always takes the opposite role, so a half-written or
-// duplicated pair still resolves to a usable mapping. "auto" follows the bus
-// traffic, falling back to the default wiring until both roles are known.
+// duplicated pair still resolves to a usable mapping. "auto" follows the
+// independently detected role for this bus, falling back to the default wiring
+// until that role is known.
 uint8_t config_server_get_ican_bus(void)
 {
 	if (strcmp(device_config.can_role_bus0, "auto") == 0) {
 		uint8_t ican = 0;
-		uint8_t mcan = 1;
-		if (climate_get_bus_roles(&ican, &mcan)) {
+		if (climate_get_ican_bus(&ican)) {
 			return ican;
 		}
 		return 0;
@@ -456,9 +456,8 @@ uint8_t config_server_get_ican_bus(void)
 uint8_t config_server_get_mcan_bus(void)
 {
 	if (strcmp(device_config.can_role_bus0, "auto") == 0) {
-		uint8_t ican = 0;
 		uint8_t mcan = 1;
-		if (climate_get_bus_roles(&ican, &mcan)) {
+		if (climate_get_mcan_bus(&mcan)) {
 			return mcan;
 		}
 		return 1;
@@ -1300,9 +1299,21 @@ char *config_server_get_status_json(bool remove_sensitive_info)
 	{
 		uint8_t ican = 0;
 		uint8_t mcan = 1;
-		if (climate_get_bus_roles(&ican, &mcan)) {
-			cJSON_AddStringToObject(root, "can_role_bus0_detected", ican == 0 ? "ican" : "mcan");
-			cJSON_AddStringToObject(root, "can_role_bus1_detected", mcan == 0 ? "ican" : "mcan");
+		bool have_ican = climate_get_ican_bus(&ican);
+		bool have_mcan = climate_get_mcan_bus(&mcan);
+		const char *detected[CAN_BUS_COUNT] = {0};
+		if (have_ican && ican < CAN_BUS_COUNT) {
+			detected[ican] = "ican";
+		}
+		if (have_mcan && mcan < CAN_BUS_COUNT) {
+			detected[mcan] = "mcan";
+		}
+		for (uint8_t i = 0; i < CAN_BUS_COUNT; i++) {
+			if (detected[i] != NULL) {
+				char key[32];
+				snprintf(key, sizeof(key), "can_role_bus%u_detected", i);
+				cJSON_AddStringToObject(root, key, detected[i]);
+			}
 		}
 	}
 #endif

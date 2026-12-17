@@ -247,8 +247,10 @@ typedef struct {
     // 0x39B was received on the I-CAN bus at least once since boot. The web
     // page uses it to avoid offering start/stop before the car has been awake.
     _Atomic bool tmu_seen;
-    // M-CAN bus identified from 0x4F1 in Independent mode: 0 unknown, 1 bus 0,
-    // 2 bus 1. The I-CAN is the other bus.
+    // Bus roles identified independently in Independent mode, stored as
+    // bus + 1 (0 means unknown). The I-CAN is identified by 0x39B and the
+    // M-CAN by 0x4F1; neither role is inferred from the other bus.
+    _Atomic uint8_t ican_bus_plus1;
     _Atomic uint8_t mcan_bus_plus1;
     // Last climate state the car reported on 0x2AD: 0 unknown since the
     // sequence started, 1 on, 2 off. A sequence that ends with the car
@@ -721,10 +723,23 @@ void climate_rx_hook(const twai_message_t *msg, can_bus_t rx_bus) {
                                   (uint8_t)(rx_bus + 1), memory_order_relaxed);
         }
     }
-    if (msg->identifier == CLIMATE_TMU_FRAME_ID && rx_bus == climate_tmu_bus()) {
+    if (msg->identifier == CLIMATE_TMU_FRAME_ID) {
+        // Identify the I-CAN independently from its own 0x39B traffic. In
+        // Independent mode the two ports are separate buses, so this is the
+        // bus carrying the telematics heartbeat.
+        if (config_server_get_fwd_mode() == FWD_MODE_INDEPENDENT
+                && (rx_bus == CAN_BUS_0 || rx_bus == CAN_BUS_1)
+                && atomic_load_explicit(&climate.ican_bus_plus1,
+                                        memory_order_relaxed) == 0U) {
+            atomic_store_explicit(&climate.ican_bus_plus1,
+                                  (uint8_t)(rx_bus + 1U),
+                                  memory_order_relaxed);
+        }
         // The I-CAN heartbeat. In independent bus mode this is the only proof
         // that the second bus is wired and awake, so remember the first one.
-        atomic_store_explicit(&climate.tmu_seen, true, memory_order_relaxed);
+        if (rx_bus == climate_tmu_bus()) {
+            atomic_store_explicit(&climate.tmu_seen, true, memory_order_relaxed);
+        }
     }
     if (msg->data_length_code < 8U) {
         return;
@@ -886,8 +901,21 @@ bool climate_ican_heartbeat_seen(void) {
     return atomic_load_explicit(&climate.tmu_seen, memory_order_relaxed);
 }
 
-bool climate_get_bus_roles(uint8_t *ican_bus, uint8_t *mcan_bus) {
-    if (ican_bus == NULL || mcan_bus == NULL) {
+bool climate_get_ican_bus(uint8_t *ican_bus) {
+    if (ican_bus == NULL) {
+        return false;
+    }
+    const uint8_t stored = atomic_load_explicit(&climate.ican_bus_plus1,
+                                                memory_order_relaxed);
+    if (stored == 0U) {
+        return false;
+    }
+    *ican_bus = (uint8_t)(stored - 1U);
+    return true;
+}
+
+bool climate_get_mcan_bus(uint8_t *mcan_bus) {
+    if (mcan_bus == NULL) {
         return false;
     }
     const uint8_t stored = atomic_load_explicit(&climate.mcan_bus_plus1,
@@ -895,9 +923,7 @@ bool climate_get_bus_roles(uint8_t *ican_bus, uint8_t *mcan_bus) {
     if (stored == 0U) {
         return false;
     }
-    const uint8_t mcan = (uint8_t)(stored - 1U);
-    *mcan_bus = mcan;
-    *ican_bus = (uint8_t)(mcan == 0U ? 1U : 0U);
+    *mcan_bus = (uint8_t)(stored - 1U);
     return true;
 }
 
@@ -982,8 +1008,12 @@ bool climate_ican_heartbeat_seen(void) {
     return false;
 }
 
-bool climate_get_bus_roles(uint8_t *ican_bus, uint8_t *mcan_bus) {
+bool climate_get_ican_bus(uint8_t *ican_bus) {
     (void)ican_bus;
+    return false;
+}
+
+bool climate_get_mcan_bus(uint8_t *mcan_bus) {
     (void)mcan_bus;
     return false;
 }

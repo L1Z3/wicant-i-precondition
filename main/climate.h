@@ -62,9 +62,11 @@ bool climate_is_active(void);
 // awake; the replay itself only needs the bus enabled.
 bool climate_ican_heartbeat_seen(void);
 
-// True once the M-CAN bus has been identified from the head unit's 0x4F1
-// traffic in Independent mode. The I-CAN is the other bus.
-bool climate_get_bus_roles(uint8_t *ican_bus, uint8_t *mcan_bus);
+// True once the I-CAN bus has been identified from a 0x39B frame, or the
+// M-CAN bus from the head unit's 0x4F1 traffic, in Independent mode. Each role
+// is detected independently; neither implies the role of the other bus.
+bool climate_get_ican_bus(uint8_t *ican_bus);
+bool climate_get_mcan_bus(uint8_t *mcan_bus);
 
 // Called from the precondition tick (40 ms) and from the CAN receive path.
 void climate_tick(void);

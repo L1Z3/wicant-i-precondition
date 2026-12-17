@@ -23,16 +23,25 @@ static char resp_header_value[64];
 static int pin_calls;
 static const char *pin_action;
 static esp_err_t fake_pin_result = ESP_OK;
-static int roles_available;
+static int ican_available;
+static int mcan_available;
 static uint8_t fake_ican_bus = 0;
 static uint8_t fake_mcan_bus = 1;
 
-bool climate_get_bus_roles(uint8_t *ican_bus, uint8_t *mcan_bus)
+bool climate_get_ican_bus(uint8_t *ican_bus)
 {
-	if (!roles_available) {
+	if (!ican_available) {
 		return false;
 	}
 	*ican_bus = fake_ican_bus;
+	return true;
+}
+
+bool climate_get_mcan_bus(uint8_t *mcan_bus)
+{
+	if (!mcan_available) {
+		return false;
+	}
 	*mcan_bus = fake_mcan_bus;
 	return true;
 }
@@ -205,7 +214,8 @@ static void setup(void)
 	fake_now = 1000;
 	reveal_until_us = 0;
 	device_config_file = NULL;
-	roles_available = 0;
+	ican_available = 0;
+	mcan_available = 0;
 	fake_ican_bus = 0;
 	fake_mcan_bus = 1;
 }
@@ -283,12 +293,16 @@ static void test_fwd_mode_and_bus_roles(void)
 	CHECK(config_server_get_ican_bus() == 0);
 	CHECK(config_server_get_mcan_bus() == 1);
 
-	// auto uses the detected roles, and falls back to the default wiring.
+	// auto uses each role's own detected bus, and falls back separately until
+	// that role is known. One detected role never implies the other.
 	snprintf(device_config.can_role_bus0, sizeof(device_config.can_role_bus0), "auto");
 	CHECK(config_server_get_ican_bus() == 0);
 	CHECK(config_server_get_mcan_bus() == 1);
-	roles_available = 1;
+	ican_available = 1;
 	fake_ican_bus = 1;
+	CHECK(config_server_get_ican_bus() == 1);
+	CHECK(config_server_get_mcan_bus() == 1);
+	mcan_available = 1;
 	fake_mcan_bus = 0;
 	CHECK(config_server_get_ican_bus() == 1);
 	CHECK(config_server_get_mcan_bus() == 0);
