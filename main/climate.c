@@ -151,6 +151,19 @@ static can_bus_t climate_tmu_bus(void)
 #define CLIMATE_SEQUENCE_TICKS (CLIMATE_SESSION_TICK + CLIMATE_SESSION_TICKS)
 #define CLIMATE_CLEAR_TICKS (CLIMATE_SEQUENCE_TICKS + CLIMATE_BURST_TICKS)
 
+// Lock and unlock use a longer sequence than climate start. The request is
+// followed by the full 0x4A2 state progression, then the head unit opens its
+// remote window six seconds later: 0x4F1 00 D0 and class-1 0x39B run for five
+// seconds, with the 0x0C7 opcode pair 1.15 s into that window. See the capture
+// notes in climate.h.
+#define CLIMATE_LOCK_REQUEST_TICK CLIMATE_WAKE_LEAD_TICKS
+#define CLIMATE_LOCK_SESSION_TICK (CLIMATE_LOCK_REQUEST_TICK + 150U)
+#define CLIMATE_LOCK_SESSION_TICKS 125U
+#define CLIMATE_LOCK_OPCODE_TICK (CLIMATE_LOCK_SESSION_TICK + 29U)
+#define CLIMATE_LOCK_CLOSE_TICK \
+    (CLIMATE_LOCK_SESSION_TICK + CLIMATE_LOCK_SESSION_TICKS)
+#define CLIMATE_LOCK_END_TICK (CLIMATE_LOCK_CLOSE_TICK + CLIMATE_BURST_TICKS)
+
 // A command whose result the car contradicted is re-sent once. The first
 // attempt after a long idle is sometimes ignored; a second telegram a few
 // seconds later works (seen twice on kit-started sessions, 2026-11-06).
@@ -183,6 +196,28 @@ typedef struct {
 
 // The table is indexed by climate_command_id_t; the command id is the index,
 // so there is no duplicate id field to keep in sync.
+// The full 0x4A2 sequence seen for lock and unlock: request, then five apply
+// bursts (0.12, 1.00, 1.12, 1.50 and 1.62 s after the request). Lock settles on
+// 0x40; unlock settles on 0xD0.
+static const uint8_t lock_sequence[6][8] = {
+    {0x00U, 0x00U, 0xF3U, 0x43U, 0x00U, 0x00U, 0xC0U, 0x00U},
+    {0x00U, 0x00U, 0xF3U, 0xC3U, 0x00U, 0x00U, 0xC0U, 0x00U},
+    {0x00U, 0x00U, 0xF3U, 0xC3U, 0x00U, 0x00U, 0x40U, 0x00U},
+    {0x00U, 0x00U, 0xF3U, 0xC3U, 0x00U, 0x00U, 0xC0U, 0x00U},
+    {0x00U, 0x00U, 0xF3U, 0xC3U, 0x00U, 0x00U, 0x00U, 0x00U},
+    {0x00U, 0x00U, 0xF3U, 0xC3U, 0x00U, 0x00U, 0xC0U, 0x00U},
+};
+static const uint8_t unlock_sequence[6][8] = {
+    {0x00U, 0x00U, 0xF3U, 0x43U, 0x00U, 0x00U, 0xC0U, 0x00U},
+    {0x00U, 0x00U, 0xF3U, 0xC3U, 0x00U, 0x00U, 0xC0U, 0x00U},
+    {0x00U, 0x00U, 0xF3U, 0xC3U, 0x00U, 0x00U, 0xD0U, 0x00U},
+    {0x00U, 0x00U, 0xF3U, 0xC3U, 0x00U, 0x00U, 0xF0U, 0x00U},
+    {0x00U, 0x00U, 0xF3U, 0xC3U, 0x00U, 0x00U, 0xC0U, 0x00U},
+    {0x00U, 0x00U, 0xF3U, 0xC3U, 0x00U, 0x00U, 0xF0U, 0x00U},
+};
+// Offsets, in 40 ms ticks, of the six bursts from the request tick.
+static const uint8_t lock_sequence_ticks[6] = {0U, 3U, 25U, 28U, 37U, 40U};
+
 static const climate_command_t climate_commands[] = {
     // A start builds its 0x4A2 payload from the setpoint and the options, and
     // always sends the wake preamble.
@@ -411,6 +446,64 @@ static void send_start_announce(uint8_t command_class) {
 // session.
 static uint8_t start_announce_class(void) {
     return climate.car_awake ? 0x01U : 0x03U;
+}
+
+static const climate_command_t *current_command(void);
+
+// Lock/unlock replay, including the remote window the car waits for.
+static void send_lock_unlock_frame(uint32_t tick) {
+    const climate_command_t *command = current_command();
+    const bool lock = command_id(command) == CLIMATE_CMD_LOCK;
+    const uint8_t (*sequence)[8] = lock ? lock_sequence : unlock_sequence;
+    const uint32_t request = CLIMATE_LOCK_REQUEST_TICK;
+
+    if ((tick % CLIMATE_SESSION_PERIOD_TICKS) == 4U) {
+        send_climate_frame(CLIMATE_STATE_FRAME_ID, state_data);
+    }
+    if (tick < request) {
+        if ((tick % CLIMATE_KEEPALIVE_TICKS) == 0U) {
+            send_idle_frame();
+        }
+        return;
+    }
+    for (size_t i = 0U; i < 6U; i++) {
+        const uint32_t start = request + lock_sequence_ticks[i];
+        if (tick >= start && tick < start + CLIMATE_BURST_TICKS) {
+            send_climate_frame(CLIMATE_REQUEST_FRAME_ID, sequence[i]);
+        }
+    }
+    if (tick < CLIMATE_LOCK_SESSION_TICK) {
+        if ((tick % CLIMATE_KEEPALIVE_TICKS) == 0U) {
+            send_idle_frame();
+        }
+        return;
+    }
+    // The remote window: 0x4F1 00 D0 and the class-1 telematics announce.
+    if (tick == CLIMATE_LOCK_SESSION_TICK
+            || tick < CLIMATE_LOCK_SESSION_TICK + CLIMATE_BURST_TICKS) {
+        send_wake_frame();
+    } else if ((tick - CLIMATE_LOCK_SESSION_TICK)
+                   % CLIMATE_KEEPALIVE_TICKS == 19U) {
+        send_wake_frame();
+    }
+    if (tick < CLIMATE_LOCK_CLOSE_TICK
+            && (tick - CLIMATE_LOCK_SESSION_TICK)
+                   % CLIMATE_SESSION_PERIOD_TICKS == 0U) {
+        send_tmu(0x00U, 0x00U, 0x01U, 0x10U);
+    }
+    if (tick >= CLIMATE_LOCK_OPCODE_TICK
+            && tick < CLIMATE_LOCK_OPCODE_TICK + CLIMATE_BURST_TICKS) {
+        send_climate_frame(CLIMATE_OPCODE_FRAME_ID, opcode_data);
+    } else if (tick >= CLIMATE_LOCK_OPCODE_TICK + CLIMATE_BURST_TICKS
+                   && tick < CLIMATE_LOCK_OPCODE_TICK
+                                  + 2U * CLIMATE_BURST_TICKS) {
+        send_climate_frame(CLIMATE_OPCODE_FRAME_ID, trailer_data);
+    }
+    if (tick >= CLIMATE_LOCK_CLOSE_TICK) {
+        if (tick < CLIMATE_LOCK_END_TICK) {
+            send_idle_frame();
+        }
+    }
 }
 
 // Keeps the session alive: 0x39B and 0x4DD at 5 Hz, 0x4F1 at 1 Hz, on their own
@@ -645,6 +738,16 @@ void climate_tick(void) {
             since -= CLIMATE_BURST_TICKS;
         }
         t = since;
+    }
+
+    if (command_id(command) == CLIMATE_CMD_LOCK
+            || command_id(command) == CLIMATE_CMD_UNLOCK) {
+        send_lock_unlock_frame(t);
+        if (t >= CLIMATE_LOCK_END_TICK) {
+            atomic_store_explicit(&climate.active, false,
+                                  memory_order_relaxed);
+        }
+        return;
     }
 
     if (t < CLIMATE_BURST_TICKS) {

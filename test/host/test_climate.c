@@ -87,11 +87,17 @@ static const uint8_t state_pending_payload[8] = {0x00U, 0x00U, 0xFEU, 0x00U,
 // lock: request/apply differ only in the follow-up state nibble (D6 0x40)
 static const uint8_t lock_request_payload[8] = {0x00U, 0x00U, 0xF3U, 0x43U,
                                                 0x00U, 0x00U, 0xC0U, 0x00U};
+static const uint8_t lock_apply_c0_payload[8] = {0x00U, 0x00U, 0xF3U, 0xC3U,
+                                                 0x00U, 0x00U, 0xC0U, 0x00U};
 static const uint8_t lock_apply_payload[8] = {0x00U, 0x00U, 0xF3U, 0xC3U,
                                               0x00U, 0x00U, 0x40U, 0x00U};
-// unlock has the same request and only D6 0xD0 in the apply
+static const uint8_t lock_apply_zero_payload[8] = {0x00U, 0x00U, 0xF3U, 0xC3U,
+                                                   0x00U, 0x00U, 0x00U, 0x00U};
+// unlock has the same request and only D6 0xD0/F0 in the apply
 static const uint8_t unlock_apply_payload[8] = {0x00U, 0x00U, 0xF3U, 0xC3U,
                                                 0x00U, 0x00U, 0xD0U, 0x00U};
+static const uint8_t unlock_apply_f0_payload[8] = {0x00U, 0x00U, 0xF3U, 0xC3U,
+                                                   0x00U, 0x00U, 0xF0U, 0x00U};
 
 static bool payload_is(size_t index, uint32_t id, const uint8_t expected[8]) {
     return index < sent_count
@@ -509,45 +515,72 @@ static void suite_stop(void) {
     CHECK(!climate_is_active());
 }
 
-// Lock and unlock differ only in the apply's state nibble; the request and the
-// command class are identical, which is the whole reason both buttons exist.
+// Lock and unlock replay the full 0x4A2 state progression, then open the
+// six-second remote window seen in the car captures: 0x4F1 00 D0 and class-1
+// 0x39B for five seconds, with the 0x0C7 opcode pair 1.15 s into the window.
+// Lock and unlock differ only in the apply states (40/C0/00/C0 vs D0/F0/C0/F0).
 static void suite_lock_unlock(void) {
     size_t before = sent_count;
     CHECK(request_command(2) == ESP_OK);
     for (size_t tick = 0; tick < CLIMATE_TEST_TICKS; tick++) {
         climate_tick();
     }
-    const size_t lock_frames = sent_count - before;
-    CHECK(lock_frames == 67U);
+    CHECK(sent_count - before == 129U);
 
-    size_t lock_request = 0, lock_apply = 0, wrong_class = 0, tmu_count = 0;
+    size_t request = 0, apply_c0 = 0, apply_40 = 0, apply_zero = 0;
+    size_t tmu = 0, wrong_class = 0, wake_d0 = 0, idle_c0 = 0;
+    size_t opcode = 0, trailer = 0;
     for (size_t i = before; i < sent_count; i++) {
         if (sent[i].id == 0x4A2U) {
             if (payload_is(i, 0x4A2U, lock_request_payload)) {
-                lock_request++;
+                request++;
+            } else if (payload_is(i, 0x4A2U, lock_apply_c0_payload)) {
+                apply_c0++;
             } else if (payload_is(i, 0x4A2U, lock_apply_payload)) {
-                lock_apply++;
+                apply_40++;
+            } else if (payload_is(i, 0x4A2U, lock_apply_zero_payload)) {
+                apply_zero++;
             }
         } else if (sent[i].id == 0x39BU) {
-            tmu_count++;
-            if (sent[i].data[5] != 0x00U || sent[i].data[6] != 0x00U
-                    || sent[i].data[0] != 0x00U) {
+            tmu++;
+            if (sent[i].data[0] != 0x00U || sent[i].data[1] != 0x00U
+                    || sent[i].data[5] != 0x01U
+                    || sent[i].data[6] != 0x10U) {
                 wrong_class++;
+            }
+        } else if (sent[i].id == 0x4F1U) {
+            if (sent[i].data[1] == 0xD0U) {
+                wake_d0++;
+            } else if (sent[i].data[1] == 0xC0U) {
+                idle_c0++;
+            }
+        } else if (sent[i].id == 0x0C7U) {
+            if (sent[i].data[3] == 0x01U) {
+                opcode++;
+            } else if (sent[i].data[3] == 0x00U) {
+                trailer++;
             }
         }
     }
-    CHECK(lock_request == 3U);
-    CHECK(lock_apply == 3U);
-    CHECK(tmu_count == 0U);
+    CHECK(request == 3U);
+    CHECK(apply_c0 == 9U);
+    CHECK(apply_40 == 3U);
+    CHECK(apply_zero == 3U);
+    CHECK(tmu == 25U);
     CHECK(wrong_class == 0U);
+    CHECK(wake_d0 == 8U);
+    CHECK(idle_c0 == 11U);
+    CHECK(opcode == 3U);
+    CHECK(trailer == 3U);
 
     before = sent_count;
     CHECK(request_command(3) == ESP_OK);
     for (size_t tick = 0; tick < CLIMATE_TEST_TICKS; tick++) {
         climate_tick();
     }
-    CHECK(sent_count - before == 67U);
-    size_t unlock_request = 0, unlock_apply = 0, lock_nibble = 0, unlock_tmu = 0;
+    CHECK(sent_count - before == 129U);
+    size_t unlock_request = 0, unlock_apply = 0, unlock_f0 = 0;
+    size_t unlock_c0 = 0, lock_nibble = 0, unlock_tmu = 0;
     for (size_t i = before; i < sent_count; i++) {
         if (sent[i].id == 0x39BU) {
             unlock_tmu++;
@@ -559,14 +592,20 @@ static void suite_lock_unlock(void) {
             unlock_request++;
         } else if (payload_is(i, 0x4A2U, unlock_apply_payload)) {
             unlock_apply++;
+        } else if (payload_is(i, 0x4A2U, unlock_apply_f0_payload)) {
+            unlock_f0++;
+        } else if (payload_is(i, 0x4A2U, lock_apply_c0_payload)) {
+            unlock_c0++;
         } else if (payload_is(i, 0x4A2U, lock_apply_payload)) {
             lock_nibble++;
         }
     }
     CHECK(unlock_request == 3U);
     CHECK(unlock_apply == 3U);
+    CHECK(unlock_f0 == 6U);
+    CHECK(unlock_c0 == 6U);
     CHECK(lock_nibble == 0U);
-    CHECK(unlock_tmu == 0U);
+    CHECK(unlock_tmu == 25U);
     CHECK(!climate_is_active());
 }
 
