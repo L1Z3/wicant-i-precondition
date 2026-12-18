@@ -4,9 +4,11 @@
 #pragma once
 #include "can.h"
 
-// The custom board carries the second (MCP2515) CAN bus, the v300 does not, so
-// the host builds derive it from the same knob CAN_BUS_COUNT uses.
-// `#ifndef` so a single-bus binary can still override it.
+// The two-bus boards carry a second controller (MCP2515 on the prototype,
+// MCP2518FD on the EB-FD); the v300 does not. Host builds derive the feature
+// macros from the same knob CAN_BUS_COUNT uses, and a per-board test build
+// can override them.
+// `#ifndef` so a single-bus binary or the EB-FD test build can override them.
 #ifndef HW_HAS_MCP2515
 #define HW_HAS_MCP2515 (CAN_BUS_COUNT > 1)
 #endif

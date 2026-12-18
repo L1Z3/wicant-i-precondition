@@ -11,7 +11,9 @@
 
 #define TAG "climate"
 
-#if HW_HAS_MCP2515
+// A replay needs a second CAN bus. It does not matter which controller
+// provides it: the prototype uses an MCP2515 and the EB-FD uses an MCP2518FD.
+#if CAN_BUS_COUNT > 1
 // Start and stop replay the I-CAN heartbeat as well as the M-CAN burst, so
 // they need independent buses. Both can run before the first 0x39B is heard:
 // the start's wake preamble brings the telematics unit up, and the stop is

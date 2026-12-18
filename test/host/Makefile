@@ -36,9 +36,12 @@ CFLAGS ?= -std=gnu17 -Wall -Wextra -Wno-unused-parameter -g -pthread
 CPPFLAGS += -Istubs -Isupport -Ibuild/src
 
 # every test_*.c, plus single-bus builds of the precondition and beep suites
-# so their CAN_BUS_COUNT fallbacks run in CI
+# so their CAN_BUS_COUNT fallbacks run in CI. The climate suite is also built
+# with the EB-FD controller macros: the remote commands must be compiled in
+# there even though HW_HAS_MCP2515 is 0.
 SINGLE_BUS_BINS := build/test_precondition_1bus build/test_beep_single_bus
-TEST_BINS := $(patsubst %.c,build/%,$(wildcard test_*.c)) $(SINGLE_BUS_BINS)
+EBFD_BINS := build/test_climate_ebfd
+TEST_BINS := $(patsubst %.c,build/%,$(wildcard test_*.c)) $(SINGLE_BUS_BINS) $(EBFD_BINS)
 FW_COPIES := $(addprefix build/src/,$(FW_FILES))
 HEADERS := $(wildcard stubs/*.h stubs/*/*.h support/*.h)
 
@@ -89,6 +92,13 @@ build/test_%: test_%.c $(FW_COPIES) $(HEADERS) | build/src
 build/test_precondition_1bus: test_precondition.c $(FW_COPIES) $(HEADERS) | build/src
 	$(CC) $(CFLAGS) $(CPPFLAGS) -DCAN_BUS_COUNT=1 -DEXPECT_CAN_BUS_COUNT=1 -o $@ $< $(LINK_SRCS) \
 		build/src/climate.c
+
+# The same climate suite with the EB-FD controller macros. The remote commands
+# need a second CAN bus, not specifically an MCP2515; this build catches a
+# regression where the EB-FD silently gets the single-bus stubs.
+build/test_climate_ebfd: test_climate.c $(FW_COPIES) $(HEADERS) | build/src
+	$(CC) $(CFLAGS) $(CPPFLAGS) -DCAN_BUS_COUNT=2 -DHW_HAS_MCP2515=0 -DHW_HAS_MCP2518FD=1 \
+		-o $@ $< $(LINK_SRCS) build/src/climate.c
 
 clean:
 	rm -rf build
