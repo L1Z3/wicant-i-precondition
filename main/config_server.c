@@ -49,6 +49,7 @@
 #include "dev_status.h"
 #include<stdio.h>
 #include <stdlib.h>
+#include <ctype.h>
 
 #include <esp_wifi.h>
 #include <esp_event.h>
@@ -77,6 +78,8 @@
 #include "ha_webhooks.h"
 #include "precondition.h"
 #include "track_popup.h"
+#include "ble_scan.h"
+#include "ble_button.h"
 #include "esp_timer.h"
 
 #define WIFI_CONNECTED_BIT			BIT0
@@ -141,6 +144,7 @@ const char device_config_default[] = R"json({
 "protocol":"savvycan",
 "ble_pass":"123456",
 "ble_status":"disable",
+"ble_peripherals":"disable",
 "sleep_status":"disable",
 "sleep_volt":"13.1",
 "wakeup_volt":"13.5",
@@ -942,6 +946,148 @@ static esp_err_t precondition_toggle_handler(httpd_req_t *req)
     return ESP_OK;
 }
 
+/* httpd_query_key_value() returns the raw query value; decode %XX and '+' so
+ * names with spaces (common on BLE buttons) match what the phone shows. */
+static void ble_scan_url_decode(char *s)
+{
+    char *dst = s;
+    for (char *src = s; *src != '\0'; src++)
+    {
+        if (src[0] == '%' && src[1] != '\0' && src[2] != '\0'
+            && isxdigit((unsigned char)src[1]) && isxdigit((unsigned char)src[2]))
+        {
+            char hex[3] = {src[1], src[2], '\0'};
+            *dst++ = (char)strtol(hex, NULL, 16);
+            src += 2;
+        }
+        else if (src[0] == '+')
+        {
+            *dst++ = ' ';
+        }
+        else
+        {
+            *dst++ = *src;
+        }
+    }
+    *dst = '\0';
+}
+
+static esp_err_t ble_scan_handler(httpd_req_t *req)
+{
+    char qbuf[512] = {0};
+    char val[128] = {0};
+    char name[128] = {0};
+    char uuid[128] = {0};
+    uint32_t ms = 30000;
+
+    if (httpd_req_get_url_query_str(req, qbuf, sizeof(qbuf)) == ESP_OK)
+    {
+        if (httpd_query_key_value(qbuf, "ms", val, sizeof(val)) == ESP_OK)
+        {
+            long v = atol(val);
+            if (v > 0 && v <= 300000)
+            {
+                ms = (uint32_t)v;
+            }
+        }
+        if (httpd_query_key_value(qbuf, "name", name, sizeof(name)) != ESP_OK)
+        {
+            name[0] = '\0';
+        }
+        if (httpd_query_key_value(qbuf, "uuid", uuid, sizeof(uuid)) != ESP_OK)
+        {
+            uuid[0] = '\0';
+        }
+        ble_scan_url_decode(name);
+        ble_scan_url_decode(uuid);
+    }
+
+    char *json = NULL;
+    ble_scan_json_result_t result =
+        ble_scan_json(ms, name[0] ? name : NULL, uuid[0] ? uuid : NULL, &json);
+    if (result == BLE_SCAN_JSON_BUSY)
+    {
+        httpd_resp_set_status(req, "409 Conflict");
+        httpd_resp_set_type(req, "text/plain");
+        httpd_resp_send(req, "Scan already in progress.", HTTPD_RESP_USE_STRLEN);
+        return ESP_FAIL;
+    }
+    if (result != BLE_SCAN_JSON_OK || json == NULL)
+    {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
+                            "BLE scan failed (check BLE settings)");
+        return ESP_FAIL;
+    }
+
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
+    free(json);
+    return ESP_OK;
+}
+
+static esp_err_t send_ble_button_status(httpd_req_t *req)
+{
+    char *json = ble_button_status_json();
+    if (json == NULL)
+    {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
+                            "BLE button status unavailable");
+        return ESP_FAIL;
+    }
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
+    free(json);
+    return ESP_OK;
+}
+
+static esp_err_t ble_button_status_handler(httpd_req_t *req)
+{
+    return send_ble_button_status(req);
+}
+
+static esp_err_t ble_button_action_handler(httpd_req_t *req)
+{
+    char qbuf[128] = {0};
+    char action[16] = {0};
+
+    if (httpd_req_get_url_query_str(req, qbuf, sizeof(qbuf)) != ESP_OK ||
+        httpd_query_key_value(qbuf, "action", action, sizeof(action)) != ESP_OK)
+    {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                            "action must be learn, cancel or forget");
+        return ESP_FAIL;
+    }
+
+    bool ok = false;
+    if (strcmp(action, "learn") == 0)
+    {
+        ok = ble_button_learn();
+    }
+    else if (strcmp(action, "cancel") == 0)
+    {
+        ok = ble_button_cancel_learn();
+    }
+    else if (strcmp(action, "forget") == 0)
+    {
+        ok = ble_button_forget();
+    }
+    else
+    {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                            "action must be learn, cancel or forget");
+        return ESP_FAIL;
+    }
+    if (!ok)
+    {
+        httpd_resp_set_status(req, "503 Service Unavailable");
+        httpd_resp_send(req, "BLE button listener unavailable",
+                        HTTPD_RESP_USE_STRLEN);
+        return ESP_FAIL;
+    }
+
+    return send_ble_button_status(req);
+}
+
 static esp_err_t track_popup_handler(httpd_req_t *req)
 {
     if (req->content_len == 0U)
@@ -1224,6 +1370,7 @@ char *config_server_get_status_json(bool remove_sensitive_info)
 	cJSON_AddBoolToObject(root, "sta_connected", wifi_network_is_connected());
 	cJSON_AddStringToObject(root, "mdns", wc_mdns_get_hostname());
 	cJSON_AddStringToObject(root, "ble_status", device_config.ble_status);
+	cJSON_AddStringToObject(root, "ble_peripherals", device_config.ble_peripherals);
 	cJSON_AddStringToObject(root, "can_datarate", can_datarate_str[can_get_bitrate(CAN_BUS_0)]);
 	cJSON_AddStringToObject(root, "can_mode", device_config.can_mode);
 	cJSON_AddNumberToObject(root, "can_bus_count", CAN_BUS_COUNT);
@@ -1623,7 +1770,7 @@ static esp_err_t upload_post_handler(httpd_req_t *req)
     char filepath[FILE_PATH_MAX];
     uint32_t total_size = 0;
 
-    if(config_server_get_ble_config())
+    if(config_server_get_ble_config() && config_server_get_ble_peripherals() != 1)
     {
     	ble_disable();
     }
@@ -2198,6 +2345,24 @@ static const httpd_uri_t precondition_toggle = {
     .handler   = precondition_toggle_handler,
     .user_ctx  = NULL
 };
+static const httpd_uri_t ble_scan_uri = {
+    .uri       = "/ble_scan",
+    .method    = HTTP_GET,
+    .handler   = ble_scan_handler,
+    .user_ctx  = NULL
+};
+static const httpd_uri_t ble_button_status_uri = {
+    .uri       = "/ble_button",
+    .method    = HTTP_GET,
+    .handler   = ble_button_status_handler,
+    .user_ctx  = NULL
+};
+static const httpd_uri_t ble_button_action_uri = {
+    .uri       = "/ble_button",
+    .method    = HTTP_POST,
+    .handler   = ble_button_action_handler,
+    .user_ctx  = NULL
+};
 static const httpd_uri_t track_popup = {
     .uri       = "/track_popup",
     .method    = HTTP_POST,
@@ -2365,6 +2530,23 @@ static void config_server_load_cfg(char *cfg)
 
 	strcpy(device_config.ble_status, key->valuestring);
 	ESP_LOGE(TAG, "device_config.ble_status: %s", device_config.ble_status);
+
+	key = cJSON_GetObjectItem(root,"ble_peripherals");
+	if(key == 0)
+	{
+		/* Configs written before this option existed default to disabled. */
+		strcpy(device_config.ble_peripherals, "disable");
+	}
+	else
+	{
+		strcpy(device_config.ble_peripherals, key->valuestring);
+	}
+	/* ble_status is the master switch; the two BLE roles cannot run together. */
+	if(strcmp(device_config.ble_status, "enable") != 0)
+	{
+		strcpy(device_config.ble_peripherals, "disable");
+	}
+	ESP_LOGE(TAG, "device_config.ble_peripherals: %s", device_config.ble_peripherals);
 
 	key = cJSON_GetObjectItem(root,"sleep_volt");
 	if(key == 0)
@@ -3037,6 +3219,9 @@ static httpd_handle_t config_server_init(void)
         httpd_register_uri_handler(server, &file_upload);
 		httpd_register_uri_handler(server, &system_reboot);
 		httpd_register_uri_handler(server, &precondition_toggle);
+		httpd_register_uri_handler(server, &ble_scan_uri);
+		httpd_register_uri_handler(server, &ble_button_status_uri);
+		httpd_register_uri_handler(server, &ble_button_action_uri);
 		httpd_register_uri_handler(server, &track_popup);
 		httpd_register_uri_handler(server, &store_canflt_uri);
 		httpd_register_uri_handler(server, &load_canflt_uri);
@@ -3079,6 +3264,9 @@ void config_server_restart(void)
         httpd_register_uri_handler(server, &file_upload);
 		httpd_register_uri_handler(server, &system_reboot);
 		httpd_register_uri_handler(server, &precondition_toggle);
+		httpd_register_uri_handler(server, &ble_scan_uri);
+		httpd_register_uri_handler(server, &ble_button_status_uri);
+		httpd_register_uri_handler(server, &ble_button_action_uri);
 		httpd_register_uri_handler(server, &track_popup);
 		httpd_register_uri_handler(server, &store_canflt_uri);
 		httpd_register_uri_handler(server, &load_canflt_uri);
@@ -3167,6 +3355,19 @@ int8_t config_server_get_ble_config(void)
 		return 1;
 	}
 	else if(strcmp(device_config.ble_status, "disable") == 0)
+	{
+		return 0;
+	}
+	return -1;
+}
+
+int8_t config_server_get_ble_peripherals(void)
+{
+	if(strcmp(device_config.ble_peripherals, "enable") == 0)
+	{
+		return 1;
+	}
+	else if(strcmp(device_config.ble_peripherals, "disable") == 0)
 	{
 		return 0;
 	}
