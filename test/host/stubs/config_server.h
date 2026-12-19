@@ -37,3 +37,17 @@ int8_t config_server_precon_button(void);
 int8_t config_server_precon_mode(void);
 int8_t config_server_precon_press(void);
 int8_t config_server_get_fwd_en(void);
+
+// keep in sync with main/config_server.h
+typedef enum {
+    FWD_MODE_MITM = 0,
+    FWD_MODE_PARALLEL,
+    FWD_MODE_INDEPENDENT,
+} fwd_mode_t;
+
+int8_t config_server_get_fwd_mode(void);
+
+// Which bus carries the I-CAN / M-CAN in Independent mode. Tests that link
+// climate.c define these next to their config_server_get_fwd_mode stub.
+uint8_t config_server_get_ican_bus(void);
+uint8_t config_server_get_mcan_bus(void);

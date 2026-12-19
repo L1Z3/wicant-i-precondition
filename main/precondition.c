@@ -6,6 +6,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "can.h"
+#include "climate.h"
 #include "hsm.h"
 #include "precondition.h"
 #include "persistent_settings.h"
@@ -1601,6 +1602,9 @@ static void precondition_global_tick(sm_t *sm) {
         sm_send_event(&precon_sm, EV_TOGGLE);
     }
 
+    // replay queued remote commands (climate, locks) off the same tick
+    climate_tick();
+
     push_precondition_state();
 }
 
@@ -1832,6 +1836,10 @@ static void precondition_global_rx(sm_t *sm, const twai_message_t *to_push, can_
 
 static fwd_result_t precondition_global_fwd(sm_t *sm, twai_message_t *to_send,
                                             can_bus_t fwd_bus) {
+    fwd_result_t climate_result = climate_fwd_hook(to_send, fwd_bus);
+    if (climate_result != FWD_PASSTHROUGH) {
+        return climate_result;
+    }
     return track_popup_fwd(to_send, fwd_bus);
 }
 
@@ -1919,6 +1927,8 @@ void precondition_tick(void) {
 }
 
 void precondition_can_rx_hook(twai_message_t *to_push, can_bus_t rx_bus) {
+    // remote commands watch the car's answers on both buses
+    climate_rx_hook(to_push, rx_bus);
     sm_rx(&precon_sm, to_push, rx_bus);
 }
 
