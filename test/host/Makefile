@@ -24,6 +24,7 @@ MAIN := ../../main
 FW_FILES := utf8_utf16_converter.c utf8_utf16_converter.h hsm.c hsm.h beep.c beep.h \
 	isotp_tx.c isotp_tx.h track_popup.c track_popup.h \
 	precondition.c precondition.h persistent_settings.c persistent_settings.h \
+	brute_force.c brute_force.h \
 	slcan.c slcan.h
 # firmware sources linked into every test binary (tests that #include a
 # source instead, for introspection, don't list it here)

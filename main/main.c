@@ -58,6 +58,7 @@
 #include "dev_status.h"
 #include "precondition.h"
 #include "beep.h"
+#include "brute_force.h"
 #include "debug_logs.h"
 #include "debug_logs_config.h"
 
@@ -610,6 +611,12 @@ static void temperature_proxy_task(void *arg)
 	}
 }
 
+static void brute_force_lockout_callback(bool locked)
+{
+	wifi_network_set_locked_out(locked);
+	ble_set_locked_out(locked);
+}
+
 void app_main(void)
 {
 	dev_status_init();
@@ -813,6 +820,7 @@ void app_main(void)
 //	}
 
 
+	brute_force_init(brute_force_lockout_callback);
 	wifi_network_init(NULL, NULL);
 	int32_t port = config_server_get_port();
 

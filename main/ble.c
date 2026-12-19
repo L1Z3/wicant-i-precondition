@@ -52,6 +52,7 @@
 #include "dev_status.h"
 #include "hw_config.h"
 #include "ble_ota.h"
+#include "brute_force.h"
 
 /* Attributes State Machine */
 enum
@@ -150,8 +151,15 @@ static esp_ble_adv_data_t heart_rate_scan_rsp_config = {
 
 static uint8_t conn_led = 0;
 static EventGroupHandle_t s_ble_event_group = NULL;
+static bool s_ble_running = false;
+static bool s_ble_lockout = false;
 #define BLE_CONNECTED_BIT 			BIT0
 #define BLE_CONGEST_BIT				BIT1
+
+static bool ble_advertising_allowed(void)
+{
+    return s_ble_running && !s_ble_lockout && !brute_force_is_locked_out();
+}
 esp_ble_gap_ext_adv_params_t ext_adv_params_2M = {
     .type = ESP_BLE_GAP_SET_EXT_ADV_PROP_CONNECTABLE,
     .interval_min = 0x20,
@@ -380,13 +388,13 @@ static void gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param
     switch (event) {
     case ESP_GAP_BLE_SCAN_RSP_DATA_SET_COMPLETE_EVT:
         adv_config_done &= (~SCAN_RSP_CONFIG_FLAG);
-        if (adv_config_done == 0){
+        if (adv_config_done == 0 && ble_advertising_allowed()){
             esp_ble_gap_start_advertising(&heart_rate_adv_params);
         }
         break;
     case ESP_GAP_BLE_ADV_DATA_SET_COMPLETE_EVT:
         adv_config_done &= (~ADV_CONFIG_FLAG);
-        if (adv_config_done == 0){
+        if (adv_config_done == 0 && ble_advertising_allowed()){
             esp_ble_gap_start_advertising(&heart_rate_adv_params);
         }
         break;
@@ -444,8 +452,10 @@ static void gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param
         ESP_LOGI(GATTS_TABLE_TAG, "pair status = %s",param->ble_security.auth_cmpl.success ? "success" : "fail");
         if(!param->ble_security.auth_cmpl.success) {
             ESP_LOGI(GATTS_TABLE_TAG, "fail reason = 0x%x",param->ble_security.auth_cmpl.fail_reason);
+            brute_force_record_failure(BRUTE_FORCE_SOURCE_BLE);
         } else {
             ESP_LOGI(GATTS_TABLE_TAG, "auth mode = %s",esp_auth_req_to_str(param->ble_security.auth_cmpl.auth_mode));
+            brute_force_record_success();
         }
         show_bonded_devices();
         break;
@@ -599,7 +609,9 @@ static void gatts_profile_event_handler(esp_gatts_cb_event_t event,
             gpio_set_level(conn_led, LED_OFF);
             ble_ota_cancel();
             /* start advertising again when missing the connect */
-            esp_ble_gap_start_advertising(&heart_rate_adv_params);
+            if (ble_advertising_allowed()) {
+                esp_ble_gap_start_advertising(&heart_rate_adv_params);
+            }
             break;
         case ESP_GATTS_OPEN_EVT:
             break;
@@ -833,6 +845,10 @@ void ble_init(QueueHandle_t *xTXp_Queue, QueueHandle_t *xRXp_Queue, uint8_t conn
 {
 	esp_err_t ret;
 
+	if (s_ble_running || s_ble_lockout) {
+		return;
+	}
+
 	if(conn_led == 0 && dev_name[0] == 0)
 	{
 		strcpy((char*)dev_name, (char*)uid);
@@ -893,8 +909,11 @@ void ble_init(QueueHandle_t *xTXp_Queue, QueueHandle_t *xRXp_Queue, uint8_t conn
 		ESP_LOGE(GATTS_TABLE_TAG, "gap register error, error code = %x", ret);
 		return;
 	}
+	/* Events from app_register can start advertising, so mark running first. */
+	s_ble_running = true;
 	ret = esp_ble_gatts_app_register(ESP_HEART_RATE_APP_ID);
 	if (ret){
+		s_ble_running = false;
 		ESP_LOGE(GATTS_TABLE_TAG, "gatts app register error, error code = %x", ret);
 		return;
 	}
@@ -950,6 +969,19 @@ void ble_init(QueueHandle_t *xTXp_Queue, QueueHandle_t *xRXp_Queue, uint8_t conn
 
 void ble_disable(void)
 {
+	if (!s_ble_running) {
+		return;
+	}
+	s_ble_running = false;
+	is_connected = false;
+	spp_conn_id = 0xffff;
+	spp_gatts_if = 0xff;
+	if (s_ble_event_group != NULL) {
+		xEventGroupClearBits(s_ble_event_group, BLE_CONNECTED_BIT);
+		xEventGroupClearBits(s_ble_event_group, BLE_CONGEST_BIT);
+	}
+	gpio_set_level(conn_led, LED_OFF);
+	ble_ota_cancel();
 	esp_bluedroid_disable();
 	esp_bluedroid_deinit();
 	esp_bt_controller_disable();
@@ -957,6 +989,29 @@ void ble_disable(void)
 }
 void ble_enable(void)
 {
+	if (s_ble_lockout || !config_server_get_ble_config()) {
+		return;
+	}
 	ble_init(0,0,0,0,0);
 //	esp_bluedroid_enable();
+}
+
+void ble_set_locked_out(bool locked)
+{
+	if (locked) {
+		s_ble_lockout = true;
+		if (s_ble_running) {
+			ESP_LOGW(GATTS_TABLE_TAG, "brute-force lockout: stopping BLE");
+			ble_disable();
+		}
+	} else {
+		if (!s_ble_lockout) {
+			return;
+		}
+		s_ble_lockout = false;
+		if (config_server_get_ble_config() && !s_ble_running) {
+			ESP_LOGW(GATTS_TABLE_TAG, "brute-force lockout expired: restarting BLE");
+			ble_init(0,0,0,0,0);
+		}
+	}
 }

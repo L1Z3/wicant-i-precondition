@@ -26,4 +26,5 @@ bool wifi_network_is_initialized(void);
 void wifi_network_init(char* sta_ssid, char* sta_pass);
 void wifi_network_deinit(void);
 void wifi_network_restart(void);
+void wifi_network_set_locked_out(bool locked);
 #endif

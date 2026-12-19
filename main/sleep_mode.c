@@ -40,6 +40,7 @@
 #include "can.h"
 #include "ble.h"
 #include "wifi_network.h"
+#include "brute_force.h"
 #include "esp_mac.h"
 #include "esp_ota_ops.h"
 #include "nvs.h"
@@ -578,6 +579,7 @@ static void adc_task(void *pvParameters)
 					// Sleep is the one thing allowed to take MITM forwarding
 					// down; waking is a restart, which locks it again
 					can_park();
+					brute_force_suspend();
 					wifi_network_deinit();
 					ble_disable();
 				}
