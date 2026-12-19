@@ -58,6 +58,7 @@
 #include "dev_status.h"
 #include "precondition.h"
 #include "beep.h"
+#include "car_settings.h"
 #include "debug_logs.h"
 #include "debug_logs_config.h"
 
@@ -269,6 +270,7 @@ static void precondition_task(void *arg)
 		if(dev_status_is_bit_set(DEV_AWAKE_BIT))
 		{
 			precondition_tick();
+			egmp_car_settings_tick();
 		}
 		// Doing it this way (rather than a periodic 40ms timer) has the advantage
 		// of ensuring at least 40ms elapse between each tick, even if the task
@@ -424,6 +426,7 @@ static void can_rx_task(void *pvParameters)
             // the single-bus protocols (slcan/realdash/elm327/mqtt) see
             // CAN_BUS_0 traffic only.
             precondition_can_rx_hook(&rx_msg, rx_bus);
+            egmp_car_settings_can_rx_hook(&rx_msg, rx_bus);
             {
                 twai_message_t fwd_msg = rx_msg;
                 can_bus_t fwd_bus;
@@ -662,10 +665,15 @@ void app_main(void)
             derived_mac_addr[0], derived_mac_addr[1], derived_mac_addr[2],
             derived_mac_addr[3], derived_mac_addr[4], derived_mac_addr[5]);
 	
+	// Charge settings must exist before the HTTP server can serve /charge_limit.
+	egmp_car_settings_init();
 	config_server_start(&xmsg_ws_tx_queue, &xMsg_Rx_Queue, CONNECTED_LED_GPIO_NUM, (char*)&uid[0]);
 	// These services read wiring and preconditioning settings during initialization.
 	beep_init();
 	precondition_init();
+	// Elicit a 0x1F9 status echo to populate the charge-limit display; the
+	// tick emits the frames once CAN is up.
+	egmp_car_settings_probe_status();
 	slcan_init(&send_to_host);
 
 	int8_t can_datarate = config_server_get_can_rate();
