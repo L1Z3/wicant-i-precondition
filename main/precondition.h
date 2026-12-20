@@ -93,9 +93,9 @@ typedef struct {
 
 bool egmp_get_door_status(egmp_door_status_t *out);
 
-// Front defrost is 0x148 byte 6 bit 4. Rear defrost is read from the 0x47F
-// HVAC_TOUCH_BUTTONS state word (byte 2 bit 6 is cleared while rear defrost is
-// latched). They are separate frames and can arrive independently.
+// Front defrost is DATC_FrDfgSta in 0x383 (DATC_06_200ms). Rear defrost is
+// DATC_RrDfgOpSta in 0x147 (the split DATC_01_20ms frame). Both are operating
+// states, not the head-unit button words.
 typedef struct {
     bool on;
     int64_t updated_at_us;

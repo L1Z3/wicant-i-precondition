@@ -261,17 +261,19 @@ static bool is_utility_request(const twai_message_t *frame) {
 #define DOOR_REAR_RIGHT_OPEN_INDEX 7U
 #define DOOR_REAR_RIGHT_OPEN_MASK 0x01U
 
-// Defrost state. 0x148 (DATC_19_100ms_4) byte 6 bit 4 is the front-defrost
-// state observed in both the in-car and remote captures. The rear latch is
-// visible on 0x47F (HVAC_TOUCH_BUTTONS) byte 2 bit 6 cleared.
-#define FRONT_DEFROST_FRAME_ID 0x148U
+// Defrost state. Front is DATC_FrDfgSta (0x383, DATC_06_200ms byte 4 bits 3-4).
+// Rear is DATC_RrDfgOpSta (0x147, the split DATC_01_20ms frame, byte 1 bits 6-7).
+// Value 1 means on; these are operating states, not button words.
+#define FRONT_DEFROST_FRAME_ID 0x383U
 #define FRONT_DEFROST_DATA_LENGTH 8U
-#define FRONT_DEFROST_INDEX 5U
-#define FRONT_DEFROST_MASK 0x10U
-#define REAR_DEFROST_FRAME_ID 0x47FU
+#define FRONT_DEFROST_INDEX 4U
+#define FRONT_DEFROST_SHIFT 3U
+#define FRONT_DEFROST_MASK 0x03U
+#define REAR_DEFROST_FRAME_ID 0x147U
 #define REAR_DEFROST_DATA_LENGTH 8U
-#define REAR_DEFROST_INDEX 2U
-#define REAR_DEFROST_MASK 0x40U
+#define REAR_DEFROST_INDEX 1U
+#define REAR_DEFROST_SHIFT 6U
+#define REAR_DEFROST_MASK 0x03U
 
 // Official DATC4 frame (219054.dbc, 0x5F8) byte 7, 0.5 C per count, -40 C.
 // Not seen in the Ioniq 5 captures, but decode it when a car broadcasts it.
@@ -1860,7 +1862,8 @@ static void precondition_global_rx(sm_t *sm, const twai_message_t *to_push, can_
     if (to_push->identifier == FRONT_DEFROST_FRAME_ID
             && to_push->data_length_code >= FRONT_DEFROST_DATA_LENGTH) {
         egmp_defrost_status_t front = {
-            .on = (to_push->data[FRONT_DEFROST_INDEX] & FRONT_DEFROST_MASK) != 0U,
+            .on = ((to_push->data[FRONT_DEFROST_INDEX] >> FRONT_DEFROST_SHIFT)
+                   & FRONT_DEFROST_MASK) == 1U,
             .updated_at_us = sm_now(sm),
         };
 
@@ -1870,7 +1873,8 @@ static void precondition_global_rx(sm_t *sm, const twai_message_t *to_push, can_
     if (to_push->identifier == REAR_DEFROST_FRAME_ID
             && to_push->data_length_code >= REAR_DEFROST_DATA_LENGTH) {
         egmp_defrost_status_t rear = {
-            .on = (to_push->data[REAR_DEFROST_INDEX] & REAR_DEFROST_MASK) == 0U,
+            .on = ((to_push->data[REAR_DEFROST_INDEX] >> REAR_DEFROST_SHIFT)
+                   & REAR_DEFROST_MASK) == 1U,
             .updated_at_us = sm_now(sm),
         };
 
