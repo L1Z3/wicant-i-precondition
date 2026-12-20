@@ -19,6 +19,7 @@ Usage:
 """
 
 import argparse
+import gzip
 import os
 import re
 import sys
@@ -351,11 +352,21 @@ def minify_html(src_path, dst_path, defines=None):
     with open(dst_path, "w", encoding="utf-8", newline="\n") as f:
         f.write(minified)
 
+    # Also emit a gzip copy for embedding in the firmware; the browser
+    # decompresses it, so the device only pays flash and wire time.
+    gz_path = dst_path + ".gz"
+    with open(dst_path, "rb") as f_in, gzip.open(gz_path, "wb", compresslevel=9) as f_out:
+        f_out.write(f_in.read())
+
     orig_sz = os.path.getsize(src_path)
     min_sz = os.path.getsize(dst_path)
-    saved = orig_sz - min_sz
-    pct = (saved / orig_sz) * 100 if orig_sz > 0 else 0
-    print(f"Minified {src_path} -> {dst_path}: {orig_sz:,} B -> {min_sz:,} B (Saved {saved:,} B / {saved/1024:.1f} KB, -{pct:.1f}%)")
+    gz_sz = os.path.getsize(gz_path)
+    min_saved = orig_sz - min_sz
+    min_pct = (min_saved / orig_sz) * 100 if orig_sz > 0 else 0
+    gz_saved = min_sz - gz_sz
+    gz_pct = (gz_saved / min_sz) * 100 if min_sz > 0 else 0
+    print(f"Minified {src_path} -> {dst_path}: {orig_sz:,} B -> {min_sz:,} B (Saved {min_saved:,} B / {min_saved/1024:.1f} KB, -{min_pct:.1f}%)")
+    print(f"Gzipped  {dst_path} -> {gz_path}: {min_sz:,} B -> {gz_sz:,} B (Saved {gz_saved:,} B / {gz_saved/1024:.1f} KB, -{gz_pct:.1f}%)")
 
 
 def _parse_define(value):
