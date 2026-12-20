@@ -1543,7 +1543,7 @@
                             style="display: none; margin-top: 6px; font-weight: normal; color: #b8860b;"></div>
                     </td>
                 </tr>
-                <tr class="can1_row" style="display:none">
+                <tr class="can1_row" id="climate_options_row" style="display:none">
                     <td>Climate Options:</td>
                     <td>
                         <label style="font-weight: normal; margin-right: 12px;">
@@ -1560,7 +1560,7 @@
                         </label>
                     </td>
                 </tr>
-                <tr class="can1_row" style="display:none">
+                <tr class="can1_row" id="climate_temperature_row" style="display:none">
                     <td>Climate Temperature:</td>
                     <td>
                         <input id="climate_temp" name="climate_temp" type="number"
@@ -2844,6 +2844,7 @@ function loadAutoTable(jsonData) {
 		const xhttp = new XMLHttpRequest();
 		xhttp.onload = function() {
 			var obj = JSON.parse(this.responseText);
+			canBusCount = obj.can_bus_count || 0;
 			pinConfigured = !!obj.pin_configured;
 			updatePinState();
 			if(obj.wifi_mode == "APStation") {
@@ -3388,6 +3389,7 @@ function loadAutoTable(jsonData) {
 	// mode.
 	var climateGateMode = "mitm";
 	var climateIcanLatch = false;
+	var canBusCount = 0;
 	var climateCommandReleaseTimer = null;
 	var climateStatusPollTimer = null;
 	const CLIMATE_COMMAND_SETTLE_MS = 12000;
@@ -3408,6 +3410,7 @@ function loadAutoTable(jsonData) {
 			climateCommandReleaseTimer = null;
 		}
 		const independent = climateGateMode === "independent";
+		const climateRowsVisible = independent && canBusCount > 1;
 		const startGated = active || !independent || climateIcanLatch;
 		const stopGated = active || !independent || climateIcanLatch;
 		for (const id of ["remote_command_0",
@@ -3421,6 +3424,18 @@ function loadAutoTable(jsonData) {
 		const stop = document.getElementById("remote_command_1");
 		if (stop) {
 			stop.disabled = stopGated;
+		}
+		for (const id of ["remote_command_0", "remote_command_1"]) {
+			const button = document.getElementById(id);
+			if (button) {
+				button.style.display = climateRowsVisible ? "" : "none";
+			}
+		}
+		for (const id of ["climate_options_row", "climate_temperature_row"]) {
+			const row = document.getElementById(id);
+			if (row) {
+				row.style.display = climateRowsVisible ? "" : "none";
+			}
 		}
 		// lock/unlock are M-CAN only; disabled only while a replay runs
 		for (const id of ["remote_command_2", "remote_command_3"]) {
