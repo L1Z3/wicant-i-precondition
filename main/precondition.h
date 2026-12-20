@@ -79,6 +79,41 @@ typedef struct {
 
 bool egmp_get_battery_heater_power(egmp_battery_heater_t *out);
 
+// Body status from 0x411: doors_unlocked is byte 2 bit 6. The four door-open
+// signals are byte 3 bit 0 (driver), byte 4 bit 2 (passenger), byte 6 bit 4
+// (rear left) and byte 7 bit 0 (rear right).
+typedef struct {
+    bool unlocked;
+    bool driver_open;
+    bool passenger_open;
+    bool rear_left_open;
+    bool rear_right_open;
+    int64_t updated_at_us;
+} egmp_door_status_t;
+
+bool egmp_get_door_status(egmp_door_status_t *out);
+
+// Front defrost is 0x148 byte 6 bit 4. Rear defrost is read from the 0x47F
+// HVAC_TOUCH_BUTTONS state word (byte 2 bit 6 is cleared while rear defrost is
+// latched). They are separate frames and can arrive independently.
+typedef struct {
+    bool on;
+    int64_t updated_at_us;
+} egmp_defrost_status_t;
+
+bool egmp_get_front_defrost(egmp_defrost_status_t *out);
+bool egmp_get_rear_defrost(egmp_defrost_status_t *out);
+
+// Cabin temperature from the official DATC4 definition (0x5F8 byte 7): raw is
+// 0.5 C per count with a -40 C offset. This frame is not present in the Ioniq
+// 5 captures, so the getter stays false until a car actually sends it.
+typedef struct {
+    int16_t deci_c;
+    int64_t updated_at_us;
+} egmp_cabin_temperature_t;
+
+bool egmp_get_cabin_temperature(egmp_cabin_temperature_t *out);
+
 // E-GMP model identified from the precondition status frame. The web UI's
 // button filter uses it when the vehicle setting is "auto"; an Ioniq 6 also gets
 // a longer start timeout and its own popup fallback media type.

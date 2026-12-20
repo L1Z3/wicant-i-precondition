@@ -1433,6 +1433,58 @@ char *config_server_get_status_json(bool remove_sensitive_info)
         cJSON_AddBoolToObject(root, "battery_heater_valid", false);
 	}
 
+	egmp_door_status_t door;
+	if (egmp_get_door_status(&door)) {
+        int64_t age_us = esp_timer_get_time() - door.updated_at_us;
+
+        cJSON_AddBoolToObject(root, "door_status_valid", true);
+        cJSON_AddBoolToObject(root, "doors_unlocked", door.unlocked);
+        cJSON_AddBoolToObject(root, "driver_door_open", door.driver_open);
+        cJSON_AddBoolToObject(root, "passenger_door_open", door.passenger_open);
+        cJSON_AddBoolToObject(root, "rear_left_door_open", door.rear_left_open);
+        cJSON_AddBoolToObject(root, "rear_right_door_open", door.rear_right_open);
+        cJSON_AddNumberToObject(root, "door_status_age_ms",
+                                age_us >= 0 ? age_us / 1000 : 0);
+	} else {
+        cJSON_AddBoolToObject(root, "door_status_valid", false);
+	}
+
+	egmp_defrost_status_t front_defrost;
+	if (egmp_get_front_defrost(&front_defrost)) {
+        int64_t age_us = esp_timer_get_time() - front_defrost.updated_at_us;
+
+        cJSON_AddBoolToObject(root, "front_defrost_valid", true);
+        cJSON_AddBoolToObject(root, "front_defrost_on", front_defrost.on);
+        cJSON_AddNumberToObject(root, "front_defrost_age_ms",
+                                age_us >= 0 ? age_us / 1000 : 0);
+	} else {
+        cJSON_AddBoolToObject(root, "front_defrost_valid", false);
+	}
+
+	egmp_defrost_status_t rear_defrost;
+	if (egmp_get_rear_defrost(&rear_defrost)) {
+        int64_t age_us = esp_timer_get_time() - rear_defrost.updated_at_us;
+
+        cJSON_AddBoolToObject(root, "rear_defrost_valid", true);
+        cJSON_AddBoolToObject(root, "rear_defrost_on", rear_defrost.on);
+        cJSON_AddNumberToObject(root, "rear_defrost_age_ms",
+                                age_us >= 0 ? age_us / 1000 : 0);
+	} else {
+        cJSON_AddBoolToObject(root, "rear_defrost_valid", false);
+	}
+
+	egmp_cabin_temperature_t cabin_temp;
+	if (egmp_get_cabin_temperature(&cabin_temp)) {
+        int64_t age_us = esp_timer_get_time() - cabin_temp.updated_at_us;
+
+        cJSON_AddBoolToObject(root, "cabin_temp_valid", true);
+        cJSON_AddNumberToObject(root, "cabin_temp_c", cabin_temp.deci_c / 10.0);
+        cJSON_AddNumberToObject(root, "cabin_temp_age_ms",
+                                age_us >= 0 ? age_us / 1000 : 0);
+	} else {
+        cJSON_AddBoolToObject(root, "cabin_temp_valid", false);
+	}
+
 	precondition_state_t pstate;
 	if (precondition_get_state(&pstate)) {
         cJSON_AddBoolToObject(root, "precondition_requested", pstate.requested);

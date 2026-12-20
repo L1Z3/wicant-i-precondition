@@ -245,6 +245,40 @@ static bool is_utility_request(const twai_message_t *frame) {
 // per count: 0x00 outside preconditioning, ~0x32-0x35 while 0x2AD reads 0x15.
 #define BATTERY_HEATER_POWER_INDEX 2U
 
+// 0x411 Body_Status: door lock and open bits. Values are in the Ioniq 5 / EV6
+// bit-level DBCs (ev6-2024.dbc). Keep the whole frame together so lock and
+// open status have one timestamp.
+#define DOOR_STATUS_FRAME_ID 0x411U
+#define DOOR_STATUS_DATA_LENGTH 8U
+#define DOOR_LOCK_UNLOCKED_INDEX 2U
+#define DOOR_LOCK_UNLOCKED_MASK 0x40U
+#define DOOR_DRIVER_OPEN_INDEX 3U
+#define DOOR_DRIVER_OPEN_MASK 0x01U
+#define DOOR_PASSENGER_OPEN_INDEX 4U
+#define DOOR_PASSENGER_OPEN_MASK 0x04U
+#define DOOR_REAR_LEFT_OPEN_INDEX 6U
+#define DOOR_REAR_LEFT_OPEN_MASK 0x10U
+#define DOOR_REAR_RIGHT_OPEN_INDEX 7U
+#define DOOR_REAR_RIGHT_OPEN_MASK 0x01U
+
+// Defrost state. 0x148 (DATC_19_100ms_4) byte 6 bit 4 is the front-defrost
+// state observed in both the in-car and remote captures. The rear latch is
+// visible on 0x47F (HVAC_TOUCH_BUTTONS) byte 2 bit 6 cleared.
+#define FRONT_DEFROST_FRAME_ID 0x148U
+#define FRONT_DEFROST_DATA_LENGTH 8U
+#define FRONT_DEFROST_INDEX 5U
+#define FRONT_DEFROST_MASK 0x10U
+#define REAR_DEFROST_FRAME_ID 0x47FU
+#define REAR_DEFROST_DATA_LENGTH 8U
+#define REAR_DEFROST_INDEX 2U
+#define REAR_DEFROST_MASK 0x40U
+
+// Official DATC4 frame (219054.dbc, 0x5F8) byte 7, 0.5 C per count, -40 C.
+// Not seen in the Ioniq 5 captures, but decode it when a car broadcasts it.
+#define CABIN_TEMP_FRAME_ID 0x5F8U
+#define CABIN_TEMP_DATA_LENGTH 8U
+#define CABIN_TEMP_INDEX 7U
+
 // Charging power: 0x3B7 (OBC_02_200ms_2) byte 3, 0.1 kW per count. Measured, not
 // a negotiated limit: 0x60 = 9.6 kW, 0x5F = 9.5 kW and 0x0E = 1.4 kW across
 // three captures whose real draw differs by 6.9x, and it ramps 0 -> 95 over ~14 s
@@ -546,6 +580,10 @@ static QueueHandle_t battery_soc_queue = NULL;
 static QueueHandle_t ac_charging_power_queue = NULL;
 static QueueHandle_t dc_charging_power_queue = NULL;
 static QueueHandle_t battery_heater_queue = NULL;
+static QueueHandle_t door_status_queue = NULL;
+static QueueHandle_t front_defrost_queue = NULL;
+static QueueHandle_t rear_defrost_queue = NULL;
+static QueueHandle_t cabin_temperature_queue = NULL;
 static QueueHandle_t car_model_queue = NULL;
 static QueueHandle_t car_power_queue = NULL;
 static QueueHandle_t precondition_state_queue = NULL;
@@ -1805,6 +1843,50 @@ static void precondition_global_rx(sm_t *sm, const twai_message_t *to_push, can_
         xQueueOverwrite(dc_charging_power_queue, &dc_charging_power);
     }
 
+    if (to_push->identifier == DOOR_STATUS_FRAME_ID
+            && to_push->data_length_code >= DOOR_STATUS_DATA_LENGTH) {
+        egmp_door_status_t door = {
+            .unlocked = (to_push->data[DOOR_LOCK_UNLOCKED_INDEX] & DOOR_LOCK_UNLOCKED_MASK) != 0U,
+            .driver_open = (to_push->data[DOOR_DRIVER_OPEN_INDEX] & DOOR_DRIVER_OPEN_MASK) != 0U,
+            .passenger_open = (to_push->data[DOOR_PASSENGER_OPEN_INDEX] & DOOR_PASSENGER_OPEN_MASK) != 0U,
+            .rear_left_open = (to_push->data[DOOR_REAR_LEFT_OPEN_INDEX] & DOOR_REAR_LEFT_OPEN_MASK) != 0U,
+            .rear_right_open = (to_push->data[DOOR_REAR_RIGHT_OPEN_INDEX] & DOOR_REAR_RIGHT_OPEN_MASK) != 0U,
+            .updated_at_us = sm_now(sm),
+        };
+
+        xQueueOverwrite(door_status_queue, &door);
+    }
+
+    if (to_push->identifier == FRONT_DEFROST_FRAME_ID
+            && to_push->data_length_code >= FRONT_DEFROST_DATA_LENGTH) {
+        egmp_defrost_status_t front = {
+            .on = (to_push->data[FRONT_DEFROST_INDEX] & FRONT_DEFROST_MASK) != 0U,
+            .updated_at_us = sm_now(sm),
+        };
+
+        xQueueOverwrite(front_defrost_queue, &front);
+    }
+
+    if (to_push->identifier == REAR_DEFROST_FRAME_ID
+            && to_push->data_length_code >= REAR_DEFROST_DATA_LENGTH) {
+        egmp_defrost_status_t rear = {
+            .on = (to_push->data[REAR_DEFROST_INDEX] & REAR_DEFROST_MASK) == 0U,
+            .updated_at_us = sm_now(sm),
+        };
+
+        xQueueOverwrite(rear_defrost_queue, &rear);
+    }
+
+    if (to_push->identifier == CABIN_TEMP_FRAME_ID
+            && to_push->data_length_code >= CABIN_TEMP_DATA_LENGTH) {
+        egmp_cabin_temperature_t cabin = {
+            .deci_c = (int16_t)((int16_t)to_push->data[CABIN_TEMP_INDEX] * 5 - 400),
+            .updated_at_us = sm_now(sm),
+        };
+
+        xQueueOverwrite(cabin_temperature_queue, &cabin);
+    }
+
     int8_t precon_button_type = precon_config.button_type;
     if (precon_button_type == BUTTON_DISABLED) {
         // activation button disabled in config; don't listen for any button press
@@ -1908,6 +1990,14 @@ void precondition_init(void) {
     configASSERT(dc_charging_power_queue != NULL);
     battery_heater_queue = xQueueCreate(1, sizeof(egmp_battery_heater_t));
     configASSERT(battery_heater_queue != NULL);
+    door_status_queue = xQueueCreate(1, sizeof(egmp_door_status_t));
+    configASSERT(door_status_queue != NULL);
+    front_defrost_queue = xQueueCreate(1, sizeof(egmp_defrost_status_t));
+    configASSERT(front_defrost_queue != NULL);
+    rear_defrost_queue = xQueueCreate(1, sizeof(egmp_defrost_status_t));
+    configASSERT(rear_defrost_queue != NULL);
+    cabin_temperature_queue = xQueueCreate(1, sizeof(egmp_cabin_temperature_t));
+    configASSERT(cabin_temperature_queue != NULL);
     car_model_queue = xQueueCreate(1, sizeof(egmp_car_model_t));
     configASSERT(car_model_queue != NULL);
     car_power_queue = xQueueCreate(1, sizeof(egmp_car_power_t));
@@ -1979,6 +2069,38 @@ bool egmp_get_battery_heater_power(egmp_battery_heater_t *out) {
     }
 
     return xQueuePeek(battery_heater_queue, out, 0) == pdTRUE;
+}
+
+bool egmp_get_door_status(egmp_door_status_t *out) {
+    if (out == NULL || door_status_queue == NULL) {
+        return false;
+    }
+
+    return xQueuePeek(door_status_queue, out, 0) == pdTRUE;
+}
+
+bool egmp_get_front_defrost(egmp_defrost_status_t *out) {
+    if (out == NULL || front_defrost_queue == NULL) {
+        return false;
+    }
+
+    return xQueuePeek(front_defrost_queue, out, 0) == pdTRUE;
+}
+
+bool egmp_get_rear_defrost(egmp_defrost_status_t *out) {
+    if (out == NULL || rear_defrost_queue == NULL) {
+        return false;
+    }
+
+    return xQueuePeek(rear_defrost_queue, out, 0) == pdTRUE;
+}
+
+bool egmp_get_cabin_temperature(egmp_cabin_temperature_t *out) {
+    if (out == NULL || cabin_temperature_queue == NULL) {
+        return false;
+    }
+
+    return xQueuePeek(cabin_temperature_queue, out, 0) == pdTRUE;
 }
 
 bool egmp_get_car_power(egmp_car_power_t *out) {

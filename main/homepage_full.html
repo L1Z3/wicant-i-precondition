@@ -644,6 +644,22 @@
                     <td><div id="battery_heater_status">Waiting for CAN data&nbsp;</div></td>
                 </tr>
                 <tr>
+                    <td>Door Lock:</td>
+                    <td><div id="door_lock_status">Waiting for CAN data&nbsp;</div></td>
+                </tr>
+                <tr>
+                    <td>Door Open:</td>
+                    <td><div id="door_open_status">Waiting for CAN data&nbsp;</div></td>
+                </tr>
+                <tr>
+                    <td>Cabin Temperature:</td>
+                    <td><div id="cabin_temp_status">Not available&nbsp;</div></td>
+                </tr>
+                <tr>
+                    <td>Defroster:</td>
+                    <td><div id="defroster_status">Waiting for CAN data&nbsp;</div></td>
+                </tr>
+                <tr>
                     <td>Preconditioning Requested:</td>
                     <td><div id="precondition_requested_status">Loading...&nbsp;</div></td>
                 </tr>
@@ -2937,6 +2953,37 @@ function loadAutoTable(jsonData) {
 				document.getElementById("battery_heater_status").textContent = `${Number(obj.battery_heater_kw).toFixed(1)} kW; (${formatAge(obj.battery_heater_age_ms)} ago)`;
 			} else {
 				document.getElementById("battery_heater_status").textContent = "Waiting for CAN data";
+			}
+			if (obj.door_status_valid) {
+				document.getElementById("door_lock_status").textContent =
+					`${obj.doors_unlocked ? "Unlocked" : "Locked"}; (${formatAge(obj.door_status_age_ms)} ago)`;
+				const openDoors = [];
+				if (obj.driver_door_open) openDoors.push("Driver");
+				if (obj.passenger_door_open) openDoors.push("Passenger");
+				if (obj.rear_left_door_open) openDoors.push("Rear left");
+				if (obj.rear_right_door_open) openDoors.push("Rear right");
+				document.getElementById("door_open_status").textContent =
+					`${openDoors.length ? `${openDoors.join(", ")} open` : "All closed"}; (${formatAge(obj.door_status_age_ms)} ago)`;
+			} else {
+				document.getElementById("door_lock_status").textContent = "Waiting for CAN data";
+				document.getElementById("door_open_status").textContent = "Waiting for CAN data";
+			}
+			if (obj.cabin_temp_valid) {
+				document.getElementById("cabin_temp_status").textContent =
+					`${formatBatteryTemperature(obj.cabin_temp_c, obj.battery_temp_unit)}; (${formatAge(obj.cabin_temp_age_ms)} ago)`;
+			} else {
+				document.getElementById("cabin_temp_status").textContent = "Not available on this vehicle";
+			}
+			if (obj.front_defrost_valid || obj.rear_defrost_valid) {
+				const front = obj.front_defrost_valid
+					? `Front ${obj.front_defrost_on ? "on" : "off"}`
+					: "Front unknown";
+				const rear = obj.rear_defrost_valid
+					? `Rear ${obj.rear_defrost_on ? "on" : "off"}`
+					: "Rear unknown";
+				document.getElementById("defroster_status").textContent = `${front}; ${rear}`;
+			} else {
+				document.getElementById("defroster_status").textContent = "Waiting for CAN data";
 			}
 			document.getElementById("precondition_requested_status").textContent = obj.precondition_requested ? "Yes" : "No";
 			document.getElementById("precondition_active_status").textContent = obj.precondition_starting ? "Starting" : (obj.precondition_active ? "Yes" : "No");
