@@ -84,7 +84,8 @@ typedef struct {
 // mode: 1 = low-voltage sleep, 2 = car-off sleep, anything else = never.
 // bus_sleep: Smart Sleep, as sleep_policy_setup() sets it up. car_on_pin:
 // the car-on sense wire is high (false on boards without one). car_ready: the
-// CAN-derived READY state. bus_idle: no frame for SLEEP_BUS_IDLE_US.
+// CAN-derived car power state, READY or above. bus_idle: no frame for
+// SLEEP_BUS_IDLE_US.
 // Exactly at the voltage threshold neither is wanted, which keeps the state.
 static inline sleep_decision_t sleep_policy_decide(uint8_t mode, bool bus_sleep, float vbatt,
 												   float sleep_volt, bool car_on_pin,
@@ -104,9 +105,9 @@ static inline sleep_decision_t sleep_policy_decide(uint8_t mode, bool bus_sleep,
 		// only while the car's network is, which bounds its draw, so the
 		// battery voltage doesn't matter: sleeping on it while the network
 		// is live would cut the head unit off, and its next frame would wake
-		// the board again. READY is left out too: only a frame updates it,
-		// so on quiet buses it keeps its last value, and a stale READY would
-		// keep the board awake for good.
+		// the board again. The car power state is left out too: only a frame
+		// updates it, so on quiet buses it keeps its last value, and a stale
+		// READY would keep the board awake for good.
 		d.sleep = bus_idle && !car_on_pin;
 		d.wake = !bus_idle || car_on_pin;
 	}
