@@ -1563,6 +1563,7 @@ char *config_server_get_status_json(bool remove_sensitive_info)
 		// A charging session: 0x038 byte 0 = 0x06 plus a live AC (0x3B7) or
 		// DC (0x30E) charge-power sample. `plugged_in` is the old name, kept
 		// for a release so external pages/scripts reading it do not break.
+        // Worth replacing `plugged_in` with a real plugged-in indicator later.
 		const bool charging = car_power.state == CAR_POWER_STATE_CHARGING_SESSION;
 		cJSON_AddBoolToObject(root, "charging_session", charging);
 		cJSON_AddBoolToObject(root, "plugged_in", charging);
@@ -3086,6 +3087,7 @@ void vrestartTimerCallback( TimerHandle_t xTimer )
 static uint8_t fs_loaded_flag = 0;
 static httpd_config_t config = HTTPD_DEFAULT_CONFIG();
 // Register every HTTP route, shared by the initial start and a restart.
+// This was done nearly identically twice, so changed to a function.
 static void config_server_register_uri_handlers(httpd_handle_t httpd)
 {
     httpd_register_uri_handler(httpd, &index_uri);
@@ -3804,4 +3806,3 @@ int8_t config_server_precon_press(void)
 	}
 	return PRESS_SHORT;
 }
-
