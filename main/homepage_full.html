@@ -1216,14 +1216,11 @@
                             <!-- /eb-fd -->
                             <option value="disable">Disable</option>
                         </select>
+                        <!-- eb-fd -->
+                        <div id="sleep_smart_hint" style="font-size: 0.85rem; color: #555; margin-top: 4px;"></div>
+                        <!-- /eb-fd -->
                     </td>
                 </tr>
-                <!-- eb-fd -->
-                <tr id="sleep_smart_hint_row" style="display:none;">
-                    <td></td>
-                    <td id="sleep_smart_hint"></td>
-                </tr>
-                <!-- /eb-fd -->
                 <tr>
                     <td>Sleep Voltage:</td>
                     <td class="slider-container">
@@ -1524,9 +1521,9 @@
             const smartRuns = sleepStatus == 'smart'
                 && document.getElementById("can_fwd_mode").value == 'mitm';
             slidersOff = slidersOff || smartRuns;
-            document.getElementById("sleep_smart_hint_row").style.display = (sleepStatus == 'smart') ? "" : "none";
+            document.getElementById("sleep_smart_hint").style.display = (sleepStatus == 'smart') ? "" : "none";
             document.getElementById("sleep_smart_hint").textContent = smartRuns
-                ? "Sleeps 10 s after the last CAN frame on either bus, and wakes on the next one. Sleep Voltage and Sleep After don't apply."
+                ? "Sleeps 10 s after the last CAN frame on either bus, and wakes on the next one. Sleep will kill an active SLCAN/SavvyCAN connection."
                 : "Needs MITM forwarding. Until then it works as Car Power-Aware Sleep.";
             /* /eb-fd */
             document.getElementById("sleep_volt").disabled = slidersOff;
