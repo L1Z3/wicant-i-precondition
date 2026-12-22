@@ -22,13 +22,13 @@ if(NOT CMAKE_SCRIPT_MODE_FILE)
     # controls the selected board cannot use.
     if(HARDWARE_VER_NAME STREQUAL "v300")
         set(WEB_UI_DEFINES -DCAN_BUS_COUNT=1 -DHW_HAS_CAR_ON_SENSE=0
-                           -DHW_HAS_MCP2515=0 -DHW_HAS_MCP2518FD=0)
+                           -DHW_HAS_MCP2515=0 -DHW_HAS_MCP2518FD=0 -Deb-fd=0)
     elseif(HARDWARE_VER_NAME STREQUAL "proto")
         set(WEB_UI_DEFINES -DCAN_BUS_COUNT=2 -DHW_HAS_CAR_ON_SENSE=1
-                           -DHW_HAS_MCP2515=1 -DHW_HAS_MCP2518FD=0)
+                           -DHW_HAS_MCP2515=1 -DHW_HAS_MCP2518FD=0 -Deb-fd=0)
     elseif(HARDWARE_VER_NAME STREQUAL "eb-fd")
         set(WEB_UI_DEFINES -DCAN_BUS_COUNT=2 -DHW_HAS_CAR_ON_SENSE=1
-                           -DHW_HAS_MCP2515=0 -DHW_HAS_MCP2518FD=1)
+                           -DHW_HAS_MCP2515=0 -DHW_HAS_MCP2518FD=1 -Deb-fd=1)
     else()
         message(FATAL_ERROR "Unknown HARDWARE_VER_NAME '${HARDWARE_VER_NAME}'")
     endif()
