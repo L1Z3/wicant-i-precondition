@@ -440,6 +440,7 @@ int32_t config_server_get_port(void)
 
 static esp_err_t index_handler(httpd_req_t *req)
 {
+    sleep_mode_activity();
     httpd_resp_set_type(req, "text/html");
     
     const size_t homepage_size = homepage_end - homepage_start;
@@ -560,6 +561,7 @@ static int config_keep_stored_secrets(const char *body, size_t len, char **out)
 
 static esp_err_t store_config_handler(httpd_req_t *req)
 {
+    sleep_mode_activity();
     char *buf = NULL;
     size_t buf_size = req->content_len;
 
@@ -925,6 +927,7 @@ static esp_err_t load_car_config_handler(httpd_req_t *req)
 
 static esp_err_t system_reboot_handler(httpd_req_t *req)
 {
+    sleep_mode_activity();
 	const char *resp_str = "Configuration saved! Rebooting...";
     httpd_resp_send(req, resp_str, HTTPD_RESP_USE_STRLEN);
 
@@ -1514,6 +1517,7 @@ static async_resp_arg_t rsp_arg;
  */
 static esp_err_t ws_handler(httpd_req_t *req)
 {
+    sleep_mode_activity();
     if (req->method == HTTP_GET)
     {
 //        ESP_LOGI(TAG, "Handshake done, the new connection was opened");
@@ -1618,7 +1622,7 @@ static bool app_variant(const esp_app_desc_t *app, char *out, size_t out_len)
 }
 
 /* Handler to upload a file onto the server */
-static esp_err_t upload_post_handler(httpd_req_t *req)
+static esp_err_t upload_post_handler_impl(httpd_req_t *req)
 {
     char filepath[FILE_PATH_MAX];
     uint32_t total_size = 0;
@@ -1883,6 +1887,16 @@ static esp_err_t upload_post_handler(httpd_req_t *req)
 #endif
     httpd_resp_sendstr(req, "File uploaded successfully");
     return ESP_OK;
+}
+
+static esp_err_t upload_post_handler(httpd_req_t *req)
+{
+    sleep_mode_ota_busy(true);
+    esp_err_t ret = upload_post_handler_impl(req);
+    sleep_mode_ota_busy(false);
+    // The upload may have taken longer than the activity timeout.
+    sleep_mode_activity();
+    return ret;
 }
 
 static esp_err_t upload_car_data_handler(httpd_req_t *req)

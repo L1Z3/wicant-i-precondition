@@ -32,6 +32,12 @@ int8_t sleep_mode_get_car_on_sense_voltage(float *val);
 // Whether AutoPID may poll: false only in Smart Sleep, while the car looks off
 // or the buses are parked (see sleep_policy_polling_allowed())
 bool sleep_mode_polling_allowed(void);
+// Interface requests that must run to completion call this (page load, config
+// save, reboot, monitor connection, inbound TCP/UDP data): sleep is held off
+// for 60 s after the last one.
+void sleep_mode_activity(void);
+// An OTA upload holds sleep off while it is in progress.
+void sleep_mode_ota_busy(bool busy);
 
 // PWR_12V_7 on/off threshold in harness volts, after ADC divider scaling.
 // Used by car-off sleep on boards with the car-on sense pin.

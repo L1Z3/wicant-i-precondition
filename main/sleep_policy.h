@@ -159,4 +159,18 @@ static inline bool sleep_policy_polling_allowed(bool bus_sleep, float vbatt, boo
 	return !bus_sleep || (!parked && (car_on_pin || vbatt > SLEEP_CHARGING_V));
 }
 
+// Interface activity holds sleep off for this long after the last request.
+// An OTA upload holds it off for its whole duration, which can be longer.
+#define SLEEP_ACTIVITY_TIMEOUT_MS 60000u
+
+// Whether handler activity (web/TCP/OTA) blocks sleep. ota_busy covers an
+// upload in progress; otherwise any activity in the last
+// SLEEP_ACTIVITY_TIMEOUT_MS does. now_ms and last_activity_ms may wrap.
+static inline bool sleep_policy_activity_busy(uint32_t now_ms, uint32_t last_activity_ms,
+											  bool activity_seen, bool ota_busy)
+{
+	return ota_busy || (activity_seen &&
+						(uint32_t)(now_ms - last_activity_ms) < SLEEP_ACTIVITY_TIMEOUT_MS);
+}
+
 #endif

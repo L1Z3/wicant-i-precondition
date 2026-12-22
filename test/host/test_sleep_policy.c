@@ -162,5 +162,17 @@ int main(void) {
     CHECK(SLEEP_TIMER_US == 2000000ULL);
     CHECK(SLEEP_BUS_TIMER_US == 60000000ULL);
 
+    // Web/TCP/UDP activity holds sleep off for 60 s, and an OTA upload holds
+    // it off regardless. Ticks may wrap.
+    CHECK(!sleep_policy_activity_busy(1000, 0, false, false));
+    CHECK(sleep_policy_activity_busy(1000, 0, false, true));
+    CHECK(sleep_policy_activity_busy(1000, 1000, true, false));
+    CHECK(sleep_policy_activity_busy(1000 + SLEEP_ACTIVITY_TIMEOUT_MS - 1, 1000, true, false));
+    CHECK(!sleep_policy_activity_busy(1000 + SLEEP_ACTIVITY_TIMEOUT_MS, 1000, true, false));
+    CHECK(sleep_policy_activity_busy(1000, 0xFFFFFFFFu - 1000, true, false));
+    CHECK(!sleep_policy_activity_busy(0xFFFFFFFFu - 1000 + SLEEP_ACTIVITY_TIMEOUT_MS,
+                                      0xFFFFFFFFu - 1000, true, false));
+    CHECK(SLEEP_ACTIVITY_TIMEOUT_MS == 60000u);
+
     return test_report("sleep policy");
 }

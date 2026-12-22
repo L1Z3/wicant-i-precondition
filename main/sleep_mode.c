@@ -92,6 +92,11 @@ static const bool bus_sleep = false;
 // sleep_policy_polling_allowed(), as of the last pass of adc_task. True until
 // sleep_mode_init(), which starts it false in Smart Sleep.
 static volatile bool polling_allowed = true;
+// Interface activity (sleep_mode_activity()) and OTA uploads keep the board
+// awake: a handler that is talking to us must not be cut off by sleep.
+static volatile uint32_t last_activity_ms = 0;
+static volatile bool activity_seen = false;
+static volatile bool ota_busy = false;
 static QueueHandle_t voltage_queue = NULL;
 static QueueHandle_t car_on_sense_voltage_queue = NULL;
 adc_oneshot_unit_handle_t adc_handle;
@@ -485,6 +490,14 @@ static void adc_task(void *pvParameters)
         sleep_decision_t decision = sleep_policy_decide(enable_sleep, bus_sleep, battery_voltage,
                                                         sleep_voltage, car_on_pin, car_in_ready_or_above(),
                                                         bus_idle);
+        // Web, TCP and OTA handlers are non-CAN activity: a request in the
+        // last 60 s, or an OTA upload in progress, holds sleep off.
+        if(sleep_policy_activity_busy((uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS),
+                                      last_activity_ms, activity_seen, ota_busy))
+        {
+            decision.sleep = false;
+            decision.wake = true;
+        }
         sleep_wanted = decision.sleep;
         awake_wanted = decision.wake;
     	if(enable_sleep == 1 || enable_sleep == 2)
@@ -705,6 +718,17 @@ int8_t sleep_mode_get_voltage(float *val)
 bool sleep_mode_polling_allowed(void)
 {
 	return polling_allowed;
+}
+
+void sleep_mode_activity(void)
+{
+	last_activity_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+	activity_seen = true;
+}
+
+void sleep_mode_ota_busy(bool busy)
+{
+	ota_busy = busy;
 }
 
 int8_t sleep_mode_get_car_on_sense_voltage(float *val)
