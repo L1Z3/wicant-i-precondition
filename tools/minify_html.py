@@ -3,16 +3,22 @@
 Lightweight, dependency-free HTML/CSS/JS minifier for WiCAN firmware web assets.
 Reduces raw HTML/CSS/JS size to optimize firmware binary flash usage.
 
-Before minifying, C-style conditional blocks are resolved so one source page can
-serve every board variant:
+Before minifying, board-specific blocks are resolved so one source page can
+serve every board variant. The markers are comments in the page's own syntax:
 
-    #if CAN_BUS_COUNT > 1
+    <!-- CAN_BUS_COUNT > 1 -->
     ...multi-bus markup...
-    #endif
+    <!-- /CAN_BUS_COUNT > 1 -->
 
-Supported directives: #if, #ifdef, #ifndef, #elif, #else, #endif. Expressions
-accept integer macros (passed as -DNAME=VALUE), defined(NAME), parentheses, and
-the usual C operators: && || ! == != < <= > >= + - * / %.
+    /* HW_HAS_CAR_ON_SENSE */
+    ...script for boards with the car-on sense pin...
+    /* /HW_HAS_CAR_ON_SENSE */
+
+The text between the comment delimiters is a condition. It may be a name such
+as `eb-fd` (passed as -Deb-fd=1 or -Deb-fd=0) or an expression over integer
+macros (passed as -DNAME=VALUE), defined(NAME), parentheses, and the usual C
+operators: && || ! == != < <= > >= + - * / %. The older #if/#ifdef/#ifndef/
+#elif/#else/#endif line directives are still accepted.
 
 Usage:
     python tools/minify_html.py [-DNAME=VALUE ...] [src] [dst]
@@ -37,6 +43,9 @@ _TOKEN_RE = re.compile(
 )
 _DIRECTIVE_RE = re.compile(r"#\s*([A-Za-z_][A-Za-z0-9_]*)(.*)\Z", re.DOTALL)
 _CONDITIONAL_DIRECTIVES = {"if", "ifdef", "ifndef", "elif", "else", "endif"}
+_DEFINE_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*\Z")
+_HTML_MARKER_RE = re.compile(r"<!--\s*(.*?)\s*-->\Z", re.DOTALL)
+_SCRIPT_MARKER_RE = re.compile(r"/\*\s*(.*?)\s*\*/\Z", re.DOTALL)
 
 
 def _strip_expression_comments(expression):
@@ -220,14 +229,37 @@ def evaluate_expression(expression, defines):
     expression = _strip_expression_comments(expression).strip()
     if not expression:
         raise PreprocessError("empty conditional expression")
+    if expression in defines:
+        return defines[expression]
     return _ExpressionParser(expression, defines).parse()
 
 
+def _marker_comment(text, defines):
+    """Return (condition, closing) for a board marker comment, else None."""
+    match = _HTML_MARKER_RE.fullmatch(text) or _SCRIPT_MARKER_RE.fullmatch(text)
+    if not match:
+        return None
+    body = match.group(1).strip()
+    if body.startswith("/"):
+        condition = body[1:].strip()
+        return (condition, True) if condition else None
+    try:
+        evaluate_expression(body, defines)
+    except PreprocessError:
+        return None
+    return body, False
+
+
+def _condition_label(expression):
+    return " ".join(expression.split())
+
+
 def preprocess_html(content, defines=None, src_path="<input>"):
-    """Resolve #if/#elif/#else/#endif blocks, dropping inactive lines."""
+    """Resolve marker comments and #if...#endif blocks, dropping inactive lines."""
     defines = dict(defines or {})
     output = []
-    # Each entry: [parent_active, branch_taken, active, saw_else, opening_line]
+    # Each entry:
+    # [parent_active, branch_taken, active, saw_else, opening_line, label, kind]
     stack = []
 
     def is_active():
@@ -244,6 +276,29 @@ def preprocess_html(content, defines=None, src_path="<input>"):
 
     for lineno, line in enumerate(content.splitlines(keepends=True), 1):
         text = line.strip()
+
+        marker = _marker_comment(text, defines)
+        if marker is not None:
+            condition_text, closing = marker
+            if closing:
+                if (
+                    not stack
+                    or stack[-1][6] != "marker"
+                    or stack[-1][5] != _condition_label(condition_text)
+                ):
+                    fail(lineno, f"marker '/{condition_text}' closes no matching marker")
+                stack.pop()
+            else:
+                parent_active = is_active()
+                condition = (
+                    evaluate_at(lineno, condition_text) if parent_active else False
+                )
+                stack.append(
+                    [parent_active, condition, condition, True, lineno,
+                     _condition_label(condition_text), "marker"]
+                )
+            continue
+
         match = _DIRECTIVE_RE.fullmatch(text) if text.startswith("#") else None
         if not match or match.group(1) not in _CONDITIONAL_DIRECTIVES:
             if is_active():
@@ -267,39 +322,45 @@ def preprocess_html(content, defines=None, src_path="<input>"):
                 is_defined = argument in defines
                 condition = is_defined if directive == "ifdef" else not is_defined
                 condition = condition and parent_active
-            stack.append([parent_active, condition, condition, False, lineno])
+            stack.append(
+                [parent_active, condition, condition, False, lineno, None, "if"]
+            )
 
-        elif directive == "elif":
+        elif directive in ("elif", "else"):
             if not stack:
-                fail(lineno, "#elif without #if")
+                fail(lineno, f"#{directive} without #if")
+            if stack[-1][6] != "if":
+                fail(lineno, f"#{directive} inside marker '{stack[-1][5]}'")
             entry = stack[-1]
-            if entry[3]:
-                fail(lineno, "#elif after #else")
-            if not argument:
-                fail(lineno, "missing expression after #elif")
-            condition = False
-            if entry[0] and not entry[1]:
-                condition = evaluate_at(lineno, argument)
-            entry[2] = entry[0] and not entry[1] and condition
-            entry[1] = entry[1] or condition
-
-        elif directive == "else":
-            if not stack:
-                fail(lineno, "#else without #if")
-            entry = stack[-1]
-            if entry[3]:
-                fail(lineno, "duplicate #else")
-            entry[2] = entry[0] and not entry[1]
-            entry[1] = True
-            entry[3] = True
+            if directive == "elif":
+                if entry[3]:
+                    fail(lineno, "#elif after #else")
+                if not argument:
+                    fail(lineno, "missing expression after #elif")
+                condition = False
+                if entry[0] and not entry[1]:
+                    condition = evaluate_at(lineno, argument)
+                entry[2] = entry[0] and not entry[1] and condition
+                entry[1] = entry[1] or condition
+            else:
+                if entry[3]:
+                    fail(lineno, "duplicate #else")
+                entry[2] = entry[0] and not entry[1]
+                entry[1] = True
+                entry[3] = True
 
         else:  # endif
             if not stack:
                 fail(lineno, "#endif without #if")
+            if stack[-1][6] != "if":
+                fail(lineno, f"#endif cannot close marker '{stack[-1][5]}'")
             stack.pop()
 
     if stack:
-        fail(stack[-1][4], "unterminated #if")
+        entry = stack[-1]
+        if entry[6] == "marker":
+            fail(entry[4], f"unterminated marker '{entry[5]}'")
+        fail(entry[4], "unterminated #if")
     return "".join(output)
 
 
@@ -311,7 +372,7 @@ def minify_html(src_path, dst_path, defines=None):
     with open(src_path, "r", encoding="utf-8") as f:
         content = f.read()
 
-    # 0. Resolve board-specific #if blocks before touching the markup
+    # 0. Resolve board-specific marker comments before touching the markup
     content = preprocess_html(content, defines, src_path)
 
     # 1. Remove HTML comments
@@ -372,8 +433,8 @@ def minify_html(src_path, dst_path, defines=None):
 def _parse_define(value):
     name, separator, raw_value = value.partition("=")
     name = name.strip()
-    if not _IDENT_RE.fullmatch(name):
-        raise argparse.ArgumentTypeError(f"invalid macro name {name!r}")
+    if not _DEFINE_NAME_RE.fullmatch(name):
+        raise argparse.ArgumentTypeError(f"invalid define name {name!r}")
     if not separator or not raw_value.strip():
         return name, 1
     try:
@@ -386,7 +447,7 @@ def _parse_define(value):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description="Resolve #if blocks and minify the WiCAN web UI."
+        description="Resolve board markers and minify the WiCAN web UI."
     )
     parser.add_argument(
         "-D",
@@ -395,7 +456,7 @@ def main(argv=None):
         default=[],
         type=_parse_define,
         metavar="NAME[=VALUE]",
-        help="define a macro for #if (default value: 1); repeatable",
+        help="define a macro or flag for the marker conditions (default value: 1); repeatable",
     )
     parser.add_argument(
         "src", nargs="?", default="main/homepage_full.html", help="input HTML"
