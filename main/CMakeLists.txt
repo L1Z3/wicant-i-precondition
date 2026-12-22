@@ -8,20 +8,8 @@ idf_component_register(
     PRIV_INCLUDE_DIRS   # optional, add here private include directories
     REQUIRES   "${requires}"         # optional, list the public requirements (component names)
     PRIV_REQUIRES       # optional, list the private requirements
-    EMBED_FILES "${CMAKE_CURRENT_BINARY_DIR}/homepage_full.html"
+    EMBED_FILES "homepage_full.html"
 )
-
-# The embedded settings page is a copy built for this board: parts marked
-# for the WiCAN-EB-FD are left out of the others (see page_for_board.cmake).
-add_custom_command(
-    OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/homepage_full.html"
-    COMMAND "${CMAKE_COMMAND}"
-        -D "IN=${CMAKE_CURRENT_SOURCE_DIR}/homepage_full.html"
-        -D "OUT=${CMAKE_CURRENT_BINARY_DIR}/homepage_full.html"
-        -D "BOARD=${HARDWARE_VER_NAME}"
-        -P "${CMAKE_CURRENT_SOURCE_DIR}/page_for_board.cmake"
-    DEPENDS homepage_full.html page_for_board.cmake
-    VERBATIM)
 
 # ESP-IDF's TWAI driver drops bus 0's RX FIFO overruns without a count; can.c
 # counts them by wrapping the HAL read the driver's interrupt calls.

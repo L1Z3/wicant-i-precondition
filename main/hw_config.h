@@ -104,7 +104,7 @@
 // MCP2518FD resets over SPI; GPIO 8 is unused.
 // X2 is a 40 MHz crystal; PLL and SYSCLK division remain disabled.
 #define HW_HAS_MCP2515               0
-#define HW_HAS_MCP2518FD             1 // keep in step with the page's eb-fd blocks (page_for_board.cmake)
+#define HW_HAS_MCP2518FD             1 // keep in step with the page's eb-fd blocks
 #define MCP2518FD_SPI_HOST           SPI2_HOST
 #define MCP2518FD_SCLK_GPIO_NUM      17
 #define MCP2518FD_MOSI_GPIO_NUM      16
