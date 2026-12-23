@@ -113,7 +113,7 @@ wait_for_http() {
 
 get_ssids() {
   local obj_path ssid skip last_seen
-  local wifi_dbus_path="" prev_last_scan="" last_scan="" scan_filter=0
+  local wifi_dbus_path="" prev_last_scan="" last_scan="" scan_filter=0 prev_scan_sec=0
   local deadline last_request
   local have_busctl=0
   if command -v busctl >/dev/null 2>&1; then
@@ -135,9 +135,10 @@ get_ssids() {
 
   if [[ -n "$wifi_dbus_path" && "$prev_last_scan" =~ ^-?[0-9]+$ ]]; then
     # NetworkManager/wpa_supplicant keep missed APs in the scan list for a while.
-    # LastScan and AccessPoint.LastSeen come from the same NetworkManager clock,
-    # so using LastScan as the reference avoids local CLOCK_BOOTTIME/CLOCK_MONOTONIC
-    # mismatches (e.g. after suspend).
+    # LastScan and AccessPoint.LastSeen use the same NetworkManager clock, but
+    # LastScan is reported in milliseconds while LastSeen is in seconds, so
+    # convert LastScan to seconds before comparing them.
+    prev_scan_sec=$(( prev_last_scan / 1000 ))
     deadline=$((SECONDS + 10))
     last_request=0
     while (( SECONDS < deadline )); do
@@ -168,7 +169,7 @@ get_ssids() {
     if [[ $scan_filter -eq 1 ]]; then
       last_seen=$(timeout 2 busctl --system get-property org.freedesktop.NetworkManager "$obj_path" \
         org.freedesktop.NetworkManager.AccessPoint LastSeen 2>/dev/null | awk '{print $2}' || true)
-      if [[ "$last_seen" =~ ^-?[0-9]+$ ]] && (( last_seen <= prev_last_scan )); then
+      if [[ "$last_seen" =~ ^-?[0-9]+$ ]] && (( last_seen <= prev_scan_sec )); then
         continue
       fi
     fi
