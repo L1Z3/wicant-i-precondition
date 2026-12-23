@@ -8,8 +8,8 @@ PAGE_URL="http://192.168.80.1/"
 WIFI_PASS="@meatpi#"
 RESUME_SSID=$(nmcli -t -f active,ssid dev wifi 2>/dev/null | grep '^yes:' | head -1 | cut -d: -f2- || true)
 STATIC_IP="192.168.80.100/24"
-VERIFY_STR='section-title">Buttons'
 DEVICE_HOST="192.168.80.1"
+STATUS_URL="http://192.168.80.1/check_status"
 FLASH_WAIT_MAX=120
 BOOT_WAIT_MAX=180
 WICAN_SEARCH_STRING="^WiCAN_"
@@ -53,6 +53,10 @@ if [[ ! -f "$BIN" ]]; then
   echo "ERROR: Firmware binary not found at $BIN" >&2
   exit 1
 fi
+
+# GIT_SHA is embedded without dots and appended to the binary name:
+# wican-fw_<hw>_<git describe --tags --always --dirty with dots removed>.bin
+BIN_VERSION_NORM=$(basename "$BIN" | sed -E 's/^wican-fw_[^_]+_(.*)\.bin$/\1/')
 
 if ! command -v nmcli >/dev/null 2>&1; then
   echo "ERROR: nmcli not found" >&2
@@ -180,15 +184,17 @@ verify_one() {
     return 1
   fi
 
-  PAGE=$(curl -s --connect-timeout 5 "$PAGE_URL" || true)
-  if grep -q "$VERIFY_STR" <<< "$PAGE"; then
-    echo "VERIFIED: page contains '$VERIFY_STR'"
+  STATUS=$(curl -s --connect-timeout 5 "$STATUS_URL" || true)
+  GIT_VERSION=$(printf '%s' "$STATUS" | grep -oE '"git_version"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed -E 's/.*"([^"]*)"$/\1/' || true)
+  GIT_VERSION_NORM="${GIT_VERSION//./}"
+  if [[ -n "$GIT_VERSION" && "$GIT_VERSION_NORM" == "$BIN_VERSION_NORM" ]]; then
+    echo "VERIFIED: git_version '$GIT_VERSION' matches binary release '$BIN_VERSION_NORM'"
     cleanup_conn "$CONN_NAME"
     echo "Disconnected from '$ssid'"
     return 0
   fi
 
-  echo "FAILED: page loaded but '$VERIFY_STR' NOT found - flash may not have taken effect"
+  echo "FAILED: git_version '$GIT_VERSION' does not match binary release '$BIN_VERSION_NORM' - flash may not have taken effect"
   cleanup_conn "$CONN_NAME"
   echo "Disconnected from '$ssid'"
   return 1
