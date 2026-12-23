@@ -77,15 +77,18 @@
 // carries the running state "50 <setpoint>" with class 1; when it is silent the
 // announce has to open the session, and only the idle form "00 00" with class 3
 // does. Measured over 161 interleaved trials: 74% [65-82] for the idle form
-// against 45% [33-57] for the running one, which is why the choice is made per
-// command from the last 0x4F1 seen. The heartbeat after the request is always
-// class 0, phase 0, "50 <setpoint>": sending class 3 phase 0x10 there is the
-// stop telegram's first phase, and the car then treats new starts as stops.
+// against 45% [33-57] for the running one, which is why the choice is made at
+// sequence start from whether the head unit is talking and the car says it is
+// awake. The heartbeat after the request is always class 0, phase 0,
+// "50 <setpoint>": sending class 3 phase 0x10 there is the stop telegram's
+// first phase, and the car then treats new starts as stops.
 //
 // ********************* what the car answers *********************
 //
 //   0x2AD  byte 0/1   BMS precondition state: 04 01 on, 00 02 off
 //   0x037  byte 0     vehicle power state: 0x22/0x23 once the HV system is up
+//   0x038  byte 0 LS  car power state: 0x00 asleep, 0x01 awake but off,
+//                     0x02 ON not ready, 0x04 READY, 0x06 plugged/remote wake
 //   0x380  bytes 3..6 DATC zone setpoints, 1.7 s after the command
 //   0x4DD  byte 2     0xFE while a head-unit request is pending
 //   0x4EB  byte 4     the head unit's active flag
@@ -120,6 +123,10 @@ static can_bus_t climate_tmu_bus(void)
 #define CLIMATE_TMU_FRAME_ID 0x39BU
 #define CLIMATE_STATE_FRAME_ID 0x4DDU
 #define CLIMATE_HU_STATUS_FRAME_ID 0x4EBU
+#define CLIMATE_POWER_STATUS_FRAME_ID 0x038U
+#define CLIMATE_POWER_STATUS_IONIQ6_FRAME_ID 0x00C03503U
+#define CLIMATE_POWER_STATUS_MASK 0x0FU
+#define CLIMATE_POWER_STATUS_ASLEEP 0x00U
 
 // The car announces the cabin setpoint the way its own ECUs do: the telematics
 // frame 0x39B carries it in byte 1, the VCU re-broadcasts it on M-CAN in 0x2AC
@@ -169,8 +176,11 @@ static can_bus_t climate_tmu_bus(void)
 // seconds later works (seen twice on kit-started sessions, 2026-11-06).
 #define CLIMATE_RETRIES 1U
 
-// The head unit transmits 0x4F1 at 1 Hz while the car is awake, so a frame
-// inside this window means the car is not asleep and its session is already up.
+// The car's power-status frame (0x038, or its Ioniq 6 29-bit form) and the
+// head unit's 0x4F1 are both checked against this 2 s window at sequence start.
+// 0x4F1 keeps sending 00 F0 at 1 Hz while the car sleeps, so it only proves
+// the head unit is present. 0x038 reports Off_Asleep (0x00) for about 0.5 s
+// before stopping at sleep; a recent non-zero state means the car is awake.
 #define CLIMATE_AWAKE_TICKS 50U
 
 // Stop telegram schedule, in 40 ms ticks from the first 0x4F1 00 D0 burst.
@@ -275,12 +285,18 @@ typedef struct {
     uint8_t setpoint_raw;
     // CLIMATE_OPTION_* bits for a climate start, written with the setpoint.
     uint16_t options;
-    // The head unit was on 0x4F1 within the last 2 s at sequence start: the car
-    // is awake, so the I-CAN announce uses the running shape.
+    // At sequence start, 0x4F1 and a non-asleep power-status frame were both
+    // inside the awake window: the car is awake, so the I-CAN announce uses
+    // the running shape and no sleeping-car envelope is sent.
     bool car_awake;
     // now_tick of the last head-unit 0x4F1 frame seen, from either bus.
     _Atomic uint32_t hu_4f1_last_tick;
     _Atomic bool hu_4f1_seen;
+    // now_tick and low nibble of the last car power-status frame seen on the
+    // car bus. The frame is 0x038 on Ioniq 5/EV6 and 0x00C03503 on Ioniq 6.
+    _Atomic uint32_t power_status_last_tick;
+    _Atomic uint8_t power_status_state;
+    _Atomic bool power_status_seen;
     // 0x39B was received on the I-CAN bus at least once since boot. The web
     // page uses it to avoid offering start/stop before the car has been awake.
     _Atomic bool tmu_seen;
@@ -658,6 +674,20 @@ static const climate_command_t *current_command(void) {
     return &climate_commands[index];
 }
 
+static bool car_power_status_awake(uint32_t now) {
+    if (!atomic_load_explicit(&climate.power_status_seen,
+                              memory_order_acquire)) {
+        return false;
+    }
+    const uint32_t last =
+        atomic_load_explicit(&climate.power_status_last_tick,
+                             memory_order_relaxed);
+    const uint8_t state =
+        atomic_load_explicit(&climate.power_status_state, memory_order_relaxed);
+    return state != CLIMATE_POWER_STATUS_ASLEEP
+           && (now - last) < CLIMATE_AWAKE_TICKS;
+}
+
 // Start a fresh attempt at the queued command. `retry` keeps the retry budget;
 // a new command resets it.
 static void begin_command(uint32_t now, bool retry) {
@@ -673,7 +703,8 @@ static void begin_command(uint32_t now, bool retry) {
     climate.session_counter = 0U;
     climate.car_awake =
         atomic_load_explicit(&climate.hu_4f1_seen, memory_order_relaxed)
-        && (now - hu_last) < CLIMATE_AWAKE_TICKS;
+        && (now - hu_last) < CLIMATE_AWAKE_TICKS
+        && car_power_status_awake(now);
     if (!retry) {
         climate.retries = 0U;
         ESP_LOGI(TAG, "remote command: replaying %s", current_command()->label);
@@ -845,6 +876,22 @@ void climate_rx_hook(const twai_message_t *msg, can_bus_t rx_bus) {
         if (rx_bus == climate_tmu_bus()) {
             atomic_store_explicit(&climate.tmu_seen, true, memory_order_relaxed);
         }
+    }
+    if ((msg->identifier == CLIMATE_POWER_STATUS_FRAME_ID
+                || msg->identifier == CLIMATE_POWER_STATUS_IONIQ6_FRAME_ID)
+            && rx_bus == climate_car_bus()
+            && msg->data_length_code >= 1U) {
+        // The car's own power state is the awake signal: 0x4F1 stays at 1 Hz
+        // 00 F0 while the car sleeps, and 0x038 goes to 0x00 and then stops.
+        atomic_store_explicit(&climate.power_status_last_tick,
+                              atomic_load_explicit(&climate.now_tick,
+                                                   memory_order_relaxed),
+                              memory_order_relaxed);
+        atomic_store_explicit(&climate.power_status_state,
+                              (uint8_t)(msg->data[0] & CLIMATE_POWER_STATUS_MASK),
+                              memory_order_relaxed);
+        atomic_store_explicit(&climate.power_status_seen, true,
+                              memory_order_release);
     }
     if (msg->data_length_code < 8U) {
         return;

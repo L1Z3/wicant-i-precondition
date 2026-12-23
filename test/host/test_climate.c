@@ -105,6 +105,23 @@ static bool payload_is(size_t index, uint32_t id, const uint8_t expected[8]) {
            && memcmp(sent[index].data, expected, 8U) == 0;
 }
 
+static void feed_head_unit(void) {
+    twai_message_t frame = {0};
+    frame.identifier = 0x4F1U;
+    frame.data_length_code = 8U;
+    memcpy(frame.data, wake_payload, 8U);
+    climate_rx_hook(&frame, CAN_BUS_0);
+}
+
+static void feed_power_status(uint32_t identifier, uint8_t state,
+                              can_bus_t bus) {
+    twai_message_t frame = {0};
+    frame.identifier = identifier;
+    frame.data_length_code = 8U;
+    frame.data[0] = state;
+    climate_rx_hook(&frame, bus);
+}
+
 // a 0x39B frame is an announce while it is opening the session and the running
 // heartbeat once the request has gone out; the two shapes differ in state and
 // setpoint, not just class
@@ -125,6 +142,25 @@ static void run_current_sequence(void) {
 
 static esp_err_t request_command(uint8_t command) {
     return climate_request_start_temp(command, CLIMATE_SETPOINT_DEFAULT_TENTHS, 0U);
+}
+
+static bool run_start_for_awake_check(void) {
+    char status[96];
+
+    CHECK(request_command(0) == ESP_OK);
+    climate_tick();
+    CHECK(climate_get_status(status, sizeof(status)));
+    const bool awake = strstr(status, "(awake)") != NULL;
+    CHECK_MSG(strstr(status, awake ? "/11.3 s" : "/11.4 s") != NULL,
+              "unexpected status: %s", status);
+    run_current_sequence();
+    return awake;
+}
+
+static void age_out_awake_window(void) {
+    for (int i = 0; i < 60; i++) {
+        climate_tick();
+    }
 }
 
 // ********************* suites *********************
@@ -407,15 +443,13 @@ static void suite_start_sleeping(void) {
     CHECK(climate_fwd_hook(&frame, CAN_BUS_1) == FWD_PASSTHROUGH);
 }
 
-// An awake car: the head unit has been on 0x4F1 within the last 2 s, so the
-// announce keeps the running state and class 1 (45% against 74% for the idle
-// form; the awake case is the one where the head unit's own session is open).
+// An awake car: the head unit has been on 0x4F1 and a non-asleep power-status
+// frame has been seen within the last 2 s, so the announce keeps the running
+// state and class 1 (45% against 74% for the idle form; the awake case is the
+// one where the head unit's own session is open).
 static void suite_start_awake(void) {
-    twai_message_t frame = {0};
-    frame.identifier = 0x4F1U;
-    frame.data_length_code = 8U;
-    memcpy(frame.data, wake_payload, 8U);
-    climate_rx_hook(&frame, CAN_BUS_0);
+    feed_head_unit();
+    feed_power_status(0x038U, 0x01U, CAN_BUS_1);
 
     run_current_sequence();
     const size_t before = sent_count;
@@ -455,6 +489,71 @@ static void suite_start_awake(void) {
     CHECK(envelope == 0U);
     CHECK(requests == 3U);
     CHECK(!climate_is_active());
+}
+
+// 0x4F1 alone does not mean the car is awake: the head unit still sends 00 F0
+// at 1 Hz while asleep. The car's power-status frame must also be fresh,
+// non-asleep, and received on the car bus before a start uses the awake shape.
+static void suite_awake_gate(void) {
+    run_current_sequence();
+    sent_count = 0U;
+
+    // 0x4F1 alone: the car is asleep.
+    age_out_awake_window();
+    feed_head_unit();
+    CHECK(!run_start_for_awake_check());
+
+    // A recent Off_Asleep state is still asleep.
+    age_out_awake_window();
+    feed_head_unit();
+    feed_power_status(0x038U, 0x00U, CAN_BUS_1);
+    CHECK(!run_start_for_awake_check());
+
+    // The power state must come from the car bus, not the head-unit bus.
+    age_out_awake_window();
+    feed_head_unit();
+    feed_power_status(0x038U, 0x01U, CAN_BUS_0);
+    CHECK(!run_start_for_awake_check());
+
+    // A fresh power status without a recent 0x4F1 is not awake either.
+    age_out_awake_window();
+    feed_head_unit();
+    for (int i = 0; i < 60; i++) {
+        climate_tick();
+    }
+    feed_power_status(0x038U, 0x01U, CAN_BUS_1);
+    CHECK(!run_start_for_awake_check());
+
+    // A fresh 0x4F1 with an aged-out power status is asleep.
+    age_out_awake_window();
+    feed_power_status(0x038U, 0x01U, CAN_BUS_1);
+    for (int i = 0; i < 60; i++) {
+        climate_tick();
+    }
+    feed_head_unit();
+    CHECK(!run_start_for_awake_check());
+
+    // Both fresh and the power state non-zero: awake.
+    age_out_awake_window();
+    feed_head_unit();
+    feed_power_status(0x038U, 0x01U, CAN_BUS_1);
+    CHECK(run_start_for_awake_check());
+
+    // The latest power state wins: a later Off_Asleep overrides an awake one.
+    age_out_awake_window();
+    feed_head_unit();
+    feed_power_status(0x038U, 0x01U, CAN_BUS_1);
+    feed_power_status(0x038U, 0x00U, CAN_BUS_1);
+    CHECK(!run_start_for_awake_check());
+
+    // Ioniq 6 uses the 29-bit power-status frame id.
+    age_out_awake_window();
+    feed_head_unit();
+    feed_power_status(0x00C03503U, 0x02U, CAN_BUS_1);
+    CHECK(run_start_for_awake_check());
+
+    age_out_awake_window();
+    sent_count = 0U;
 }
 
 // A stop is the telematics telegram on the I-CAN and nothing else: no 0x4A2,
@@ -768,6 +867,7 @@ static void suite_status_totals(void) {
 
     // an awake start skips the envelope and its total is 3 ticks shorter
     climate_rx_hook(&frame, CAN_BUS_0);
+    feed_power_status(0x038U, 0x01U, CAN_BUS_1);
     CHECK(request_command(0) == ESP_OK);
     climate_tick();
     CHECK(climate_get_status(status, sizeof(status)));
@@ -815,6 +915,7 @@ int main(void) {
     suite_blocking_window();
     suite_start_sleeping();
     suite_start_awake();
+    suite_awake_gate();
     suite_stop();
     suite_lock_unlock();
     suite_options();
