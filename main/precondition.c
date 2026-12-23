@@ -262,7 +262,7 @@ static bool is_utility_request(const twai_message_t *frame) {
 #define DOOR_REAR_RIGHT_OPEN_MASK 0x01U
 
 // Defrost state. Front is DATC_FrDfgSta (0x383, DATC_06_200ms byte 4 bits 3-4).
-// Rear is DATC_RrDfgOpSta (0x147, the split DATC_01_20ms frame, byte 1 bits 6-7).
+// Rear is DATC_RrDfgOpSta (0x147, the split DATC_01_20ms frame, byte 0 bits 6-7).
 // Value 1 means on; these are operating states, not button words.
 #define FRONT_DEFROST_FRAME_ID 0x383U
 #define FRONT_DEFROST_DATA_LENGTH 8U
@@ -271,7 +271,7 @@ static bool is_utility_request(const twai_message_t *frame) {
 #define FRONT_DEFROST_MASK 0x03U
 #define REAR_DEFROST_FRAME_ID 0x147U
 #define REAR_DEFROST_DATA_LENGTH 8U
-#define REAR_DEFROST_INDEX 1U
+#define REAR_DEFROST_INDEX 0U
 #define REAR_DEFROST_SHIFT 6U
 #define REAR_DEFROST_MASK 0x03U
 
