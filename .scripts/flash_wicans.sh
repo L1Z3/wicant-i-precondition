@@ -27,8 +27,8 @@ Usage: $0 [--bin <bin path>] [--continuous]
 
   --bin <bin path>   Flash this firmware binary instead of the newest
                      build.*/wican-fw_*.bin
-  --continuous       Watch for newly appearing WiCAN APs, verify each one,
-                     then blink its CONNECTED_LED 5 times via GVRET
+  --continuous       Watch for newly appearing WiCAN APs, flash and verify
+                     each one, then blink its CONNECTED_LED 5 times via GVRET
 EOF
 }
 
@@ -140,7 +140,7 @@ get_ssids() {
     # convert LastScan to seconds before comparing them.
     prev_scan_sec=$(( prev_last_scan / 1000 ))
     deadline=$((SECONDS + 10))
-    last_request=0
+    last_request=$((SECONDS - 4))
     while (( SECONDS < deadline )); do
       last_scan=$(timeout 2 busctl --system get-property org.freedesktop.NetworkManager \
         "$wifi_dbus_path" org.freedesktop.NetworkManager.Device.Wireless LastScan 2>/dev/null \
@@ -163,16 +163,10 @@ get_ssids() {
     sleep 2
   fi
 
+  local fresh_list="" stale_list=""
   while IFS=: read -r obj_path ssid; do
     [[ -z "$ssid" ]] && continue
     [[ "$ssid" =~ $WICAN_SEARCH_STRING ]] || continue
-    if [[ $scan_filter -eq 1 ]]; then
-      last_seen=$(timeout 2 busctl --system get-property org.freedesktop.NetworkManager "$obj_path" \
-        org.freedesktop.NetworkManager.AccessPoint LastSeen 2>/dev/null | awk '{print $2}' || true)
-      if [[ "$last_seen" =~ ^-?[0-9]+$ ]] && (( last_seen <= prev_scan_sec )); then
-        continue
-      fi
-    fi
     for skip in ${SKIP_SSIDS[@]+"${SKIP_SSIDS[@]}"}; do
       if [[ "$ssid" == "$skip" ]]; then
         if [[ -z "${REPORTED_SKIPPED[$ssid]+x}" ]]; then
@@ -182,8 +176,26 @@ get_ssids() {
         continue 2
       fi
     done
-    printf '%s\n' "$ssid"
-  done < <(timeout 10 nmcli -t -f DBUS-PATH,SSID dev wifi list 2>/dev/null || true) | sort -u
+    if [[ $scan_filter -eq 1 ]]; then
+      last_seen=$(timeout 2 busctl --system get-property org.freedesktop.NetworkManager "$obj_path" \
+        org.freedesktop.NetworkManager.AccessPoint LastSeen 2>/dev/null | awk '{print $2}' || true)
+      if [[ "$last_seen" =~ ^-?[0-9]+$ ]] && (( last_seen < prev_scan_sec )); then
+        stale_list+="$ssid"$'\n'
+        continue
+      fi
+    fi
+    fresh_list+="$ssid"$'\n'
+  done < <(timeout 10 nmcli -t -f DBUS-PATH,SSID dev wifi list 2>/dev/null || true)
+
+  # NetworkManager only advances AccessPoint.LastSeen when it receives a
+  # supplicant update, which does not happen for every live AP on a scan.
+  # If every AP looks stale, prefer the unfiltered list so live networks are
+  # not hidden.
+  if [[ $scan_filter -eq 1 && -n "$fresh_list" ]]; then
+    printf '%s' "$fresh_list" | sort -u
+  else
+    printf '%s%s' "$fresh_list" "$stale_list" | sort -u
+  fi
 }
 
 flash_one() {
@@ -294,7 +306,8 @@ blink_connected_led() {
 
 if [[ "$CONTINUOUS" -eq 1 ]]; then
   echo "Continuous mode: waiting for new WiCAN_* networks (Ctrl-C to stop)..."
-  declare -A known_ssids=()
+  declare -A known_ssids=() need_flash_ssids=() tried_ssids=()
+  last_visible="__unset__"
   while true; do
     SCAN=$(get_ssids || true)
     declare -A current_ssids=()
@@ -303,13 +316,39 @@ if [[ "$CONTINUOUS" -eq 1 ]]; then
         [[ -n "$ssid" ]] && current_ssids["$ssid"]=1
       done <<< "$SCAN"
     fi
+    if [[ "${SCAN:-}" != "$last_visible" ]]; then
+      if [[ -z "$SCAN" ]]; then
+        echo "No WiCAN_* networks visible; waiting..."
+      else
+        echo "Visible WiCAN_* networks: $(printf '%s' "$SCAN" | tr '\n' ' ')"
+      fi
+      last_visible="$SCAN"
+    fi
     for ssid in "${!current_ssids[@]}"; do
-      if [[ -z "${known_ssids[$ssid]+x}" ]]; then
+      [[ -n "${tried_ssids[$ssid]+x}" ]] && continue
+      if [[ -n "${need_flash_ssids[$ssid]+x}" ]]; then
         echo ""
-        echo "New WiCAN_* network: $ssid"
+        echo "WiCAN_* network reappeared after reboot: $ssid"
         if verify_one "$ssid" 1; then
           blink_connected_led "$LAST_DEVICE_PORT" || true
+          tried_ssids["$ssid"]=1
+          unset "need_flash_ssids[$ssid]"
         fi
+        cleanup_conn "wican_verify"
+        echo "=== Done with '$ssid' ==="
+      elif [[ -z "${known_ssids[$ssid]+x}" ]]; then
+        echo ""
+        echo "New WiCAN_* network: $ssid"
+        if flash_one "$ssid"; then
+          need_flash_ssids["$ssid"]=1
+          cleanup_conn "wican_flash"
+          if verify_one "$ssid" 1; then
+            blink_connected_led "$LAST_DEVICE_PORT" || true
+            tried_ssids["$ssid"]=1
+            unset "need_flash_ssids[$ssid]"
+          fi
+        fi
+        cleanup_conn "wican_flash"
         cleanup_conn "wican_verify"
         echo "=== Done with '$ssid' ==="
       fi
