@@ -113,41 +113,63 @@ wait_for_http() {
 
 get_ssids() {
   local obj_path ssid skip last_seen
+  local wifi_dbus_path="" prev_last_scan="" last_scan="" scan_filter=0
+  local deadline last_request
   local have_busctl=0
-  local -A prev_seen=()
   if command -v busctl >/dev/null 2>&1; then
     have_busctl=1
   fi
 
-  # NetworkManager/wpa_supplicant keep missed APs in the scan list for a while.
-  # Snapshot the current LastSeen values, then only accept WiCAN APs whose
-  # LastSeen advances after the forced scan. Comparing before/after avoids
-  # depending on the clock source (CLOCK_BOOTTIME vs CLOCK_MONOTONIC across
-  # suspend) and is unaffected by a stuck/rate-limited scan.
   if [[ $have_busctl -eq 1 ]]; then
-    while IFS=: read -r obj_path ssid; do
-      [[ "$ssid" =~ $WICAN_SEARCH_STRING ]] || continue
-      last_seen=$(timeout 2 busctl --system get-property org.freedesktop.NetworkManager "$obj_path" \
-        org.freedesktop.NetworkManager.AccessPoint LastSeen 2>/dev/null | awk '{print $2}' || true)
-      if [[ "$last_seen" =~ ^-?[0-9]+$ ]]; then
-        prev_seen["$obj_path"]="$last_seen"
-      fi
-    done < <(timeout 10 nmcli -t -f DBUS-PATH,SSID dev wifi list 2>/dev/null || true)
+    wifi_dbus_path=$(timeout 2 busctl --system call org.freedesktop.NetworkManager \
+      /org/freedesktop/NetworkManager org.freedesktop.NetworkManager \
+      GetDeviceByIpIface s "$WIFI_IF" 2>/dev/null | awk '{print $2}' | tr -d '"' || true)
+    if [[ "$wifi_dbus_path" == /* ]]; then
+      prev_last_scan=$(timeout 2 busctl --system get-property org.freedesktop.NetworkManager \
+        "$wifi_dbus_path" org.freedesktop.NetworkManager.Device.Wireless LastScan 2>/dev/null \
+        | awk '{print $2}' || true)
+    else
+      wifi_dbus_path=""
+    fi
   fi
 
-  timeout 10 nmcli dev wifi rescan >/dev/null 2>&1 || true
-  sleep 2
+  if [[ -n "$wifi_dbus_path" && "$prev_last_scan" =~ ^-?[0-9]+$ ]]; then
+    # NetworkManager/wpa_supplicant keep missed APs in the scan list for a while.
+    # LastScan and AccessPoint.LastSeen come from the same NetworkManager clock,
+    # so using LastScan as the reference avoids local CLOCK_BOOTTIME/CLOCK_MONOTONIC
+    # mismatches (e.g. after suspend).
+    deadline=$((SECONDS + 10))
+    last_request=0
+    while (( SECONDS < deadline )); do
+      last_scan=$(timeout 2 busctl --system get-property org.freedesktop.NetworkManager \
+        "$wifi_dbus_path" org.freedesktop.NetworkManager.Device.Wireless LastScan 2>/dev/null \
+        | awk '{print $2}' || true)
+      if [[ "$last_scan" =~ ^-?[0-9]+$ ]] && (( last_scan > prev_last_scan )); then
+        scan_filter=1
+        sleep 1
+        break
+      fi
+      if (( SECONDS - last_request >= 4 )); then
+        timeout 10 nmcli dev wifi rescan >/dev/null 2>&1 || true
+        last_request=$SECONDS
+      fi
+      sleep 1
+    done
+  else
+    # Older NetworkManager/busctl, or Wi-Fi device lookup failed: fall back to
+    # the original scan-and-list behavior without stale filtering.
+    timeout 10 nmcli dev wifi rescan >/dev/null 2>&1 || true
+    sleep 2
+  fi
 
   while IFS=: read -r obj_path ssid; do
     [[ -z "$ssid" ]] && continue
     [[ "$ssid" =~ $WICAN_SEARCH_STRING ]] || continue
-    if [[ $have_busctl -eq 1 ]]; then
+    if [[ $scan_filter -eq 1 ]]; then
       last_seen=$(timeout 2 busctl --system get-property org.freedesktop.NetworkManager "$obj_path" \
         org.freedesktop.NetworkManager.AccessPoint LastSeen 2>/dev/null | awk '{print $2}' || true)
-      if [[ "$last_seen" =~ ^-?[0-9]+$ && -n "${prev_seen[$obj_path]+x}" ]]; then
-        if (( last_seen <= prev_seen["$obj_path"] )); then
-          continue
-        fi
+      if [[ "$last_seen" =~ ^-?[0-9]+$ ]] && (( last_seen <= prev_last_scan )); then
+        continue
       fi
     fi
     for skip in ${SKIP_SSIDS[@]+"${SKIP_SSIDS[@]}"}; do
