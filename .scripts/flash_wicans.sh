@@ -112,23 +112,42 @@ wait_for_http() {
 }
 
 get_ssids() {
-  local obj_path ssid skip last_seen scan_start
+  local obj_path ssid skip last_seen
   local have_busctl=0
+  local -A prev_seen=()
   if command -v busctl >/dev/null 2>&1; then
     have_busctl=1
   fi
-  # LastSeen is CLOCK_BOOTTIME seconds; only accept APs seen in this scan,
-  # since NetworkManager/wpa_supplicant keep missed APs in the list for a while.
-  scan_start=$(python3 -c 'import time; print(int(time.clock_gettime(time.CLOCK_BOOTTIME)))' 2>/dev/null \
-    || awk '{print int($1)}' /proc/uptime)
+
+  # NetworkManager/wpa_supplicant keep missed APs in the scan list for a while.
+  # Snapshot the current LastSeen values, then only accept WiCAN APs whose
+  # LastSeen advances after the forced scan. Comparing before/after avoids
+  # depending on the clock source (CLOCK_BOOTTIME vs CLOCK_MONOTONIC across
+  # suspend) and is unaffected by a stuck/rate-limited scan.
+  if [[ $have_busctl -eq 1 ]]; then
+    while IFS=: read -r obj_path ssid; do
+      [[ "$ssid" =~ $WICAN_SEARCH_STRING ]] || continue
+      last_seen=$(timeout 2 busctl --system get-property org.freedesktop.NetworkManager "$obj_path" \
+        org.freedesktop.NetworkManager.AccessPoint LastSeen 2>/dev/null | awk '{print $2}' || true)
+      if [[ "$last_seen" =~ ^-?[0-9]+$ ]]; then
+        prev_seen["$obj_path"]="$last_seen"
+      fi
+    done < <(timeout 10 nmcli -t -f DBUS-PATH,SSID dev wifi list 2>/dev/null || true)
+  fi
+
+  timeout 10 nmcli dev wifi rescan >/dev/null 2>&1 || true
+  sleep 2
+
   while IFS=: read -r obj_path ssid; do
     [[ -z "$ssid" ]] && continue
     [[ "$ssid" =~ $WICAN_SEARCH_STRING ]] || continue
     if [[ $have_busctl -eq 1 ]]; then
-      last_seen=$(busctl --system get-property org.freedesktop.NetworkManager "$obj_path" \
+      last_seen=$(timeout 2 busctl --system get-property org.freedesktop.NetworkManager "$obj_path" \
         org.freedesktop.NetworkManager.AccessPoint LastSeen 2>/dev/null | awk '{print $2}' || true)
-      if [[ "$last_seen" =~ ^-?[0-9]+$ ]] && (( last_seen < scan_start - 2 )); then
-        continue
+      if [[ "$last_seen" =~ ^-?[0-9]+$ && -n "${prev_seen[$obj_path]+x}" ]]; then
+        if (( last_seen <= prev_seen["$obj_path"] )); then
+          continue
+        fi
       fi
     fi
     for skip in ${SKIP_SSIDS[@]+"${SKIP_SSIDS[@]}"}; do
@@ -141,7 +160,7 @@ get_ssids() {
       fi
     done
     printf '%s\n' "$ssid"
-  done < <(nmcli -t -f DBUS-PATH,SSID dev wifi list --rescan yes 2>/dev/null || true) | sort -u
+  done < <(timeout 10 nmcli -t -f DBUS-PATH,SSID dev wifi list 2>/dev/null || true) | sort -u
 }
 
 flash_one() {
