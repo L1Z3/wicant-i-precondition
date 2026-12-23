@@ -305,13 +305,6 @@ static bool charging_session_active(uint16_t power_status, int64_t now_us) {
            && charging_power_is_live(now_us);
 }
 
-#define CAR_BUS CAN_BUS_0
-#if CAN_BUS_COUNT > 1
-#define HEAD_UNIT_BUS CAN_BUS_1
-#else
-#define HEAD_UNIT_BUS CAN_BUS_0
-#endif
-
 #define SECONDS_UNTIL_START(elapsed, timeout) \
     (((elapsed) >= (timeout)) ? 0U : \
      (((timeout) - (elapsed)) / 1000000U))
@@ -502,12 +495,6 @@ static struct {
     // readers; relaxed accesses suffice because this value does not signal that
     // other shared data is ready to read.
     _Atomic ready_status_t ready_status;
-    // raw bytes behind ready_status, kept for egmp_car_power_state() and
-    // car_in_ready_or_above(): byte 0's low nibble in the low byte, byte 1 in
-    // the high byte. Packed so a reader cannot mix bytes from two frames;
-    // power_status_valid latches on the first frame that has byte 0.
-    _Atomic uint16_t power_status;
-    _Atomic bool power_status_valid;
     bool car_in_utility;
     // most recent battery conditioning mode reported by the car
     conditioning_mode_t conditioning_mode;
@@ -546,6 +533,14 @@ static QueueHandle_t ac_charging_power_queue = NULL;
 static QueueHandle_t dc_charging_power_queue = NULL;
 static QueueHandle_t battery_heater_queue = NULL;
 static QueueHandle_t car_model_queue = NULL;
+// Snapshot behind egmp_get_car_power(): the raw packed power-status bytes and
+// when they landed. The state is decoded on read so the 0x06 split keeps
+// following the charge-power samples between frames.
+typedef struct {
+    uint16_t power_status;
+    int64_t updated_at_us;
+} car_power_snapshot_t;
+
 static QueueHandle_t car_power_queue = NULL;
 static QueueHandle_t precondition_state_queue = NULL;
 static QueueHandle_t precondition_toggle_queue = NULL;
@@ -1612,28 +1607,22 @@ static void precondition_global_rx(sm_t *sm, const twai_message_t *to_push, can_
     if (IS_POWER_STATUS_FRAME(to_push->identifier)
             && rx_bus == CAR_BUS
             && to_push->data_length_code >= 1U) {
-        // Keep the raw bytes too, for egmp_car_power_state() and
-        // car_in_ready_or_above(). A frame with only byte 0 still updates the
-        // state; byte 1 stays zero when the frame is too short to carry it.
+        // Pack the raw bytes for egmp_get_car_power()/car_in_ready_or_above().
+        // A frame with only byte 0 still updates the state; byte 1 stays zero
+        // when the frame is too short to carry it.
         uint16_t power_status = (uint16_t)(to_push->data[0] & POWER_STATUS_MASK);
         if (to_push->data_length_code >= 2U) {
             power_status |= (uint16_t)to_push->data[1] << 8U;
         }
-        atomic_store_explicit(
-            &platform.power_status, power_status, memory_order_relaxed
-        );
-        atomic_store_explicit(
-            &platform.power_status_valid, true, memory_order_release
-        );
 
-        // A charging session is byte 0's 0x06 plus a live AC (0x3B7 /
-        // 0x0EC3B502) or DC (0x30E / 0x0C030A04) charge-power sample.
-        int64_t now_us = sm_now(sm);
-        egmp_car_power_t power = {
-            .charging_session = charging_session_active(power_status, now_us),
-            .updated_at_us = now_us,
+        // Publish the bytes; the read decodes the state, including the 0x06
+        // charging-session split against a live AC (0x3B7 / 0x0EC3B502) or DC
+        // (0x30E / 0x0C030A04) charge-power sample.
+        car_power_snapshot_t snapshot = {
+            .power_status = power_status,
+            .updated_at_us = sm_now(sm),
         };
-        xQueueOverwrite(car_power_queue, &power);
+        xQueueOverwrite(car_power_queue, &snapshot);
 
         ready_status_t ready = POWER_STATUS_READY(to_push->data[0])
                                ? READY_STATUS_READY : READY_STATUS_NOT_READY;
@@ -1902,7 +1891,7 @@ void precondition_init(void) {
     configASSERT(battery_heater_queue != NULL);
     car_model_queue = xQueueCreate(1, sizeof(egmp_car_model_t));
     configASSERT(car_model_queue != NULL);
-    car_power_queue = xQueueCreate(1, sizeof(egmp_car_power_t));
+    car_power_queue = xQueueCreate(1, sizeof(car_power_snapshot_t));
     configASSERT(car_power_queue != NULL);
     precondition_state_queue = xQueueCreate(1, sizeof(precondition_state_t));
     configASSERT(precondition_state_queue != NULL);
@@ -1971,12 +1960,26 @@ bool egmp_get_battery_heater_power(egmp_battery_heater_t *out) {
     return xQueuePeek(battery_heater_queue, out, 0) == pdTRUE;
 }
 
+static egmp_car_power_state_t decode_power_state(uint16_t power_status, int64_t now_us);
+
 bool egmp_get_car_power(egmp_car_power_t *out) {
-    if (out == NULL || car_power_queue == NULL) {
+    car_power_snapshot_t snapshot;
+
+    if (out == NULL) {
+        return false;
+    }
+    if (car_power_queue == NULL
+            || xQueuePeek(car_power_queue, &snapshot, 0) != pdTRUE) {
+        out->state = CAR_POWER_STATE_UNKNOWN;
+        out->power_status = 0;
+        out->updated_at_us = 0;
         return false;
     }
 
-    return xQueuePeek(car_power_queue, out, 0) == pdTRUE;
+    out->state = decode_power_state(snapshot.power_status, esp_timer_get_time());
+    out->power_status = snapshot.power_status;
+    out->updated_at_us = snapshot.updated_at_us;
+    return true;
 }
 
 bool egmp_get_car_model(egmp_car_model_t *out) {
@@ -1992,35 +1995,14 @@ bool car_in_ready(void) {
            == READY_STATUS_READY;
 }
 
-// Read the packed power-status bytes. The acquire pairs with the release store
-// in precondition_global_rx, so a reader that sees valid also sees the bytes it
-// was set with.
-static bool load_power_status(uint16_t *out) {
-    if (!atomic_load_explicit(&platform.power_status_valid, memory_order_acquire)) {
-        return false;
-    }
-
-    *out = atomic_load_explicit(&platform.power_status, memory_order_relaxed);
-    return true;
-}
-
 bool car_in_ready_or_above(void) {
-    uint16_t power_status;
+    egmp_car_power_t power;
 
-    if (!load_power_status(&power_status)) {
-        return false;
-    }
-
-    return (power_status & POWER_STATUS_MASK) >= 0x04U;
+    return egmp_get_car_power(&power)
+           && (power.power_status & POWER_STATUS_MASK) >= 0x04U;
 }
 
-int egmp_car_power_state(void) {
-    uint16_t power_status;
-
-    if (!load_power_status(&power_status)) {
-        return CAR_POWER_STATE_UNKNOWN;
-    }
-
+static egmp_car_power_state_t decode_power_state(uint16_t power_status, int64_t now_us) {
     uint8_t state = (uint8_t)(power_status & POWER_STATUS_MASK);
 
     switch (state) {
@@ -2035,9 +2017,32 @@ int egmp_car_power_state(void) {
     case 0x06U:
         // 0x06 is the remote-wake transient (a plugged-in, idle car reads
         // 0x01). The charge power separates a session from the transient.
-        return charging_session_active(power_status, esp_timer_get_time())
+        return charging_session_active(power_status, now_us)
                ? CAR_POWER_STATE_CHARGING_SESSION : CAR_POWER_STATE_REMOTE_WAKE;
     default:
         return CAR_POWER_STATE_UNDOCUMENTED;
     }
+}
+
+bool egmp_car_power_needs_wake(const egmp_car_power_t *power, int64_t now_us) {
+    if (power == NULL || power->state == CAR_POWER_STATE_UNKNOWN) {
+        return true;
+    }
+    if (now_us - power->updated_at_us > EGMP_CAR_POWER_STALE_US) {
+        // The bus went quiet since the last power-status frame; treat the
+        // state as unknown, so a kit that booted beside a car that has since
+        // fallen asleep still sends the wake preamble.
+        return true;
+    }
+    return power->state == CAR_POWER_STATE_OFF_ASLEEP;
+}
+
+bool egmp_car_needs_wake(void) {
+    egmp_car_power_t power;
+    const int64_t now_us = esp_timer_get_time();
+
+    if (!egmp_get_car_power(&power)) {
+        return true;
+    }
+    return egmp_car_power_needs_wake(&power, now_us);
 }

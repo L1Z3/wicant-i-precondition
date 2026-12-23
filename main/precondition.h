@@ -5,6 +5,15 @@
 #include <stdint.h>
 #include "hsm.h"
 
+// fallback for v300
+// note: never use `!= HEAD_UNIT_BUS` as the fallback breaks this
+#define CAR_BUS CAN_BUS_0
+#if CAN_BUS_COUNT > 1
+#define HEAD_UNIT_BUS CAN_BUS_1
+#else
+#define HEAD_UNIT_BUS CAN_BUS_0
+#endif
+
 void precondition_init(void);
 void precondition_can_rx_hook(twai_message_t *to_push, can_bus_t rx_bus);
 fwd_result_t precondition_fwd_hook(twai_message_t *to_send, can_bus_t fwd_bus);
@@ -120,23 +129,39 @@ typedef enum {
     CAR_POWER_STATE_REMOTE_WAKE = -3,       // 6 without a charge sample: remote-wake transient
 } egmp_car_power_state_t;
 
-// Latest decoded power state, for display. CAR_POWER_STATE_UNKNOWN until the
-// first power-status frame; never blocks.
-int egmp_car_power_state(void);
-
 // Latest power-status decode, published on every frame rather than only on
 // READY edges, so a reader can tell a live value from one left behind when the
 // bus went quiet.
 typedef struct {
-    // A charging session is active: byte 0's low nibble is 0x06 and a charge
-    // power sample (AC on 0x3B7 or DC on 0x30E) is fresh
-    // (charging_power_is_live() in precondition.c). 
-    // It tracks the session rather than the connector, so the cable can stay
-    // plugged in with this false.
-    bool charging_session;
+    // Decoded power state (egmp_car_power_state_t) as of updated_at_us. It is
+    // decoded on read, so the 0x06 charging/remote-wake split keeps following
+    // the charge-power samples between frames.
+    egmp_car_power_state_t state;
+    // Raw packed power-status bytes: byte 0's low nibble in the low byte,
+    // byte 1 in the high byte. Kept for car_in_ready_or_above().
+    uint16_t power_status;
     int64_t updated_at_us;
 } egmp_car_power_t;
 
+// Fill *out from the latest power-status frame. Returns false when no frame
+// has been seen yet; *out is then CAR_POWER_STATE_UNKNOWN with power_status 0
+// and updated_at_us 0.
 bool egmp_get_car_power(egmp_car_power_t *out);
+
+// The 0x038/0x00C03503 power-status frame is sent every 10 ms (DBC
+// VCU_01_10ms_3). A decode older than this is treated as unknown, so a bus
+// that went quiet after the kit booted still counts as asleep for wake
+// decisions.
+#define EGMP_CAR_POWER_STALE_US 1000000LL
+
+// True when this power snapshot needs the car-side wake preamble: the state is
+// unknown (no power-status frame yet, or the last one is stale) or the car is
+// asleep. Takes a snapshot so callers that already have one (the status page)
+// do not peek the queue again.
+bool egmp_car_power_needs_wake(const egmp_car_power_t *power, int64_t now_us);
+
+// Same decision from the latest snapshot, for callers with no snapshot of their
+// own (the charge-limit module's tick and HTTP handler).
+bool egmp_car_needs_wake(void);
 
 #endif

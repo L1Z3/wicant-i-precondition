@@ -77,6 +77,7 @@
 #include "ha_webhooks.h"
 #include "precondition.h"
 #include "track_popup.h"
+#include "car_settings.h"
 #include "esp_timer.h"
 
 #define WIFI_CONNECTED_BIT			BIT0
@@ -993,6 +994,150 @@ static esp_err_t track_popup_handler(httpd_req_t *req)
     return httpd_resp_send(req, "Track popup queued", HTTPD_RESP_USE_STRLEN);
 }
 
+// Add the car's last 0x1F9 charge-limit reply. Shared so the charge-limit
+// endpoint and the status page report the same fields.
+static void add_charge_limit_reply_json(cJSON *root)
+{
+    egmp_charge_limit_reply_t reply = {0};
+    if (!egmp_charge_limit_get_reply(&reply)) {
+        cJSON_AddBoolToObject(root, "egmp_charge_limit_valid", false);
+        return;
+    }
+    cJSON_AddBoolToObject(root, "egmp_charge_limit_valid", true);
+    cJSON_AddNumberToObject(root, "egmp_charge_limit_ac_percent", egmp_charge_limit_raw_to_percent(reply.ac_raw));
+    cJSON_AddNumberToObject(root, "egmp_charge_limit_dc_percent", egmp_charge_limit_raw_to_percent(reply.dc_raw));
+    cJSON_AddNumberToObject(root, "egmp_charge_limit_age_ms", reply.age_us / 1000);
+}
+
+static esp_err_t egmp_car_settings_get_handler(httpd_req_t *req)
+{
+    egmp_charge_limit_pair_t target = egmp_charge_limit_get_target();
+    cJSON *root = cJSON_CreateObject();
+    if (!root) {
+        httpd_resp_send_500(req);
+        return ESP_FAIL;
+    }
+    cJSON_AddNumberToObject(root, "egmp_charge_limit_target_ac_percent", target.ac_percent);
+    cJSON_AddNumberToObject(root, "egmp_charge_limit_target_dc_percent", target.dc_percent);
+    add_charge_limit_reply_json(root);
+    char *out = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!out) {
+        httpd_resp_send_500(req);
+        return ESP_FAIL;
+    }
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_send(req, out, HTTPD_RESP_USE_STRLEN);
+    free(out);
+    return ESP_OK;
+}
+
+// JSON body value must be an integer percent in the allowed range.
+static bool charge_limit_parse_percent(const cJSON *item, uint8_t *out)
+{
+    if (!cJSON_IsNumber(item)) {
+        return false;
+    }
+    const double value = item->valuedouble;
+    if (value != (double)(int)value) {
+        return false;
+    }
+    if (value < EGMP_CHARGE_LIMIT_MIN_PERCENT || value > EGMP_CHARGE_LIMIT_MAX_PERCENT) {
+        return false;
+    }
+    *out = (uint8_t)value;
+    return true;
+}
+
+// POST /charge_limit {"egmp_charge_limit_target_ac_percent": 80,
+// "egmp_charge_limit_target_dc_percent": 90}; an omitted value keeps the
+// current target. The page always sends both.
+static esp_err_t egmp_car_settings_set_handler(httpd_req_t *req)
+{
+    char buf[128];
+    if (req->content_len <= 0 || req->content_len >= sizeof(buf)) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Expected a small JSON body");
+        return ESP_FAIL;
+    }
+    size_t received = 0;
+    int retries = 5;
+    while (received < req->content_len) {
+        int ret = httpd_req_recv(req, buf + received, req->content_len - received);
+        if (ret == HTTPD_SOCK_ERR_TIMEOUT && retries-- > 0) {
+            continue;
+        }
+        if (ret <= 0) {
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Incomplete request body");
+            return ESP_FAIL;
+        }
+        received += (size_t)ret;
+    }
+    buf[received] = '\0';
+
+    cJSON *root = cJSON_Parse(buf);
+    if (root == NULL) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid JSON");
+        return ESP_FAIL;
+    }
+
+    egmp_charge_limit_pair_t target = egmp_charge_limit_get_target();
+    const cJSON *ac_item = cJSON_GetObjectItem(root, "egmp_charge_limit_target_ac_percent");
+    const cJSON *dc_item = cJSON_GetObjectItem(root, "egmp_charge_limit_target_dc_percent");
+    bool has_value = false;
+    bool ok = true;
+    if (ac_item != NULL) {
+        ok = charge_limit_parse_percent(ac_item, &target.ac_percent);
+        has_value = true;
+    }
+    if (ok && dc_item != NULL) {
+        ok = charge_limit_parse_percent(dc_item, &target.dc_percent);
+        has_value = true;
+    }
+    cJSON_Delete(root);
+    if (!ok) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "ac/dc must be whole numbers 50-100");
+        return ESP_FAIL;
+    }
+    if (!has_value) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Missing charge limit target");
+        return ESP_FAIL;
+    }
+
+    // A sleeping car never hears a bare 0x4C5, so egmp_charge_limit_apply() queues
+    // the car-side wake preamble ahead of the usual burst. The tick runs in
+    // the precondition task, so this returns as soon as the work is queued.
+    if (!egmp_charge_limit_apply(target)) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "ac/dc must be whole numbers 50-100");
+        return ESP_FAIL;
+    }
+    // Same predicate as the status page's egmp_charge_limit_will_wake, so the
+    // reply and the page cannot disagree about whether a wake is coming.
+    const bool waking = egmp_car_needs_wake();
+    cJSON *resp = cJSON_CreateObject();
+    if (resp == NULL) {
+        httpd_resp_send_500(req);
+        return ESP_FAIL;
+    }
+    cJSON_AddNumberToObject(resp, "egmp_charge_limit_target_ac_percent", target.ac_percent);
+    cJSON_AddNumberToObject(resp, "egmp_charge_limit_target_dc_percent", target.dc_percent);
+    cJSON_AddBoolToObject(resp, "egmp_charge_limit_waking", waking);
+    char *out = cJSON_PrintUnformatted(resp);
+    cJSON_Delete(resp);
+    if (out == NULL) {
+        httpd_resp_send_500(req);
+        return ESP_FAIL;
+    }
+    if (waking) {
+        // 202: queued, not yet on the bus. The page polls the status for the
+        // echo, which is the real confirmation.
+        httpd_resp_set_status(req, "202 Accepted");
+    }
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_send(req, out, HTTPD_RESP_USE_STRLEN);
+    free(out);
+    return ESP_OK;
+}
+
 static esp_err_t logo_handler(httpd_req_t *req)
 {
     const char* resp_str = (const char*)logo;
@@ -1401,26 +1546,32 @@ char *config_server_get_status_json(bool remove_sensitive_info)
 
 	// CAN-derived power state (0x038 power status, 0x00C03503 on Ioniq 6);
 	// shown by the web UI in place of the car-on sense voltage on boards
-	// without the sense pin.
-	cJSON_AddStringToObject(root, "can_ready_state", car_power_state_name(egmp_car_power_state()));
-
+	// without the sense pin. One snapshot feeds the display name, validity,
+	// charging flags and the charge-limit wake note, so a frame landing
+	// between reads cannot mix two states. No snapshot yet means no
+	// power-status frame: UNKNOWN and valid=false.
 	egmp_car_power_t car_power;
+	const int64_t car_power_now_us = esp_timer_get_time();
+	const bool car_power_valid = egmp_get_car_power(&car_power);
+	const egmp_car_power_state_t car_power_state =
+		car_power_valid ? car_power.state : CAR_POWER_STATE_UNKNOWN;
 
-	if (egmp_get_car_power(&car_power)) {
-        cJSON_AddBoolToObject(root, "car_power_valid", true);
-        // A charging session is active: 0x038 byte 0 = 0x06 plus a live AC
-        // (0x3B7) or DC (0x30E) charge-power sample. Byte 1 meaning is not
-        // totally clear and not used. `plugged_in` is the old name, kept for a
-        // release so external pages/scripts reading it do not break.
-        cJSON_AddBoolToObject(root, "charging_session", car_power.charging_session);
-        cJSON_AddBoolToObject(root, "plugged_in", car_power.charging_session);
-        cJSON_AddNumberToObject(
-            root,
-            "car_power_age_ms",
-            (esp_timer_get_time() - car_power.updated_at_us) / 1000
-        );
-	} else {
-        cJSON_AddBoolToObject(root, "car_power_valid", false);
+	cJSON_AddStringToObject(root, "can_ready_state", car_power_state_name(car_power_state));
+	cJSON_AddBoolToObject(root, "car_power_valid", car_power_valid);
+
+	if (car_power_valid) {
+		// A charging session: 0x038 byte 0 = 0x06 plus a live AC (0x3B7) or
+		// DC (0x30E) charge-power sample. `plugged_in` is the old name, kept
+		// for a release so external pages/scripts reading it do not break.
+        // Worth replacing `plugged_in` with a real plugged-in indicator later.
+		const bool charging = car_power.state == CAR_POWER_STATE_CHARGING_SESSION;
+		cJSON_AddBoolToObject(root, "charging_session", charging);
+		cJSON_AddBoolToObject(root, "plugged_in", charging);
+		cJSON_AddNumberToObject(
+			root,
+			"car_power_age_ms",
+			(car_power_now_us - car_power.updated_at_us) / 1000
+		);
 	}
 
 	char uptime_str[32];
@@ -1455,6 +1606,14 @@ char *config_server_get_status_json(bool remove_sensitive_info)
 		time_t now;
 		time(&now);
 		cJSON_AddNumberToObject(root, "timestamp", (double)now);
+	}
+
+	// Charge limits: the car's last 0x1F9 reply
+	{
+		cJSON_AddBoolToObject(root, "egmp_charge_limit_apply_pending", egmp_charge_limit_apply_busy());
+		cJSON_AddBoolToObject(root, "egmp_charge_limit_will_wake",
+			egmp_car_power_needs_wake(&car_power, car_power_now_us));
+		add_charge_limit_reply_json(root);
 	}
 
 	// Blanked even when the caller passed remove_sensitive_info=false: that
@@ -2236,6 +2395,19 @@ static const httpd_uri_t scan_available_pids_uri = {
     .handler   = scan_available_pids_handler,
     .user_ctx  = NULL
 };
+static const httpd_uri_t egmp_car_settings_get_uri = {
+    .uri       = "/charge_limit",
+    .method    = HTTP_GET,
+    .handler   = egmp_car_settings_get_handler,
+    .user_ctx  = NULL
+};
+static const httpd_uri_t egmp_car_settings_set_uri = {
+    .uri       = "/charge_limit",
+    .method    = HTTP_POST,
+    .handler   = egmp_car_settings_set_handler,
+    .user_ctx  = NULL
+};
+
 static void config_server_load_cfg(char *cfg)
 {
 	cJSON * root, *key = 0;
@@ -2914,6 +3086,39 @@ void vrestartTimerCallback( TimerHandle_t xTimer )
 //static char* device_config = NULL;
 static uint8_t fs_loaded_flag = 0;
 static httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+// Register every HTTP route, shared by the initial start and a restart.
+// This was done nearly identically twice, so changed to a function.
+static void config_server_register_uri_handlers(httpd_handle_t httpd)
+{
+    httpd_register_uri_handler(httpd, &index_uri);
+    httpd_register_uri_handler(httpd, &store_config_uri);
+    httpd_register_uri_handler(httpd, &check_status_uri);
+    httpd_register_uri_handler(httpd, &load_config_uri);
+    httpd_register_uri_handler(httpd, &reveal_config_uri);
+    httpd_register_uri_handler(httpd, &logo_uri);
+    httpd_register_uri_handler(httpd, &ws);
+    httpd_register_uri_handler(httpd, &file_upload);
+    httpd_register_uri_handler(httpd, &system_reboot);
+    httpd_register_uri_handler(httpd, &precondition_toggle);
+    httpd_register_uri_handler(httpd, &track_popup);
+    httpd_register_uri_handler(httpd, &store_canflt_uri);
+    httpd_register_uri_handler(httpd, &load_canflt_uri);
+    httpd_register_uri_handler(httpd, &store_auto_data_uri);
+    httpd_register_uri_handler(httpd, &load_pid_auto_uri);
+    httpd_register_uri_handler(httpd, &load_pid_auto_conf_uri);
+    httpd_register_uri_handler(httpd, &upload_car_data);
+    httpd_register_uri_handler(httpd, &autopid_data);
+    httpd_register_uri_handler(httpd, &load_car_config_uri);
+    httpd_register_uri_handler(httpd, &store_car_data_uri);
+    httpd_register_uri_handler(httpd, &scan_available_pids_uri);
+    httpd_register_uri_handler(httpd, &egmp_car_settings_get_uri);
+    httpd_register_uri_handler(httpd, &egmp_car_settings_set_uri);
+    ha_webhooks_register_handlers(httpd);
+#if CONFIG_EXAMPLE_BASIC_AUTH
+    httpd_register_basic_auth(httpd);
+#endif
+}
+
 static httpd_handle_t config_server_init(void)
 {
 //	const char* base_path = "/"; //useless?
@@ -3020,38 +3225,14 @@ static httpd_handle_t config_server_init(void)
                        );
 
     // Start the httpd server
-	config.max_uri_handlers = 32;
+	config.max_uri_handlers = 36;
 	config.stack_size = 5120;
     ESP_LOGI(TAG, "Starting server on port: '%d'", config.server_port);
     if (httpd_start(&server, &config) == ESP_OK)
     {
         // Set URI handlers
         ESP_LOGI(TAG, "Registering URI handlers");
-        httpd_register_uri_handler(server, &index_uri);
-        httpd_register_uri_handler(server, &store_config_uri);
-        httpd_register_uri_handler(server, &check_status_uri);
-        httpd_register_uri_handler(server, &load_config_uri);
-        httpd_register_uri_handler(server, &reveal_config_uri);
-        httpd_register_uri_handler(server, &logo_uri);
-        httpd_register_uri_handler(server, &ws);
-        httpd_register_uri_handler(server, &file_upload);
-		httpd_register_uri_handler(server, &system_reboot);
-		httpd_register_uri_handler(server, &precondition_toggle);
-		httpd_register_uri_handler(server, &track_popup);
-		httpd_register_uri_handler(server, &store_canflt_uri);
-		httpd_register_uri_handler(server, &load_canflt_uri);
-		httpd_register_uri_handler(server, &store_auto_data_uri);
-		httpd_register_uri_handler(server, &load_pid_auto_uri);
-		httpd_register_uri_handler(server, &load_pid_auto_conf_uri);
-		httpd_register_uri_handler(server, &upload_car_data);
-		httpd_register_uri_handler(server, &autopid_data);
-		httpd_register_uri_handler(server, &load_car_config_uri);
-		httpd_register_uri_handler(server, &store_car_data_uri);
-		httpd_register_uri_handler(server, &scan_available_pids_uri);
-		ha_webhooks_register_handlers(server);
-        #if CONFIG_EXAMPLE_BASIC_AUTH
-        httpd_register_basic_auth(server);
-        #endif
+        config_server_register_uri_handlers(server);
         return server;
     }
 
@@ -3061,7 +3242,7 @@ static httpd_handle_t config_server_init(void)
 void config_server_restart(void)
 {
     // Start the httpd server
-	config.max_uri_handlers = 32;
+	config.max_uri_handlers = 36;
 	// Ensure webhook cache is initialized after restarts too.
 	ha_webhooks_init();
     ESP_LOGI(TAG, "Starting server on port: '%d'", config.server_port);
@@ -3069,28 +3250,7 @@ void config_server_restart(void)
     {
         // Set URI handlers
         ESP_LOGI(TAG, "Registering URI handlers");
-        httpd_register_uri_handler(server, &index_uri);
-        httpd_register_uri_handler(server, &store_config_uri);
-        httpd_register_uri_handler(server, &check_status_uri);
-        httpd_register_uri_handler(server, &load_config_uri);
-        httpd_register_uri_handler(server, &reveal_config_uri);
-        httpd_register_uri_handler(server, &logo_uri);
-        httpd_register_uri_handler(server, &ws);
-        httpd_register_uri_handler(server, &file_upload);
-		httpd_register_uri_handler(server, &system_reboot);
-		httpd_register_uri_handler(server, &precondition_toggle);
-		httpd_register_uri_handler(server, &track_popup);
-		httpd_register_uri_handler(server, &store_canflt_uri);
-		httpd_register_uri_handler(server, &load_canflt_uri);
-		httpd_register_uri_handler(server, &store_auto_data_uri);
-		httpd_register_uri_handler(server, &load_pid_auto_uri);
-		httpd_register_uri_handler(server, &load_pid_auto_conf_uri);
-		httpd_register_uri_handler(server, &upload_car_data);
-		httpd_register_uri_handler(server, &autopid_data);
-		httpd_register_uri_handler(server, &load_car_config_uri);
-		httpd_register_uri_handler(server, &store_car_data_uri);
-		httpd_register_uri_handler(server, &scan_available_pids_uri);
-		ha_webhooks_register_handlers(server);
+        config_server_register_uri_handlers(server);
         return;
     }
 

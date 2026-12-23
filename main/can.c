@@ -34,7 +34,9 @@
 #include "esp_twai_onchip.h"
 #include "hal/twai_hal.h"
 #include "can.h"
+#include "car_settings.h"
 #include "hw_config.h"
+#include "precondition.h"
 #if HW_HAS_MCP2515 || HW_HAS_MCP2518FD
 #include "driver/spi_master.h"
 #endif
@@ -858,6 +860,14 @@ void can_enable(can_bus_t bus)
 	xEventGroupSetBits(s_can_event_group, CAN_ENABLE_BIT(bus));
 
 	xSemaphoreGive(node_lock[bus]);
+
+	// The car bus coming up is the reference the charge-limit burst times its
+	// quiet fallback from. Done outside node_lock: the notification takes only
+	// the car-settings mutex, and the bus is already usable.
+	if (bus == CAR_BUS)
+	{
+		egmp_car_settings_bus_up();
+	}
 }
 
 // Tear a bus down: stops the interrupt sources, then delete frees the node (no
