@@ -17,13 +17,18 @@ WICAN_SEARCH_STRING="^WiCAN_"
 SKIP_SSIDS=(
   "WiCAN_68ee8f5a6399"
 )
+declare -A REPORTED_SKIPPED=()
+CONTINUOUS=0
+LAST_DEVICE_PORT=3333
 
 usage() {
   cat <<EOF
-Usage: $0 [--bin <bin path>]
+Usage: $0 [--bin <bin path>] [--continuous]
 
   --bin <bin path>   Flash this firmware binary instead of the newest
                      build.*/wican-fw_*.bin
+  --continuous       Watch for newly appearing WiCAN APs, verify each one,
+                     then blink its CONNECTED_LED 5 times via GVRET
 EOF
 }
 
@@ -36,6 +41,10 @@ while [[ $# -gt 0 ]]; do
       fi
       BIN="$2"
       shift 2
+      ;;
+    --continuous)
+      CONTINUOUS=1
+      shift
       ;;
     -h|--help)
       usage
@@ -124,7 +133,10 @@ get_ssids() {
     fi
     for skip in ${SKIP_SSIDS[@]+"${SKIP_SSIDS[@]}"}; do
       if [[ "$ssid" == "$skip" ]]; then
-        echo "Skipping excluded SSID: $ssid" >&2
+        if [[ -z "${REPORTED_SKIPPED[$ssid]+x}" ]]; then
+          echo "Skipping excluded SSID: $ssid" >&2
+          REPORTED_SKIPPED["$ssid"]=1
+        fi
         continue 2
       fi
     done
@@ -178,6 +190,7 @@ flash_one() {
 
 verify_one() {
   local ssid="$1"
+  local keep_connected="${2:-0}"
   local CONN_NAME="wican_verify"
 
   echo ""
@@ -200,9 +213,17 @@ verify_one() {
 
   STATUS=$(curl -s --connect-timeout 5 "$STATUS_URL" || true)
   GIT_VERSION=$(printf '%s' "$STATUS" | grep -oE '"git_version"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed -E 's/.*"([^"]*)"$/\1/' || true)
+  LAST_DEVICE_PORT=$(printf '%s' "$STATUS" | grep -oE '"port"[[:space:]]*:[[:space:]]*[0-9]+' | head -1 | grep -oE '[0-9]+$' || true)
+  if [[ ! "$LAST_DEVICE_PORT" =~ ^[0-9]+$ ]]; then
+    LAST_DEVICE_PORT=3333
+  fi
   GIT_VERSION_NORM="${GIT_VERSION//./}"
   if [[ -n "$GIT_VERSION" && "$GIT_VERSION_NORM" == "$BIN_VERSION_NORM" ]]; then
     echo "VERIFIED: git_version '$GIT_VERSION' matches binary release '$BIN_VERSION_NORM'"
+    if [[ "$keep_connected" == "1" ]]; then
+      echo "Keeping WiFi connection for GVRET blink."
+      return 0
+    fi
     cleanup_conn "$CONN_NAME"
     echo "Disconnected from '$ssid'"
     return 0
@@ -213,6 +234,51 @@ verify_one() {
   echo "Disconnected from '$ssid'"
   return 1
 }
+
+blink_connected_led() {
+  local port="$1"
+  local i
+  echo "Blinking CONNECTED_LED 5 times via GVRET at $DEVICE_HOST:$port..."
+  for i in $(seq 1 5); do
+    if ! python3 -c 'import socket,sys,time; s=socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=5); time.sleep(0.5); s.close()' "$DEVICE_HOST" "$port"; then
+      echo "FAILED: GVRET connection $i/5 failed"
+      return 1
+    fi
+    echo "  GVRET blink $i/5"
+    sleep 0.5
+  done
+  echo "CONNECTED_LED flashed 5 times"
+}
+
+if [[ "$CONTINUOUS" -eq 1 ]]; then
+  echo "Continuous mode: waiting for new WiCAN_* networks (Ctrl-C to stop)..."
+  declare -A known_ssids=()
+  while true; do
+    SCAN=$(get_ssids || true)
+    declare -A current_ssids=()
+    if [[ -n "$SCAN" ]]; then
+      while IFS= read -r ssid; do
+        [[ -n "$ssid" ]] && current_ssids["$ssid"]=1
+      done <<< "$SCAN"
+    fi
+    for ssid in "${!current_ssids[@]}"; do
+      if [[ -z "${known_ssids[$ssid]+x}" ]]; then
+        echo ""
+        echo "New WiCAN_* network: $ssid"
+        if verify_one "$ssid" 1; then
+          blink_connected_led "$LAST_DEVICE_PORT" || true
+        fi
+        cleanup_conn "wican_verify"
+        echo "=== Done with '$ssid' ==="
+      fi
+    done
+    known_ssids=()
+    for ssid in "${!current_ssids[@]}"; do
+      known_ssids["$ssid"]=1
+    done
+    sleep 5
+  done
+fi
 
 echo "Scanning for WiCAN_* networks..."
 SSIDS=$(get_ssids)
