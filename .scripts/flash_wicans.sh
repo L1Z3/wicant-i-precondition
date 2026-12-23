@@ -1,12 +1,8 @@
 #!/bin/bash
 set -euo pipefail
 
-if ! command -v nmcli >/dev/null 2>&1; then
-  echo "ERROR: nmcli not found" >&2
-  exit 1
-fi
-
-BIN=$(ls -t "$(dirname "${BASH_SOURCE[0]}")"/../build.proto/wican-fw_*.bin "$(dirname "${BASH_SOURCE[0]}")"/../build.eb-fd/wican-fw_*.bin "$(dirname "${BASH_SOURCE[0]}")"/../build.v300/wican-fw_*.bin 2>/dev/null | head -1 || true)
+DEFAULT_BIN=$(ls -t "$(dirname "${BASH_SOURCE[0]}")"/../build.proto/wican-fw_*.bin "$(dirname "${BASH_SOURCE[0]}")"/../build.eb-fd/wican-fw_*.bin "$(dirname "${BASH_SOURCE[0]}")"/../build.v300/wican-fw_*.bin 2>/dev/null | head -1 || true)
+BIN="$DEFAULT_BIN"
 OTA_URL="http://192.168.80.1/upload/ota.bin"
 PAGE_URL="http://192.168.80.1/"
 WIFI_PASS="@meatpi#"
@@ -17,9 +13,49 @@ DEVICE_HOST="192.168.80.1"
 FLASH_WAIT_MAX=120
 BOOT_WAIT_MAX=180
 WICAN_SEARCH_STRING="^WiCAN_"
+# WiCAN AP SSIDs to skip (exact match).
+SKIP_SSIDS=(
+  "WiCAN_68ee8f5a6399"
+)
+
+usage() {
+  cat <<EOF
+Usage: $0 [--bin <bin path>]
+
+  --bin <bin path>   Flash this firmware binary instead of the newest
+                     build.*/wican-fw_*.bin
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --bin)
+      if [[ $# -lt 2 ]]; then
+        echo "ERROR: --bin requires a bin path" >&2
+        exit 1
+      fi
+      BIN="$2"
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "ERROR: unknown argument: $1" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+done
 
 if [[ ! -f "$BIN" ]]; then
   echo "ERROR: Firmware binary not found at $BIN" >&2
+  exit 1
+fi
+
+if ! command -v nmcli >/dev/null 2>&1; then
+  echo "ERROR: nmcli not found" >&2
   exit 1
 fi
 
@@ -65,7 +101,17 @@ wait_for_http() {
 get_ssids() {
   nmcli dev wifi rescan >/dev/null 2>&1 || true
   sleep 2
-  nmcli -t -f SSID dev wifi list | grep -E -- "${WICAN_SEARCH_STRING}" | sort -u || true
+  local ssid skip
+  while IFS= read -r ssid; do
+    [[ -z "$ssid" ]] && continue
+    for skip in ${SKIP_SSIDS[@]+"${SKIP_SSIDS[@]}"}; do
+      if [[ "$ssid" == "$skip" ]]; then
+        echo "Skipping excluded SSID: $ssid" >&2
+        continue 2
+      fi
+    done
+    printf '%s\n' "$ssid"
+  done < <(nmcli -t -f SSID dev wifi list | grep -E -- "${WICAN_SEARCH_STRING}" | sort -u || true)
 }
 
 flash_one() {
