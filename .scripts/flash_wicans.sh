@@ -27,8 +27,9 @@ Usage: $0 [--bin <bin path>] [--continuous]
 
   --bin <bin path>   Flash this firmware binary instead of the newest
                      build.*/wican-fw_*.bin
-  --continuous       Watch for newly appearing WiCAN APs, flash and verify
-                     each one, then blink its CONNECTED_LED 5 times via GVRET
+  --continuous       Watch for newly appearing WiCAN APs, verify each one,
+                     flash only if needed, then blink its CONNECTED_LED
+                     5 times via GVRET
 EOF
 }
 
@@ -198,24 +199,16 @@ get_ssids() {
   fi
 }
 
-flash_one() {
+flash_connected() {
   local ssid="$1"
-  local CONN_NAME="wican_flash"
+  local CODE HTTP_CODE
 
   echo ""
   echo "=== Flashing '$ssid' ==="
 
-  if ! connect_ssid "$ssid" "$CONN_NAME"; then
-    echo "FAILED to connect to '$ssid', skipping."
-    cleanup_conn "$CONN_NAME"
-    return 1
-  fi
-  echo "Connected to '$ssid'"
-
-  CODE=$(wait_for_http 30)
+  CODE=$(wait_for_http 30 || true)
   if [[ "$CODE" != "200" ]]; then
     echo "Device at $DEVICE_HOST not serving HTTP (got $CODE), skipping."
-    cleanup_conn "$CONN_NAME"
     return 1
   fi
   echo "Device web interface is up (HTTP 200)"
@@ -230,38 +223,25 @@ flash_one() {
   if [[ "$HTTP_CODE" != "303" ]]; then
     echo "Flash FAILED (HTTP $HTTP_CODE) for '$ssid'"
     rm -f /tmp/ota_resp.txt
-    cleanup_conn "$CONN_NAME"
     return 1
   fi
   echo "Flash SUCCESS (HTTP 303) for '$ssid'"
   echo "  Response: $(cat /tmp/ota_resp.txt 2>/dev/null | head -c 200)"
   rm -f /tmp/ota_resp.txt
-
-  cleanup_conn "$CONN_NAME"
-  echo "Disconnected from '$ssid'"
   return 0
 }
 
-verify_one() {
-  local ssid="$1"
-  local keep_connected="${2:-0}"
-  local CONN_NAME="wican_verify"
+verify_connected() {
+  local ssid="$1" max_secs="${2:-$BOOT_WAIT_MAX}"
+  local CODE STATUS GIT_VERSION GIT_VERSION_NORM
 
   echo ""
   echo "=== Verifying '$ssid' ==="
 
-  if ! connect_ssid "$ssid" "$CONN_NAME"; then
-    echo "FAILED to connect to '$ssid' during verify, skipping."
-    cleanup_conn "$CONN_NAME"
-    return 1
-  fi
-  echo "Connected to '$ssid'"
-
-  CODE=$(wait_for_http $BOOT_WAIT_MAX)
+  CODE=$(wait_for_http "$max_secs" || true)
   if [[ "$CODE" != "200" ]]; then
-    echo "FAILED: device did not come back within ${BOOT_WAIT_MAX}s (HTTP $CODE)."
+    echo "FAILED: device did not answer within ${max_secs}s (HTTP $CODE)."
     echo "        It may need a power cycle."
-    cleanup_conn "$CONN_NAME"
     return 1
   fi
 
@@ -274,18 +254,50 @@ verify_one() {
   GIT_VERSION_NORM="${GIT_VERSION//./}"
   if [[ -n "$GIT_VERSION" && "$GIT_VERSION_NORM" == "$BIN_VERSION_NORM" ]]; then
     echo "VERIFIED: git_version '$GIT_VERSION' matches binary release '$BIN_VERSION_NORM'"
-    if [[ "$keep_connected" == "1" ]]; then
-      echo "Keeping WiFi connection for GVRET blink."
-      return 0
-    fi
-    cleanup_conn "$CONN_NAME"
-    echo "Disconnected from '$ssid'"
     return 0
   fi
 
-  echo "FAILED: git_version '$GIT_VERSION' does not match binary release '$BIN_VERSION_NORM' - flash may not have taken effect"
-  cleanup_conn "$CONN_NAME"
-  echo "Disconnected from '$ssid'"
+  echo "FAILED: git_version '$GIT_VERSION' does not match binary release '$BIN_VERSION_NORM'"
+  return 1
+}
+
+ensure_conn_up() {
+  local conn_name="$1"
+  if nmcli -t -f GENERAL.STATE connection show "$conn_name" 2>/dev/null \
+      | grep -Eq '\(connected\)|activated'; then
+    return 0
+  fi
+  # Reactivate the existing connection profile; do not delete/re-add it.
+  timeout 15 nmcli connection up "$conn_name" >/dev/null 2>&1 || true
+}
+
+wait_for_ota_reboot() {
+  local conn_name="$1" max_secs="${2:-$BOOT_WAIT_MAX}"
+  local i CODE
+
+  echo "Waiting for OTA reboot (up to ${max_secs}s)..."
+  # The firmware schedules its restart ~2s after the OTA response. Wait for
+  # the old firmware to stop answering so verify does not check the old image.
+  for i in $(seq 1 15); do
+    CODE=$(curl -s -o /dev/null -w "%{http_code}" --connect-timeout 2 --max-time 4 "$PAGE_URL" 2>/dev/null || true)
+    if [[ "$CODE" == "000" ]]; then
+      break
+    fi
+    sleep 1
+  done
+
+  for ((i = 0; i < max_secs; i++)); do
+    CODE=$(curl -s -o /dev/null -w "%{http_code}" --connect-timeout 2 --max-time 4 "$PAGE_URL" 2>/dev/null || true)
+    if [[ "$CODE" == "200" ]]; then
+      echo "Device is back online after OTA reboot (HTTP 200)."
+      return 0
+    fi
+    if (( i > 0 && i % 5 == 0 )); then
+      ensure_conn_up "$conn_name"
+    fi
+    sleep 1
+  done
+  echo "FAILED: device did not return after OTA reboot within ${max_secs}s."
   return 1
 }
 
@@ -306,7 +318,8 @@ blink_connected_led() {
 
 if [[ "$CONTINUOUS" -eq 1 ]]; then
   echo "Continuous mode: waiting for new WiCAN_* networks (Ctrl-C to stop)..."
-  declare -A known_ssids=() need_flash_ssids=() tried_ssids=()
+  declare -A known_ssids=() tried_ssids=()
+  CONN_NAME="wican_continuous"
   last_visible="__unset__"
   while true; do
     SCAN=$(get_ssids || true)
@@ -326,32 +339,35 @@ if [[ "$CONTINUOUS" -eq 1 ]]; then
     fi
     for ssid in "${!current_ssids[@]}"; do
       [[ -n "${tried_ssids[$ssid]+x}" ]] && continue
-      if [[ -n "${need_flash_ssids[$ssid]+x}" ]]; then
-        echo ""
-        echo "WiCAN_* network reappeared after reboot: $ssid"
-        if verify_one "$ssid" 1; then
-          blink_connected_led "$LAST_DEVICE_PORT" || true
-          tried_ssids["$ssid"]=1
-          unset "need_flash_ssids[$ssid]"
-        fi
-        cleanup_conn "wican_verify"
-        echo "=== Done with '$ssid' ==="
-      elif [[ -z "${known_ssids[$ssid]+x}" ]]; then
-        echo ""
-        echo "New WiCAN_* network: $ssid"
-        if flash_one "$ssid"; then
-          need_flash_ssids["$ssid"]=1
-          cleanup_conn "wican_flash"
-          if verify_one "$ssid" 1; then
-            blink_connected_led "$LAST_DEVICE_PORT" || true
-            tried_ssids["$ssid"]=1
-            unset "need_flash_ssids[$ssid]"
+      [[ -n "${known_ssids[$ssid]+x}" ]] && continue
+      echo ""
+      echo "New WiCAN_* network: $ssid"
+      if ! connect_ssid "$ssid" "$CONN_NAME"; then
+        echo "FAILED to connect to '$ssid', skipping."
+        cleanup_conn "$CONN_NAME"
+        continue
+      fi
+      echo "Connected to '$ssid'"
+
+      verified=0
+      if verify_connected "$ssid" 30; then
+        verified=1
+        echo "Firmware is already current; skipping flash."
+      elif flash_connected "$ssid"; then
+        if wait_for_ota_reboot "$CONN_NAME" "$BOOT_WAIT_MAX"; then
+          if verify_connected "$ssid" 10; then
+            verified=1
           fi
         fi
-        cleanup_conn "wican_flash"
-        cleanup_conn "wican_verify"
-        echo "=== Done with '$ssid' ==="
       fi
+
+      if [[ $verified -eq 1 ]]; then
+        blink_connected_led "$LAST_DEVICE_PORT" || true
+        tried_ssids["$ssid"]=1
+      fi
+      cleanup_conn "$CONN_NAME"
+      echo "Disconnected from '$ssid'"
+      echo "=== Done with '$ssid' ==="
     done
     known_ssids=()
     for ssid in "${!current_ssids[@]}"; do
@@ -372,40 +388,54 @@ fi
 echo "Found networks:"
 echo "$SSIDS"
 echo "---"
-echo "=== PASS 1: FLASH ALL ==="
-flash_count=0
-flash_fail=0
-
-while IFS= read -r ssid; do
-  if flash_one "$ssid"; then
-    ((flash_count += 1))
-  else
-    ((flash_fail += 1))
-  fi
-  sleep 2
-done <<< "$SSIDS"
-
-echo ""
-echo "=== Flash results: $flash_count flashed, $flash_fail failed ==="
-
-echo ""
-echo "=== PASS 2: VERIFY ALL ==="
+echo "=== Processing networks (verify first, flash only if needed) ==="
+current_count=0
+flashed_count=0
+flash_fail_count=0
 verify_count=0
-verify_fail=0
+verify_fail_count=0
+CONN_NAME="wican_flash"
 
 while IFS= read -r ssid; do
-  if verify_one "$ssid"; then
+  [[ -z "$ssid" ]] && continue
+  echo ""
+  echo "=== Processing '$ssid' ==="
+  if ! connect_ssid "$ssid" "$CONN_NAME"; then
+    echo "FAILED to connect to '$ssid', skipping."
+    cleanup_conn "$CONN_NAME"
+    ((verify_fail_count += 1))
+    continue
+  fi
+  echo "Connected to '$ssid'"
+
+  verified=0
+  if verify_connected "$ssid" 30; then
+    verified=1
+    ((current_count += 1))
+    echo "Firmware is already current; skipping flash."
+  elif flash_connected "$ssid"; then
+    ((flashed_count += 1))
+    if wait_for_ota_reboot "$CONN_NAME" "$BOOT_WAIT_MAX"; then
+      if verify_connected "$ssid" 10; then
+        verified=1
+      fi
+    fi
+  else
+    ((flash_fail_count += 1))
+  fi
+
+  if [[ $verified -eq 1 ]]; then
     ((verify_count += 1))
   else
-    ((verify_fail += 1))
+    ((verify_fail_count += 1))
   fi
+  cleanup_conn "$CONN_NAME"
+  echo "Disconnected from '$ssid'"
   sleep 2
 done <<< "$SSIDS"
 
 echo ""
-echo "=== Verify results: $verify_count verified, $verify_fail failed ==="
-echo ""
-echo "=== Overall: $flash_count flashed, $verify_count verified, $flash_fail flash-failures, $verify_fail verify-failures ==="
+echo "=== Overall: $current_count current, $flashed_count flashed, $verify_count verified, $flash_fail_count flash-failures, $verify_fail_count failures ==="
 echo ""
 echo "Reconnecting to $RESUME_SSID..."
 if ! timeout 60 nmcli dev wifi connect "$RESUME_SSID" 2>&1; then
