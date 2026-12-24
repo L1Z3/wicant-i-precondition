@@ -157,6 +157,10 @@ static can_bus_t climate_tmu_bus(void)
 #define CLIMATE_SESSION_TICK (CLIMATE_TRAILER_TICK + CLIMATE_BURST_TICKS)
 #define CLIMATE_SEQUENCE_TICKS (CLIMATE_SESSION_TICK + CLIMATE_SESSION_TICKS)
 #define CLIMATE_CLEAR_TICKS (CLIMATE_SEQUENCE_TICKS + CLIMATE_BURST_TICKS)
+// A local seat command runs after the climate apply burst: 3 request frames
+// followed by 3 apply frames, each 40 ms apart (the touchscreen does 3 + 3).
+#define CLIMATE_SEAT_REQUEST_TICK CLIMATE_SESSION_TICK
+#define CLIMATE_SEAT_APPLY_TICK (CLIMATE_SEAT_REQUEST_TICK + CLIMATE_BURST_TICKS)
 
 // Lock and unlock use a longer sequence than climate start. The request is
 // followed by the full 0x4A2 state progression, then the head unit opens its
@@ -285,6 +289,9 @@ typedef struct {
     uint8_t setpoint_raw;
     // CLIMATE_OPTION_* bits for a climate start, written with the setpoint.
     uint16_t options;
+    // 0x4A2 seat levels for a climate start; 0 means no change on that seat.
+    uint8_t driver_seat;
+    uint8_t passenger_seat;
     // At sequence start, 0x4F1 and a non-asleep power-status frame were both
     // inside the awake window: the car is awake, so the I-CAN announce uses
     // the running shape and no sleeping-car envelope is sent.
@@ -425,6 +432,28 @@ static void send_climate_burst(const climate_command_t *command, bool apply) {
         send_climate_frame(CLIMATE_REQUEST_FRAME_ID,
                            apply ? command->apply : command->request);
     }
+}
+
+// The touchscreen's own seat command is 0x4A2 F3 03 <seat levels> ... for
+// three frames, then the same frame with D5 = 0xFF for three more. D5's high
+// nibble is the driver and its low nibble the passenger; 0xF leaves that side
+// unchanged. Only front-seat heat was captured, so no rear or vent command is
+// sent here.
+static void send_seat_burst(bool apply) {
+    if (climate.driver_seat == CLIMATE_SEAT_NO_CHANGE
+            && climate.passenger_seat == CLIMATE_SEAT_NO_CHANGE) {
+        return;
+    }
+    const uint8_t driver = climate.driver_seat != CLIMATE_SEAT_NO_CHANGE
+        ? climate.driver_seat : 0x0FU;
+    const uint8_t passenger = climate.passenger_seat != CLIMATE_SEAT_NO_CHANGE
+        ? climate.passenger_seat : 0x0FU;
+    uint8_t payload[8] = {
+        0x00U, 0x00U, 0xF3U, 0x03U,
+        apply ? 0xFFU : (uint8_t)((driver << 4) | passenger),
+        0x00U, 0x00U, 0x00U,
+    };
+    send_climate_frame(CLIMATE_REQUEST_FRAME_ID, payload);
 }
 
 static void send_wake_frame(void) {
@@ -805,6 +834,15 @@ void climate_tick(void) {
         }
         send_session_frames(command, t);
     } else if (t < CLIMATE_SEQUENCE_TICKS) {
+        if (command_id(command) == CLIMATE_CMD_START) {
+            if (t >= CLIMATE_SEAT_REQUEST_TICK
+                    && t < CLIMATE_SEAT_APPLY_TICK) {
+                send_seat_burst(false);
+            } else if (t >= CLIMATE_SEAT_APPLY_TICK
+                       && t < CLIMATE_SEAT_APPLY_TICK + CLIMATE_BURST_TICKS) {
+                send_seat_burst(true);
+            }
+        }
         send_session_frames(command, t);
     } else if (t < CLIMATE_CLEAR_TICKS) {
         // close the session the way the head unit does, so the car does not
@@ -972,9 +1010,27 @@ fwd_result_t climate_fwd_hook(twai_message_t *msg, can_bus_t fwd_bus) {
 
 // ********************* public API *********************
 
+static bool climate_seat_level_valid(uint8_t level) {
+    return level == CLIMATE_SEAT_NO_CHANGE
+        || level == CLIMATE_SEAT_OFF
+        || level == CLIMATE_SEAT_LOW_HEAT
+        || level == CLIMATE_SEAT_MEDIUM_HEAT
+        || level == CLIMATE_SEAT_HIGH_HEAT;
+}
+
 esp_err_t climate_request_start_temp(uint8_t command, int16_t setpoint_tenths,
-                                     uint16_t options) {
+                                     uint16_t options, uint8_t driver_seat,
+                                     uint8_t passenger_seat) {
     if (command >= CLIMATE_CMD_COUNT) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!climate_seat_level_valid(driver_seat)
+            || !climate_seat_level_valid(passenger_seat)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (command != CLIMATE_CMD_START
+            && (driver_seat != CLIMATE_SEAT_NO_CHANGE
+                || passenger_seat != CLIMATE_SEAT_NO_CHANGE)) {
         return ESP_ERR_INVALID_ARG;
     }
     // Start and stop replay the I-CAN heartbeat as well as the M-CAN burst, so
@@ -1027,6 +1083,8 @@ esp_err_t climate_request_start_temp(uint8_t command, int16_t setpoint_tenths,
     // the command.
     climate.setpoint_raw = setpoint_raw_from_tenths(setpoint_tenths);
     climate.options = (uint16_t)(options & CLIMATE_OPTION_ALL);
+    climate.driver_seat = driver_seat;
+    climate.passenger_seat = passenger_seat;
     // Block the head unit's copies from here, before the precondition task
     // gets a chance to start the sequence.
     atomic_store_explicit(&climate.command, command, memory_order_release);
@@ -1171,10 +1229,13 @@ bool climate_get_mcan_bus(uint8_t *mcan_bus) {
 }
 
 esp_err_t climate_request_start_temp(uint8_t command, int16_t setpoint_tenths,
-                                     uint16_t options) {
+                                     uint16_t options, uint8_t driver_seat,
+                                     uint8_t passenger_seat) {
     (void)command;
     (void)setpoint_tenths;
     (void)options;
+    (void)driver_seat;
+    (void)passenger_seat;
     return ESP_ERR_NOT_SUPPORTED;
 }
 

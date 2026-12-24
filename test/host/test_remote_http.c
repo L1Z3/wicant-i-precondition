@@ -25,6 +25,8 @@ static int climate_calls;
 static uint8_t last_command;
 static int16_t last_setpoint;
 static uint16_t last_options;
+static uint8_t last_driver_seat;
+static uint8_t last_passenger_seat;
 
 static const char *fake_body = "";
 static size_t fake_body_len;
@@ -254,12 +256,15 @@ remote_pin_change_t remote_pin_change(const char *old_pin, const char *new_pin)
 }
 
 esp_err_t climate_request_start_temp(uint8_t command, int16_t setpoint_tenths,
-                                     uint16_t options)
+                                     uint16_t options, uint8_t driver_seat,
+                                     uint8_t passenger_seat)
 {
 	climate_calls++;
 	last_command = command;
 	last_setpoint = setpoint_tenths;
 	last_options = options;
+	last_driver_seat = driver_seat;
+	last_passenger_seat = passenger_seat;
 	return fake_climate_err;
 }
 
@@ -292,6 +297,8 @@ static void setup(void)
 	last_command = 0xff;
 	last_setpoint = -1;
 	last_options = 0xffff;
+	last_driver_seat = 0xff;
+	last_passenger_seat = 0xff;
 	fake_body = "";
 	fake_body_len = 0;
 	fake_recv_pos = 0;
@@ -393,6 +400,41 @@ static void test_start_success(void)
 	CHECK(last_command == CLIMATE_CMD_START);
 	CHECK(last_setpoint == 225);
 	CHECK(last_options == 0x05);
+}
+
+static void test_seat_selection(void)
+{
+	setup();
+	CHECK(run("c=0&s=6,8") == ESP_OK);
+	expect_status("");
+	CHECK(climate_calls == 1);
+	CHECK(last_driver_seat == CLIMATE_SEAT_LOW_HEAT);
+	CHECK(last_passenger_seat == CLIMATE_SEAT_HIGH_HEAT);
+
+	setup();
+	CHECK(run("c=0&s=6") == ESP_OK);
+	expect_status("400 Bad Request");
+	CHECK(strcmp(resp_body, "Invalid seat selection") == 0);
+	CHECK(auth_calls == 0);
+	CHECK(climate_calls == 0);
+
+	setup();
+	CHECK(run("c=0&s=3,0") == ESP_OK);
+	expect_status("400 Bad Request");
+	CHECK(strcmp(resp_body, "Invalid seat selection") == 0);
+	CHECK(climate_calls == 0);
+
+	setup();
+	CHECK(run("c=0&s=8,6,9") == ESP_OK);
+	expect_status("400 Bad Request");
+	CHECK(strcmp(resp_body, "Invalid seat selection") == 0);
+	CHECK(climate_calls == 0);
+
+	setup();
+	CHECK(run("c=1&s=6,0") == ESP_OK);
+	expect_status("400 Bad Request");
+	CHECK(strcmp(resp_body, "Invalid seat selection") == 0);
+	CHECK(climate_calls == 0);
 }
 
 static void test_setpoint_defaults_and_clamp(void)
@@ -600,6 +642,7 @@ int main(void)
 	test_query_too_long();
 	test_parse_errors();
 	test_start_success();
+	test_seat_selection();
 	test_setpoint_defaults_and_clamp();
 	test_stop_success();
 	test_pin_refusals();

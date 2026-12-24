@@ -1204,6 +1204,24 @@ static esp_err_t store_car_data_handler(httpd_req_t *req)
     return ESP_OK;
 }
 
+static void add_seat_status_json(cJSON *root, const char *seat,
+                                 const egmp_seat_state_t *state) {
+    char key[40];
+
+    snprintf(key, sizeof(key), "%s_seat_valid", seat);
+    cJSON_AddBoolToObject(root, key, state->valid);
+    if (!state->valid) {
+        return;
+    }
+    snprintf(key, sizeof(key), "%s_seat_level", seat);
+    cJSON_AddStringToObject(root, key, egmp_seat_level_name(state->level));
+    snprintf(key, sizeof(key), "%s_seat_raw", seat);
+    cJSON_AddNumberToObject(root, key, state->raw);
+    snprintf(key, sizeof(key), "%s_seat_age_ms", seat);
+    int64_t age_us = esp_timer_get_time() - state->updated_at_us;
+    cJSON_AddNumberToObject(root, key, age_us >= 0 ? age_us / 1000 : 0);
+}
+
 static esp_err_t check_status_handler(httpd_req_t *req)
 {
 	char *resp_str = config_server_get_status_json(false);
@@ -1443,6 +1461,7 @@ char *config_server_get_status_json(bool remove_sensitive_info)
         cJSON_AddBoolToObject(root, "passenger_door_open", door.passenger_open);
         cJSON_AddBoolToObject(root, "rear_left_door_open", door.rear_left_open);
         cJSON_AddBoolToObject(root, "rear_right_door_open", door.rear_right_open);
+        cJSON_AddBoolToObject(root, "hood_open", door.hood_open);
         cJSON_AddNumberToObject(root, "door_status_age_ms",
                                 age_us >= 0 ? age_us / 1000 : 0);
 	} else {
@@ -1483,6 +1502,57 @@ char *config_server_get_status_json(bool remove_sensitive_info)
                                 age_us >= 0 ? age_us / 1000 : 0);
 	} else {
         cJSON_AddBoolToObject(root, "cabin_temp_valid", false);
+	}
+
+	egmp_seat_status_t seats;
+	bool seats_valid = egmp_get_seat_status(&seats);
+	cJSON_AddBoolToObject(root, "seat_status_valid", seats_valid);
+	if (seats_valid) {
+        add_seat_status_json(root, "driver", &seats.driver);
+        add_seat_status_json(root, "passenger", &seats.passenger);
+        add_seat_status_json(root, "rear_left", &seats.rear_left);
+        add_seat_status_json(root, "rear_right", &seats.rear_right);
+	}
+
+	egmp_steering_wheel_heat_t steering_wheel;
+	if (egmp_get_steering_wheel_heat(&steering_wheel)) {
+        int64_t age_us = esp_timer_get_time() - steering_wheel.updated_at_us;
+
+        cJSON_AddBoolToObject(root, "steering_wheel_heat_valid", true);
+        cJSON_AddBoolToObject(root, "steering_wheel_heat_on", steering_wheel.on);
+        cJSON_AddNumberToObject(root, "steering_wheel_heat_age_ms",
+                                age_us >= 0 ? age_us / 1000 : 0);
+	} else {
+        cJSON_AddBoolToObject(root, "steering_wheel_heat_valid", false);
+	}
+
+	egmp_trunk_status_t trunk_status;
+	if (egmp_get_trunk_status(&trunk_status)) {
+        int64_t age_us = esp_timer_get_time() - trunk_status.updated_at_us;
+
+        cJSON_AddBoolToObject(root, "trunk_valid", true);
+        cJSON_AddBoolToObject(root, "trunk_open", trunk_status.open);
+        cJSON_AddNumberToObject(root, "trunk_age_ms",
+                                age_us >= 0 ? age_us / 1000 : 0);
+	} else {
+        cJSON_AddBoolToObject(root, "trunk_valid", false);
+	}
+
+	egmp_charge_port_status_t charge_port;
+	if (egmp_get_charge_port_status(&charge_port)) {
+        int64_t age_us = esp_timer_get_time() - charge_port.updated_at_us;
+
+        cJSON_AddBoolToObject(root, "charge_port_valid", true);
+        cJSON_AddBoolToObject(root, "charge_port_open", charge_port.open);
+        cJSON_AddBoolToObject(root, "charge_port_closed", charge_port.closed);
+        // The DBC's Port_Open VAL_ is Cable_Connected. No separate plugged
+        // signal was found on this car, so expose the same bit under both
+        // names for the status page and external readers.
+        cJSON_AddBoolToObject(root, "plugged_in", charge_port.open);
+        cJSON_AddNumberToObject(root, "charge_port_age_ms",
+                                age_us >= 0 ? age_us / 1000 : 0);
+	} else {
+        cJSON_AddBoolToObject(root, "charge_port_valid", false);
 	}
 
 	precondition_state_t pstate;
@@ -1558,10 +1628,9 @@ char *config_server_get_status_json(bool remove_sensitive_info)
         cJSON_AddBoolToObject(root, "car_power_valid", true);
         // A charging session is active: 0x038 byte 0 = 0x06 plus a live AC
         // (0x3B7) or DC (0x30E) charge-power sample. Byte 1 meaning is not
-        // totally clear and not used. `plugged_in` is the old name, kept for a
-        // release so external pages/scripts reading it do not break.
+        // totally clear and not used. Plugged-in status now comes from 0x3AA
+        // byte 4 bit 1, so it is reported separately below.
         cJSON_AddBoolToObject(root, "charging_session", car_power.charging_session);
-        cJSON_AddBoolToObject(root, "plugged_in", car_power.charging_session);
         cJSON_AddNumberToObject(
             root,
             "car_power_age_ms",

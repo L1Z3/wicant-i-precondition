@@ -260,6 +260,33 @@ static bool is_utility_request(const twai_message_t *frame) {
 #define DOOR_REAR_LEFT_OPEN_MASK 0x10U
 #define DOOR_REAR_RIGHT_OPEN_INDEX 7U
 #define DOOR_REAR_RIGHT_OPEN_MASK 0x01U
+#define DOOR_HOOD_OPEN_INDEX 5U
+#define DOOR_HOOD_OPEN_MASK 0x10U
+
+// Seat heating/ventilation state. The front frames were seen in the WiCAN
+// captures; the rear frames are DBC-only on Ioniq 5. Parse on any bus and only
+// accept the byte 0 state value.
+#define DRIVER_SEAT_FRAME_ID 0x496U
+#define PASSENGER_SEAT_FRAME_ID 0x475U
+#define REAR_LEFT_SEAT_FRAME_ID 0x438U
+#define REAR_RIGHT_SEAT_FRAME_ID 0x453U
+#define SEAT_STATUS_DATA_LENGTH 1U
+
+// Body status single-bit signals.
+#define STEERING_WHEEL_HEAT_FRAME_ID 0x418U
+#define STEERING_WHEEL_HEAT_INDEX 3U
+#define STEERING_WHEEL_HEAT_MASK 0x01U
+#define TRUNK_STATUS_FRAME_ID 0x414U
+#define TRUNK_OPEN_INDEX 3U
+#define TRUNK_OPEN_MASK 0x01U
+// 0x3AA Charge_Port_Door, byte 4. DBC Port_Open is bit 1 and Port_Closed is
+// bit 2; the states are mutually exclusive. Port_Open's VAL_ says
+// Cable_Connected, so this is also the plugged-in signal.
+#define CHARGE_PORT_FRAME_ID 0x3AAU
+#define CHARGE_PORT_DATA_LENGTH 5U
+#define CHARGE_PORT_OPEN_INDEX 4U
+#define CHARGE_PORT_OPEN_MASK 0x02U
+#define CHARGE_PORT_CLOSED_MASK 0x04U
 
 // Defrost state. Front is DATC_FrDfgSta (0x383, DATC_06_200ms byte 4 bits 3-4).
 // Rear is DATC_RrDfgOpSta (0x147, the split DATC_01_20ms frame, byte 0 bits 6-7).
@@ -586,6 +613,13 @@ static QueueHandle_t door_status_queue = NULL;
 static QueueHandle_t front_defrost_queue = NULL;
 static QueueHandle_t rear_defrost_queue = NULL;
 static QueueHandle_t cabin_temperature_queue = NULL;
+static QueueHandle_t driver_seat_queue = NULL;
+static QueueHandle_t passenger_seat_queue = NULL;
+static QueueHandle_t rear_left_seat_queue = NULL;
+static QueueHandle_t rear_right_seat_queue = NULL;
+static QueueHandle_t steering_wheel_heat_queue = NULL;
+static QueueHandle_t trunk_status_queue = NULL;
+static QueueHandle_t charge_port_queue = NULL;
 static QueueHandle_t car_model_queue = NULL;
 static QueueHandle_t car_power_queue = NULL;
 static QueueHandle_t precondition_state_queue = NULL;
@@ -1648,6 +1682,34 @@ static void precondition_global_tick(sm_t *sm) {
     push_precondition_state();
 }
 
+static egmp_seat_level_t seat_level_from_raw(uint8_t raw) {
+    switch (raw) {
+    case 0x12U:
+    case 0x16U:
+    case 0x11U:
+        return EGMP_SEAT_LEVEL_OFF;
+    case 0x32U:
+    case 0x36U:
+    case 0x31U:
+        return EGMP_SEAT_LEVEL_LOW_HEAT;
+    case 0x3AU:
+    case 0x3EU:
+        return EGMP_SEAT_LEVEL_MEDIUM_HEAT;
+    case 0x42U:
+    case 0x46U:
+    case 0x41U:
+        return EGMP_SEAT_LEVEL_HIGH_HEAT;
+    case 0x1EU:
+        return EGMP_SEAT_LEVEL_LOW_VENT;
+    case 0x26U:
+        return EGMP_SEAT_LEVEL_MEDIUM_VENT;
+    case 0x2EU:
+        return EGMP_SEAT_LEVEL_HIGH_VENT;
+    default:
+        return EGMP_SEAT_LEVEL_UNKNOWN;
+    }
+}
+
 static void precondition_global_rx(sm_t *sm, const twai_message_t *to_push, can_bus_t rx_bus) {
     track_popup_rx(to_push, rx_bus);
 
@@ -1853,6 +1915,7 @@ static void precondition_global_rx(sm_t *sm, const twai_message_t *to_push, can_
             .passenger_open = (to_push->data[DOOR_PASSENGER_OPEN_INDEX] & DOOR_PASSENGER_OPEN_MASK) != 0U,
             .rear_left_open = (to_push->data[DOOR_REAR_LEFT_OPEN_INDEX] & DOOR_REAR_LEFT_OPEN_MASK) != 0U,
             .rear_right_open = (to_push->data[DOOR_REAR_RIGHT_OPEN_INDEX] & DOOR_REAR_RIGHT_OPEN_MASK) != 0U,
+            .hood_open = (to_push->data[DOOR_HOOD_OPEN_INDEX] & DOOR_HOOD_OPEN_MASK) != 0U,
             .updated_at_us = sm_now(sm),
         };
 
@@ -1889,6 +1952,59 @@ static void precondition_global_rx(sm_t *sm, const twai_message_t *to_push, can_
         };
 
         xQueueOverwrite(cabin_temperature_queue, &cabin);
+    }
+
+    if ((to_push->identifier == DRIVER_SEAT_FRAME_ID
+                || to_push->identifier == PASSENGER_SEAT_FRAME_ID
+                || to_push->identifier == REAR_LEFT_SEAT_FRAME_ID
+                || to_push->identifier == REAR_RIGHT_SEAT_FRAME_ID)
+            && to_push->data_length_code >= SEAT_STATUS_DATA_LENGTH) {
+        egmp_seat_state_t seat = {
+            .valid = true,
+            .level = seat_level_from_raw(to_push->data[0]),
+            .raw = to_push->data[0],
+            .updated_at_us = sm_now(sm),
+        };
+        QueueHandle_t queue = driver_seat_queue;
+        if (to_push->identifier == PASSENGER_SEAT_FRAME_ID) {
+            queue = passenger_seat_queue;
+        } else if (to_push->identifier == REAR_LEFT_SEAT_FRAME_ID) {
+            queue = rear_left_seat_queue;
+        } else if (to_push->identifier == REAR_RIGHT_SEAT_FRAME_ID) {
+            queue = rear_right_seat_queue;
+        }
+        xQueueOverwrite(queue, &seat);
+    }
+
+    if (to_push->identifier == STEERING_WHEEL_HEAT_FRAME_ID
+            && to_push->data_length_code > STEERING_WHEEL_HEAT_INDEX) {
+        egmp_steering_wheel_heat_t steering = {
+            .on = (to_push->data[STEERING_WHEEL_HEAT_INDEX]
+                   & STEERING_WHEEL_HEAT_MASK) != 0U,
+            .updated_at_us = sm_now(sm),
+        };
+        xQueueOverwrite(steering_wheel_heat_queue, &steering);
+    }
+
+    if (to_push->identifier == TRUNK_STATUS_FRAME_ID
+            && to_push->data_length_code > TRUNK_OPEN_INDEX) {
+        egmp_trunk_status_t trunk = {
+            .open = (to_push->data[TRUNK_OPEN_INDEX] & TRUNK_OPEN_MASK) != 0U,
+            .updated_at_us = sm_now(sm),
+        };
+        xQueueOverwrite(trunk_status_queue, &trunk);
+    }
+
+    if (to_push->identifier == CHARGE_PORT_FRAME_ID
+            && to_push->data_length_code >= CHARGE_PORT_DATA_LENGTH) {
+        egmp_charge_port_status_t port = {
+            .open = (to_push->data[CHARGE_PORT_OPEN_INDEX]
+                     & CHARGE_PORT_OPEN_MASK) != 0U,
+            .closed = (to_push->data[CHARGE_PORT_OPEN_INDEX]
+                       & CHARGE_PORT_CLOSED_MASK) != 0U,
+            .updated_at_us = sm_now(sm),
+        };
+        xQueueOverwrite(charge_port_queue, &port);
     }
 
     int8_t precon_button_type = precon_config.button_type;
@@ -2002,6 +2118,20 @@ void precondition_init(void) {
     configASSERT(rear_defrost_queue != NULL);
     cabin_temperature_queue = xQueueCreate(1, sizeof(egmp_cabin_temperature_t));
     configASSERT(cabin_temperature_queue != NULL);
+    driver_seat_queue = xQueueCreate(1, sizeof(egmp_seat_state_t));
+    configASSERT(driver_seat_queue != NULL);
+    passenger_seat_queue = xQueueCreate(1, sizeof(egmp_seat_state_t));
+    configASSERT(passenger_seat_queue != NULL);
+    rear_left_seat_queue = xQueueCreate(1, sizeof(egmp_seat_state_t));
+    configASSERT(rear_left_seat_queue != NULL);
+    rear_right_seat_queue = xQueueCreate(1, sizeof(egmp_seat_state_t));
+    configASSERT(rear_right_seat_queue != NULL);
+    steering_wheel_heat_queue = xQueueCreate(1, sizeof(egmp_steering_wheel_heat_t));
+    configASSERT(steering_wheel_heat_queue != NULL);
+    trunk_status_queue = xQueueCreate(1, sizeof(egmp_trunk_status_t));
+    configASSERT(trunk_status_queue != NULL);
+    charge_port_queue = xQueueCreate(1, sizeof(egmp_charge_port_status_t));
+    configASSERT(charge_port_queue != NULL);
     car_model_queue = xQueueCreate(1, sizeof(egmp_car_model_t));
     configASSERT(car_model_queue != NULL);
     car_power_queue = xQueueCreate(1, sizeof(egmp_car_power_t));
@@ -2105,6 +2235,77 @@ bool egmp_get_cabin_temperature(egmp_cabin_temperature_t *out) {
     }
 
     return xQueuePeek(cabin_temperature_queue, out, 0) == pdTRUE;
+}
+
+bool egmp_get_seat_status(egmp_seat_status_t *out) {
+    if (out == NULL) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    bool any = false;
+    if (driver_seat_queue != NULL
+            && xQueuePeek(driver_seat_queue, &out->driver, 0) == pdTRUE) {
+        any = true;
+    }
+    if (passenger_seat_queue != NULL
+            && xQueuePeek(passenger_seat_queue, &out->passenger, 0) == pdTRUE) {
+        any = true;
+    }
+    if (rear_left_seat_queue != NULL
+            && xQueuePeek(rear_left_seat_queue, &out->rear_left, 0) == pdTRUE) {
+        any = true;
+    }
+    if (rear_right_seat_queue != NULL
+            && xQueuePeek(rear_right_seat_queue, &out->rear_right, 0) == pdTRUE) {
+        any = true;
+    }
+    return any;
+}
+
+const char *egmp_seat_level_name(egmp_seat_level_t level) {
+    switch (level) {
+    case EGMP_SEAT_LEVEL_OFF:
+        return "off";
+    case EGMP_SEAT_LEVEL_LOW_HEAT:
+        return "low heat";
+    case EGMP_SEAT_LEVEL_MEDIUM_HEAT:
+        return "medium heat";
+    case EGMP_SEAT_LEVEL_HIGH_HEAT:
+        return "high heat";
+    case EGMP_SEAT_LEVEL_LOW_VENT:
+        return "low vent";
+    case EGMP_SEAT_LEVEL_MEDIUM_VENT:
+        return "medium vent";
+    case EGMP_SEAT_LEVEL_HIGH_VENT:
+        return "high vent";
+    case EGMP_SEAT_LEVEL_UNKNOWN:
+    default:
+        return "unknown";
+    }
+}
+
+bool egmp_get_steering_wheel_heat(egmp_steering_wheel_heat_t *out) {
+    if (out == NULL || steering_wheel_heat_queue == NULL) {
+        return false;
+    }
+
+    return xQueuePeek(steering_wheel_heat_queue, out, 0) == pdTRUE;
+}
+
+bool egmp_get_trunk_status(egmp_trunk_status_t *out) {
+    if (out == NULL || trunk_status_queue == NULL) {
+        return false;
+    }
+
+    return xQueuePeek(trunk_status_queue, out, 0) == pdTRUE;
+}
+
+bool egmp_get_charge_port_status(egmp_charge_port_status_t *out) {
+    if (out == NULL || charge_port_queue == NULL) {
+        return false;
+    }
+
+    return xQueuePeek(charge_port_queue, out, 0) == pdTRUE;
 }
 
 bool egmp_get_car_power(egmp_car_power_t *out) {

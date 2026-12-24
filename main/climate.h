@@ -36,8 +36,14 @@ typedef enum {
 // The car takes the cabin temperature from 0x39B byte 1 (raw = 2T - 28) and
 // mirrors it to 0x2AC byte 4 and 0x380 bytes 3..6. Tenths of a degree C,
 // 140..320, e.g. 225 = 22.5 C.
+//
+// driver_seat and passenger_seat are optional 0x4A2 seat levels for a start:
+// 0 no change, 2 off, 6 low heat, 7 medium heat, 8 high heat. No rear-seat or
+// ventilation command was observed on the car, so only the front seats are
+// exposed. Pass 0 for a start without a seat command.
 esp_err_t climate_request_start_temp(uint8_t command, int16_t setpoint_tenths,
-                                     uint16_t options);
+                                     uint16_t options, uint8_t driver_seat,
+                                     uint8_t passenger_seat);
 
 // Options for a climate start, OR-ed together. Each one was captured on its own;
 // combinations are an OR of the observed bits and rear+steering has never been
@@ -46,6 +52,14 @@ esp_err_t climate_request_start_temp(uint8_t command, int16_t setpoint_tenths,
 #define CLIMATE_OPTION_REAR_DEFROST 0x02U
 #define CLIMATE_OPTION_STEERING_HEAT 0x04U
 #define CLIMATE_OPTION_ALL 0x07U
+
+// Seat levels accepted by the local 0x4A2 command. The values match the
+// Bluelink API's heat settings, so the UI can pass its selection through.
+#define CLIMATE_SEAT_NO_CHANGE 0U
+#define CLIMATE_SEAT_OFF 2U
+#define CLIMATE_SEAT_LOW_HEAT 6U
+#define CLIMATE_SEAT_MEDIUM_HEAT 7U
+#define CLIMATE_SEAT_HIGH_HEAT 8U
 
 #define CLIMATE_SETPOINT_MIN_TENTHS 140   // 14.0 C
 #define CLIMATE_SETPOINT_MAX_TENTHS 320   // 32.0 C

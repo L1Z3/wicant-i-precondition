@@ -3,12 +3,15 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-// Parsed remote command request, from the ?c=&t=&o= query string.
+// Parsed remote command request, from the ?c=&t=&o=&s= query string.
 typedef struct {
     uint8_t command;
     // Clamped to CLIMATE_SETPOINT_MIN_TENTHS..CLIMATE_SETPOINT_MAX_TENTHS.
     int16_t setpoint_tenths;
     uint16_t options;
+    // 0x4A2 front-seat levels; 0 means no change.
+    uint8_t driver_seat;
+    uint8_t passenger_seat;
 } remote_command_t;
 
 typedef enum {
@@ -18,6 +21,7 @@ typedef enum {
     REMOTE_COMMAND_BAD_COMMAND,
     REMOTE_COMMAND_BAD_SETPOINT,
     REMOTE_COMMAND_BAD_OPTIONS,
+    REMOTE_COMMAND_BAD_SEATS,
 } remote_command_error_t;
 
 // Parse a URL query string (without the leading '?') into a remote command.

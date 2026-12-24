@@ -2541,6 +2541,87 @@ static void run_utility_mode_without_ready(void) {
     CHECK(precondition_fwd_hook(&forwarded, CAR_BUS) == FWD_PASSTHROUGH);
 }
 
+// Seat and body indicators from the new parser branches. Seats are accepted
+// on either bus because the 0x496/0x475 frames were seen on the M-CAN and the
+// 0x438/0x453 definitions are not tied to a bus; the single-bit body frames
+// are also bus-agnostic here.
+static void run_status_indicators(void) {
+    precondition_init();
+
+    egmp_door_status_t door;
+    CHECK(!egmp_get_door_status(&door));
+    egmp_seat_status_t seats;
+    CHECK(!egmp_get_seat_status(&seats));
+    egmp_steering_wheel_heat_t steering;
+    CHECK(!egmp_get_steering_wheel_heat(&steering));
+    egmp_trunk_status_t trunk;
+    CHECK(!egmp_get_trunk_status(&trunk));
+    egmp_charge_port_status_t port;
+    CHECK(!egmp_get_charge_port_status(&port));
+
+    const uint8_t body[8] = {
+        0x00U, 0x00U, 0x40U, 0x01U, 0x04U, 0x10U, 0x10U, 0x01U,
+    };
+    rx_frame(0x411U, body, CAN_BUS_0);
+    CHECK(egmp_get_door_status(&door));
+    CHECK(door.unlocked);
+    CHECK(door.driver_open);
+    CHECK(door.passenger_open);
+    CHECK(door.rear_left_open);
+    CHECK(door.rear_right_open);
+    CHECK(door.hood_open);
+
+    const uint8_t driver_high[1] = {0x42U};
+    const uint8_t passenger_low[1] = {0x32U};
+    const uint8_t rear_left_off[1] = {0x11U};
+    const uint8_t rear_right_high[1] = {0x41U};
+    rx_frame_len(0x496U, driver_high, 1U, CAN_BUS_0);
+    rx_frame_len(0x475U, passenger_low, 1U, CAN_BUS_1);
+    rx_frame_len(0x438U, rear_left_off, 1U, CAN_BUS_0);
+    rx_frame_len(0x453U, rear_right_high, 1U, CAN_BUS_1);
+    CHECK(egmp_get_seat_status(&seats));
+    CHECK(seats.driver.valid && seats.driver.raw == 0x42U);
+    CHECK(seats.driver.level == EGMP_SEAT_LEVEL_HIGH_HEAT);
+    CHECK(seats.passenger.valid && seats.passenger.raw == 0x32U);
+    CHECK(seats.passenger.level == EGMP_SEAT_LEVEL_LOW_HEAT);
+    CHECK(seats.rear_left.valid && seats.rear_left.raw == 0x11U);
+    CHECK(seats.rear_left.level == EGMP_SEAT_LEVEL_OFF);
+    CHECK(seats.rear_right.valid && seats.rear_right.raw == 0x41U);
+    CHECK(seats.rear_right.level == EGMP_SEAT_LEVEL_HIGH_HEAT);
+    CHECK(strcmp(egmp_seat_level_name(seats.driver.level), "high heat") == 0);
+
+    const uint8_t unknown[1] = {0x99U};
+    rx_frame_len(0x496U, unknown, 1U, CAN_BUS_0);
+    CHECK(egmp_get_seat_status(&seats));
+    CHECK(seats.driver.valid && seats.driver.raw == 0x99U);
+    CHECK(seats.driver.level == EGMP_SEAT_LEVEL_UNKNOWN);
+
+    const uint8_t steering_on[4] = {0x00U, 0x00U, 0x00U, 0x01U};
+    rx_frame_len(0x418U, steering_on, 4U, CAN_BUS_0);
+    CHECK(egmp_get_steering_wheel_heat(&steering));
+    CHECK(steering.on);
+
+    const uint8_t trunk_open[4] = {0x00U, 0x00U, 0x00U, 0x01U};
+    rx_frame_len(0x414U, trunk_open, 4U, CAN_BUS_0);
+    CHECK(egmp_get_trunk_status(&trunk));
+    CHECK(trunk.open);
+
+    const uint8_t port_connected[8] = {
+        0xFFU, 0x00U, 0x20U, 0x00U, 0x52U, 0x00U, 0x00U, 0x00U,
+    };
+    rx_frame(0x3AAU, port_connected, CAN_BUS_0);
+    CHECK(egmp_get_charge_port_status(&port));
+    CHECK(port.open);
+    CHECK(!port.closed);
+    const uint8_t port_unplugged[8] = {
+        0xFFU, 0x00U, 0x00U, 0x00U, 0x54U, 0x00U, 0x00U, 0x00U,
+    };
+    rx_frame(0x3AAU, port_unplugged, CAN_BUS_0);
+    CHECK(egmp_get_charge_port_status(&port));
+    CHECK(!port.open);
+    CHECK(port.closed);
+}
+
 // ---- suite table ----
 // each suite runs in its own forked process: the config snapshot, repeating
 // latch, fake NVS, and platform discovery flags all live in process statics
@@ -2599,6 +2680,7 @@ static const suite_t suites[] = {
     {"precondition once utility without READY", ONCE, PRESS_SHORT, run_utility_mode_without_ready},
     {"precondition continuous utility without READY", CONTINUOUS, PRESS_SHORT, run_utility_mode_without_ready},
     {"precondition persistent utility without READY", PERSISTENT, PRESS_SHORT, run_utility_mode_without_ready},
+    {"precondition seat and body status indicators", ONCE, PRESS_SHORT, run_status_indicators},
 };
 #define NUM_SUITES (sizeof(suites) / sizeof(suites[0]))
 

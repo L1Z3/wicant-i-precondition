@@ -660,6 +660,30 @@
                     <td><div id="defroster_status">Waiting for CAN data&nbsp;</div></td>
                 </tr>
                 <tr>
+                    <td>Seat Heaters:</td>
+                    <td><div id="seat_status">Waiting for CAN data&nbsp;</div></td>
+                </tr>
+                <tr>
+                    <td>Steering Wheel Heat:</td>
+                    <td><div id="steering_wheel_heat_status">Waiting for CAN data&nbsp;</div></td>
+                </tr>
+                <tr>
+                    <td>Trunk:</td>
+                    <td><div id="trunk_status">Waiting for CAN data&nbsp;</div></td>
+                </tr>
+                <tr>
+                    <td>Hood:</td>
+                    <td><div id="hood_status">Waiting for CAN data&nbsp;</div></td>
+                </tr>
+                <tr>
+                    <td>Charge Port:</td>
+                    <td><div id="charge_port_status">Waiting for CAN data&nbsp;</div></td>
+                </tr>
+                <tr>
+                    <td>Plugged In:</td>
+                    <td><div id="plugged_in_status">Waiting for CAN data&nbsp;</div></td>
+                </tr>
+                <tr>
                     <td>Preconditioning Requested:</td>
                     <td><div id="precondition_requested_status">Loading...&nbsp;</div></td>
                 </tr>
@@ -1583,6 +1607,31 @@
                             min="14" max="32" step="0.5" value="22.0"
                             style="width: 5em;" />
                         &deg;C
+                    </td>
+                </tr>
+                <tr class="can1_row" id="climate_seats_row" style="display:none">
+                    <td>Climate Seats:</td>
+                    <td>
+                        <label style="font-weight: normal; margin-right: 12px;">
+                            Driver
+                            <select id="climate_seat_driver" name="climate_seat_driver">
+                                <option value="0">No change</option>
+                                <option value="2">Off</option>
+                                <option value="6">Low heat</option>
+                                <option value="7">Medium heat</option>
+                                <option value="8">High heat</option>
+                            </select>
+                        </label>
+                        <label style="font-weight: normal;">
+                            Passenger
+                            <select id="climate_seat_passenger" name="climate_seat_passenger">
+                                <option value="0">No change</option>
+                                <option value="2">Off</option>
+                                <option value="6">Low heat</option>
+                                <option value="7">Medium heat</option>
+                                <option value="8">High heat</option>
+                            </select>
+                        </label>
                     </td>
                 </tr>
                 <tr>
@@ -2924,8 +2973,8 @@ function loadAutoTable(jsonData) {
 				document.getElementById("port_type_status").innerHTML = "UDP";
 			}
 			if (obj.car_power_valid) {
-				const chargingSession = (obj.charging_session !== undefined) ? obj.charging_session : obj.plugged_in;
-				document.getElementById("charging_session_status").textContent = `${chargingSession ? "Yes" : "No"}; (${formatAge(obj.car_power_age_ms)} ago)`;
+				document.getElementById("charging_session_status").textContent =
+					`${obj.charging_session ? "Yes" : "No"}; (${formatAge(obj.car_power_age_ms)} ago)`;
 			} else {
 				document.getElementById("charging_session_status").textContent = "Waiting for CAN data";
 			}
@@ -2964,9 +3013,12 @@ function loadAutoTable(jsonData) {
 				if (obj.rear_right_door_open) openDoors.push("Rear right");
 				document.getElementById("door_open_status").textContent =
 					`${openDoors.length ? `${openDoors.join(", ")} open` : "All closed"}; (${formatAge(obj.door_status_age_ms)} ago)`;
+				document.getElementById("hood_status").textContent =
+					`${obj.hood_open ? "Open" : "Closed"}; (${formatAge(obj.door_status_age_ms)} ago)`;
 			} else {
 				document.getElementById("door_lock_status").textContent = "Waiting for CAN data";
 				document.getElementById("door_open_status").textContent = "Waiting for CAN data";
+				document.getElementById("hood_status").textContent = "Waiting for CAN data";
 			}
 			if (obj.cabin_temp_valid) {
 				document.getElementById("cabin_temp_status").textContent =
@@ -2984,6 +3036,55 @@ function loadAutoTable(jsonData) {
 				document.getElementById("defroster_status").textContent = `${front}; ${rear}`;
 			} else {
 				document.getElementById("defroster_status").textContent = "Waiting for CAN data";
+			}
+			if (obj.seat_status_valid) {
+				const seats = [
+					["Driver", "driver"],
+					["Passenger", "passenger"],
+					["Rear left", "rear_left"],
+					["Rear right", "rear_right"],
+				];
+				let ageMs = 0;
+				const parts = [];
+				for (const [label, key] of seats) {
+					if (obj[key + "_seat_valid"]) {
+						parts.push(`${label}: ${obj[key + "_seat_level"]}`);
+						const seatAge = Number(obj[key + "_seat_age_ms"]);
+						if (isFinite(seatAge) && seatAge > ageMs) {
+							ageMs = seatAge;
+						}
+					} else {
+						parts.push(`${label}: unknown`);
+					}
+				}
+				document.getElementById("seat_status").textContent =
+					`${parts.join("; ")}; (${formatAge(ageMs)} ago)`;
+			} else {
+				document.getElementById("seat_status").textContent = "Waiting for CAN data";
+			}
+			if (obj.steering_wheel_heat_valid) {
+				document.getElementById("steering_wheel_heat_status").textContent =
+					`${obj.steering_wheel_heat_on ? "On" : "Off"}; (${formatAge(obj.steering_wheel_heat_age_ms)} ago)`;
+			} else {
+				document.getElementById("steering_wheel_heat_status").textContent = "Waiting for CAN data";
+			}
+			if (obj.trunk_valid) {
+				document.getElementById("trunk_status").textContent =
+					`${obj.trunk_open ? "Open" : "Closed"}; (${formatAge(obj.trunk_age_ms)} ago)`;
+			} else {
+				document.getElementById("trunk_status").textContent = "Waiting for CAN data";
+			}
+			if (obj.charge_port_valid) {
+				const portState = obj.charge_port_open
+					? "Open (cable connected)"
+					: (obj.charge_port_closed ? "Closed (no cable)" : "Unknown");
+				document.getElementById("charge_port_status").textContent =
+					`${portState}; (${formatAge(obj.charge_port_age_ms)} ago)`;
+				document.getElementById("plugged_in_status").textContent =
+					`${obj.plugged_in ? "Yes" : "No"}; (${formatAge(obj.charge_port_age_ms)} ago)`;
+			} else {
+				document.getElementById("charge_port_status").textContent = "Waiting for CAN data";
+				document.getElementById("plugged_in_status").textContent = "Waiting for CAN data";
 			}
 			document.getElementById("precondition_requested_status").textContent = obj.precondition_requested ? "Yes" : "No";
 			document.getElementById("precondition_active_status").textContent = obj.precondition_starting ? "Starting" : (obj.precondition_active ? "Yes" : "No");
@@ -3400,9 +3501,10 @@ function loadAutoTable(jsonData) {
 	const remoteCommandButtons = ["remote_command_0", "remote_command_1",
 		"remote_command_2", "remote_command_3"];
 
-	// The climate start takes the setpoint and the option checkboxes with it;
-	// lock, unlock and stop ignore both. Options are bits: 1 front defrost,
-	// 2 rear/side defrost, 4 steering wheel heat.
+	// The climate start takes the setpoint, option checkboxes and front seat
+	// levels with it; lock, unlock and stop ignore them. Options are bits:
+	// 1 front defrost, 2 rear/side defrost, 4 steering wheel heat. Seat
+	// values are 0 no change, 2 off, 6 low, 7 medium, 8 high.
 	function remoteCommandQuery(command) {
 		const field = document.getElementById("climate_temp");
 		let tenths = 220;
@@ -3425,8 +3527,15 @@ function loadAutoTable(jsonData) {
 		if (wheel && wheel.checked) {
 			options |= 4;
 		}
-		return "/precondition_climate_start?c=" + command
+		let query = "/precondition_climate_start?c=" + command
 			+ "&t=" + (tenths / 10).toFixed(1) + "&o=" + options;
+		if (command === 0) {
+			const driver = document.getElementById("climate_seat_driver");
+			const passenger = document.getElementById("climate_seat_passenger");
+			query += "&s=" + (driver ? driver.value : "0")
+				+ "," + (passenger ? passenger.value : "0");
+		}
+		return query;
 	}
 
 	// Start and stop replay the car's I-CAN heartbeat, so they need
@@ -3462,7 +3571,7 @@ function loadAutoTable(jsonData) {
 		const stopGated = active || !independent || climateIcanLatch;
 		for (const id of ["remote_command_0",
 			"climate_option_front", "climate_option_rear", "climate_option_wheel",
-			"climate_temp"]) {
+			"climate_temp", "climate_seat_driver", "climate_seat_passenger"]) {
 			const control = document.getElementById(id);
 			if (control) {
 				control.disabled = startGated;
@@ -3478,7 +3587,8 @@ function loadAutoTable(jsonData) {
 				button.style.display = climateRowsVisible ? "" : "none";
 			}
 		}
-		for (const id of ["climate_options_row", "climate_temperature_row"]) {
+		for (const id of ["climate_options_row", "climate_temperature_row",
+			"climate_seats_row"]) {
 			const row = document.getElementById(id);
 			if (row) {
 				row.style.display = climateRowsVisible ? "" : "none";

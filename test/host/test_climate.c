@@ -141,7 +141,8 @@ static void run_current_sequence(void) {
 }
 
 static esp_err_t request_command(uint8_t command) {
-    return climate_request_start_temp(command, CLIMATE_SETPOINT_DEFAULT_TENTHS, 0U);
+    return climate_request_start_temp(command, CLIMATE_SETPOINT_DEFAULT_TENTHS, 0U,
+                                      0U, 0U);
 }
 
 static bool run_start_for_awake_check(void) {
@@ -730,7 +731,8 @@ static void suite_options(void) {
     for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
         run_current_sequence();
         const size_t before = sent_count;
-        CHECK(climate_request_start_temp(0, 220, cases[c].options) == ESP_OK);
+        CHECK(climate_request_start_temp(0, 220, cases[c].options, 0U, 0U)
+              == ESP_OK);
         for (size_t tick = 0; tick < 130U; tick++) {
             climate_tick();
         }
@@ -748,6 +750,67 @@ static void suite_options(void) {
     }
 }
 
+// A seat selection adds the touchscreen's 0x4A2 F3 03 frames after the
+// climate apply burst: three request frames, then three all-FF apply frames.
+static void suite_seat_heat(void) {
+    static const uint8_t seat_request[8] = {0x00U, 0x00U, 0xF3U, 0x03U,
+                                            0x78U, 0x00U, 0x00U, 0x00U};
+    static const uint8_t seat_apply[8] = {0x00U, 0x00U, 0xF3U, 0x03U,
+                                          0xFFU, 0x00U, 0x00U, 0x00U};
+    static const uint8_t driver_low_request[8] = {0x00U, 0x00U, 0xF3U, 0x03U,
+                                                  0x6FU, 0x00U, 0x00U, 0x00U};
+
+    run_current_sequence();
+    CHECK(climate_request_start_temp(0, 220, 0U, 3U, 0U) == ESP_ERR_INVALID_ARG);
+    CHECK(climate_request_start_temp(1, 220, 0U, 6U, 0U) == ESP_ERR_INVALID_ARG);
+    CHECK(!climate_is_active());
+
+    run_current_sequence();
+    size_t before = sent_count;
+    CHECK(climate_request_start_temp(0, 220, 0U, 0U, 0U) == ESP_OK);
+    for (size_t tick = 0; tick < 130U; tick++) {
+        climate_tick();
+    }
+    for (size_t i = before; i < sent_count; i++) {
+        if (payload_is(i, 0x4A2U, seat_request)
+                || payload_is(i, 0x4A2U, seat_apply)) {
+            CHECK(false);
+        }
+    }
+
+    run_current_sequence();
+    before = sent_count;
+    CHECK(climate_request_start_temp(0, 220, 0U, 7U, 8U) == ESP_OK);
+    for (size_t tick = 0; tick < 130U; tick++) {
+        climate_tick();
+    }
+    size_t requests = 0, applies = 0;
+    for (size_t i = before; i < sent_count; i++) {
+        if (payload_is(i, 0x4A2U, seat_request)) {
+            requests++;
+        }
+        if (payload_is(i, 0x4A2U, seat_apply)) {
+            applies++;
+        }
+    }
+    CHECK(requests == 3U);
+    CHECK(applies == 3U);
+
+    run_current_sequence();
+    before = sent_count;
+    CHECK(climate_request_start_temp(0, 220, 0U, 6U, 0U) == ESP_OK);
+    for (size_t tick = 0; tick < 130U; tick++) {
+        climate_tick();
+    }
+    size_t driver_only = 0;
+    for (size_t i = before; i < sent_count; i++) {
+        if (payload_is(i, 0x4A2U, driver_low_request)) {
+            driver_only++;
+        }
+    }
+    CHECK(driver_only == 3U);
+}
+
 // The car takes the cabin temperature from 0x39B byte 1, raw = 2T - 28, so a
 // request for 22.5 C has to come out as 0x11 on every running heartbeat. The
 // announce that opens a sleeping car's session carries no setpoint, as the
@@ -755,7 +818,7 @@ static void suite_options(void) {
 static void suite_setpoint(void) {
     run_current_sequence();
     size_t before = sent_count;
-    CHECK(climate_request_start_temp(0, 225, 0U) == ESP_OK);
+    CHECK(climate_request_start_temp(0, 225, 0U, 0U, 0U) == ESP_OK);
     for (size_t tick = 0; tick < 130U; tick++) {
         climate_tick();
     }
@@ -779,7 +842,7 @@ static void suite_setpoint(void) {
     // off the ends of the table: 10 C clamps to 14.0 C (raw 0), 40 C to 32 C
     run_current_sequence();
     before = sent_count;
-    CHECK(climate_request_start_temp(0, 100, 0U) == ESP_OK);
+    CHECK(climate_request_start_temp(0, 100, 0U, 0U, 0U) == ESP_OK);
     for (size_t tick = 0; tick < 130U; tick++) {
         climate_tick();
     }
@@ -919,6 +982,7 @@ int main(void) {
     suite_stop();
     suite_lock_unlock();
     suite_options();
+    suite_seat_heat();
     suite_setpoint();
     suite_status_totals();
     suite_send_failure();

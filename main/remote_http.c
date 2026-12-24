@@ -218,6 +218,9 @@ esp_err_t remote_http_command_handler(httpd_req_t *req)
 		case REMOTE_COMMAND_BAD_OPTIONS:
 			message = "Invalid climate option";
 			break;
+		case REMOTE_COMMAND_BAD_SEATS:
+			message = "Invalid seat selection";
+			break;
 		default:
 			break;
 		}
@@ -234,7 +237,9 @@ esp_err_t remote_http_command_handler(httpd_req_t *req)
 	char resp_str[128];
 	esp_err_t err = climate_request_start_temp(command.command,
 											   command.setpoint_tenths,
-											   command.options);
+											   command.options,
+											   command.driver_seat,
+											   command.passenger_seat);
 	if (err == ESP_ERR_NOT_SUPPORTED) {
 		// single-bus build, or can_fwd_mode is not independent: start and stop
 		// replay the car's I-CAN heartbeat and need both buses as separate
