@@ -239,7 +239,9 @@ esp_err_t remote_http_command_handler(httpd_req_t *req)
 											   command.setpoint_tenths,
 											   command.options,
 											   command.driver_seat,
-											   command.passenger_seat);
+											   command.passenger_seat,
+											   command.rear_left_seat,
+											   command.rear_right_seat);
 	if (err == ESP_ERR_NOT_SUPPORTED) {
 		// single-bus build, or can_fwd_mode is not independent: start and stop
 		// replay the car's I-CAN heartbeat and need both buses as separate

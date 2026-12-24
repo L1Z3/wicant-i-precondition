@@ -1694,6 +1694,7 @@ static egmp_seat_level_t seat_level_from_raw(uint8_t raw) {
         return EGMP_SEAT_LEVEL_LOW_HEAT;
     case 0x3AU:
     case 0x3EU:
+    case 0x4EU:
         return EGMP_SEAT_LEVEL_MEDIUM_HEAT;
     case 0x42U:
     case 0x46U:

@@ -73,26 +73,68 @@ static bool parse_seat_level(const char *text, uint8_t *out) {
     return true;
 }
 
-// "s=6,8" carries the driver and passenger seat levels. Both sides are
-// required when the key is present; the UI always sends both.
-static bool parse_seats(const char *text, uint8_t *driver, uint8_t *passenger) {
-    const char *comma = strchr(text, ',');
-    if (comma == NULL) {
+static bool parse_rear_seat_level(const char *text, uint8_t *out) {
+    unsigned value = 0;
+    if (!parse_unsigned(text, CLIMATE_SEAT_HIGH_HEAT, &value)) {
         return false;
     }
-    char left[4];
-    char right[4];
-    const size_t left_len = (size_t)(comma - text);
-    const size_t right_len = strlen(comma + 1);
-    if (left_len == 0U || left_len >= sizeof(left)
-            || right_len == 0U || right_len >= sizeof(right)) {
+    if (value != CLIMATE_SEAT_NO_CHANGE
+            && value != CLIMATE_SEAT_OFF
+            && value != CLIMATE_SEAT_LOW_HEAT
+            && value != CLIMATE_SEAT_HIGH_HEAT) {
         return false;
     }
-    memcpy(left, text, left_len);
-    left[left_len] = '\0';
-    memcpy(right, comma + 1, right_len + 1U);
-    return parse_seat_level(left, driver)
-        && parse_seat_level(right, passenger);
+    *out = (uint8_t)value;
+    return true;
+}
+
+static bool parse_seat_token(const char *text, size_t len, bool rear,
+                             uint8_t *out) {
+    char token[4];
+    if (len == 0U || len >= sizeof(token)) {
+        return false;
+    }
+    memcpy(token, text, len);
+    token[len] = '\0';
+    return rear ? parse_rear_seat_level(token, out)
+                : parse_seat_level(token, out);
+}
+
+// "s=6,8" carries the two front seat levels; "s=6,8,2,6" adds rear left and
+// rear right. Three values are rejected so a partial rear request is not
+// silently treated as front-only.
+static bool parse_seats(const char *text, uint8_t *driver, uint8_t *passenger,
+                        uint8_t *rear_left, uint8_t *rear_right) {
+    uint8_t *targets[4] = {driver, passenger, rear_left, rear_right};
+    const char *cursor = text;
+    int count = 0;
+    while (true) {
+        if (count >= 4) {
+            return false;
+        }
+        const char *comma = strchr(cursor, ',');
+        const size_t len = comma != NULL
+            ? (size_t)(comma - cursor) : strlen(cursor);
+        if (!parse_seat_token(cursor, len, count >= 2, targets[count])) {
+            return false;
+        }
+        count++;
+        if (comma == NULL) {
+            break;
+        }
+        cursor = comma + 1;
+        if (*cursor == '\0') {
+            return false;
+        }
+    }
+    if (count != 2 && count != 4) {
+        return false;
+    }
+    if (count == 2) {
+        *rear_left = CLIMATE_SEAT_NO_CHANGE;
+        *rear_right = CLIMATE_SEAT_NO_CHANGE;
+    }
+    return true;
 }
 
 typedef enum {
@@ -134,6 +176,8 @@ remote_command_error_t remote_command_parse(const char *query,
     unsigned options = 0;
     uint8_t driver_seat = CLIMATE_SEAT_NO_CHANGE;
     uint8_t passenger_seat = CLIMATE_SEAT_NO_CHANGE;
+    uint8_t rear_left_seat = CLIMATE_SEAT_NO_CHANGE;
+    uint8_t rear_right_seat = CLIMATE_SEAT_NO_CHANGE;
     bool have_command = false;
 
     if (out == NULL) {
@@ -168,7 +212,8 @@ remote_command_error_t remote_command_parse(const char *query,
     result = query_value(query, "s", end, value, sizeof(value));
     if (result == QUERY_TOO_LONG
             || (result == QUERY_FOUND
-                && !parse_seats(value, &driver_seat, &passenger_seat))) {
+                && !parse_seats(value, &driver_seat, &passenger_seat,
+                                &rear_left_seat, &rear_right_seat))) {
         return REMOTE_COMMAND_BAD_SEATS;
     }
     if (!have_command) {
@@ -176,7 +221,9 @@ remote_command_error_t remote_command_parse(const char *query,
     }
     if ((uint8_t)command != CLIMATE_CMD_START
             && (driver_seat != CLIMATE_SEAT_NO_CHANGE
-                || passenger_seat != CLIMATE_SEAT_NO_CHANGE)) {
+                || passenger_seat != CLIMATE_SEAT_NO_CHANGE
+                || rear_left_seat != CLIMATE_SEAT_NO_CHANGE
+                || rear_right_seat != CLIMATE_SEAT_NO_CHANGE)) {
         return REMOTE_COMMAND_BAD_SEATS;
     }
 
@@ -190,5 +237,7 @@ remote_command_error_t remote_command_parse(const char *query,
     out->options = (uint16_t)options;
     out->driver_seat = driver_seat;
     out->passenger_seat = passenger_seat;
+    out->rear_left_seat = rear_left_seat;
+    out->rear_right_seat = rear_right_seat;
     return REMOTE_COMMAND_OK;
 }

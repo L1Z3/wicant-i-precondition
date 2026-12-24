@@ -9,9 +9,12 @@ typedef struct {
     // Clamped to CLIMATE_SETPOINT_MIN_TENTHS..CLIMATE_SETPOINT_MAX_TENTHS.
     int16_t setpoint_tenths;
     uint16_t options;
-    // 0x4A2 front-seat levels; 0 means no change.
+    // 0x4A2 seat levels; 0 means no change. Front and rear pairs each occupy
+    // one nibble in D5/D6, with the rear pair only supporting off/low/high.
     uint8_t driver_seat;
     uint8_t passenger_seat;
+    uint8_t rear_left_seat;
+    uint8_t rear_right_seat;
 } remote_command_t;
 
 typedef enum {

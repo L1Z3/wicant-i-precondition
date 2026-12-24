@@ -292,6 +292,8 @@ typedef struct {
     // 0x4A2 seat levels for a climate start; 0 means no change on that seat.
     uint8_t driver_seat;
     uint8_t passenger_seat;
+    uint8_t rear_left_seat;
+    uint8_t rear_right_seat;
     // At sequence start, 0x4F1 and a non-asleep power-status frame were both
     // inside the awake window: the car is awake, so the I-CAN announce uses
     // the running shape and no sleeping-car envelope is sent.
@@ -434,24 +436,48 @@ static void send_climate_burst(const climate_command_t *command, bool apply) {
     }
 }
 
-// The touchscreen's own seat command is 0x4A2 F3 03 <seat levels> ... for
-// three frames, then the same frame with D5 = 0xFF for three more. D5's high
-// nibble is the driver and its low nibble the passenger; 0xF leaves that side
-// unchanged. Only front-seat heat was captured, so no rear or vent command is
-// sent here.
+// The touchscreen's own seat command is 0x4A2 F3 03 <front levels>
+// <rear levels> 00 00 for three frames, then the same frame with 0xFF in each
+// selected seat byte for three more. D5's high nibble is the driver and its
+// low nibble the passenger; D6's high nibble is rear left and its low nibble
+// rear right. 0xF leaves that side unchanged. A pair with no seat selected is
+// sent as 0x00 so it does not disturb that pair.
 static void send_seat_burst(bool apply) {
-    if (climate.driver_seat == CLIMATE_SEAT_NO_CHANGE
-            && climate.passenger_seat == CLIMATE_SEAT_NO_CHANGE) {
+    const bool any_front = climate.driver_seat != CLIMATE_SEAT_NO_CHANGE
+        || climate.passenger_seat != CLIMATE_SEAT_NO_CHANGE;
+    const bool any_rear = climate.rear_left_seat != CLIMATE_SEAT_NO_CHANGE
+        || climate.rear_right_seat != CLIMATE_SEAT_NO_CHANGE;
+    if (!any_front && !any_rear) {
         return;
     }
-    const uint8_t driver = climate.driver_seat != CLIMATE_SEAT_NO_CHANGE
-        ? climate.driver_seat : 0x0FU;
-    const uint8_t passenger = climate.passenger_seat != CLIMATE_SEAT_NO_CHANGE
-        ? climate.passenger_seat : 0x0FU;
+    uint8_t front = 0x00U;
+    uint8_t rear = 0x00U;
+    if (any_front) {
+        const uint8_t driver = climate.driver_seat != CLIMATE_SEAT_NO_CHANGE
+            ? climate.driver_seat : 0x0FU;
+        const uint8_t passenger =
+            climate.passenger_seat != CLIMATE_SEAT_NO_CHANGE
+                ? climate.passenger_seat : 0x0FU;
+        front = (uint8_t)((driver << 4) | passenger);
+    }
+    if (any_rear) {
+        const uint8_t rear_left = climate.rear_left_seat != CLIMATE_SEAT_NO_CHANGE
+            ? climate.rear_left_seat : 0x0FU;
+        const uint8_t rear_right =
+            climate.rear_right_seat != CLIMATE_SEAT_NO_CHANGE
+                ? climate.rear_right_seat : 0x0FU;
+        rear = (uint8_t)((rear_left << 4) | rear_right);
+    }
+    if (apply) {
+        if (any_front) {
+            front = 0xFFU;
+        }
+        if (any_rear) {
+            rear = 0xFFU;
+        }
+    }
     uint8_t payload[8] = {
-        0x00U, 0x00U, 0xF3U, 0x03U,
-        apply ? 0xFFU : (uint8_t)((driver << 4) | passenger),
-        0x00U, 0x00U, 0x00U,
+        0x00U, 0x00U, 0xF3U, 0x03U, front, rear, 0x00U, 0x00U,
     };
     send_climate_frame(CLIMATE_REQUEST_FRAME_ID, payload);
 }
@@ -1018,19 +1044,32 @@ static bool climate_seat_level_valid(uint8_t level) {
         || level == CLIMATE_SEAT_HIGH_HEAT;
 }
 
+static bool climate_rear_seat_level_valid(uint8_t level) {
+    return level == CLIMATE_SEAT_NO_CHANGE
+        || level == CLIMATE_SEAT_OFF
+        || level == CLIMATE_SEAT_LOW_HEAT
+        || level == CLIMATE_SEAT_HIGH_HEAT;
+}
+
 esp_err_t climate_request_start_temp(uint8_t command, int16_t setpoint_tenths,
                                      uint16_t options, uint8_t driver_seat,
-                                     uint8_t passenger_seat) {
+                                     uint8_t passenger_seat,
+                                     uint8_t rear_left_seat,
+                                     uint8_t rear_right_seat) {
     if (command >= CLIMATE_CMD_COUNT) {
         return ESP_ERR_INVALID_ARG;
     }
     if (!climate_seat_level_valid(driver_seat)
-            || !climate_seat_level_valid(passenger_seat)) {
+            || !climate_seat_level_valid(passenger_seat)
+            || !climate_rear_seat_level_valid(rear_left_seat)
+            || !climate_rear_seat_level_valid(rear_right_seat)) {
         return ESP_ERR_INVALID_ARG;
     }
     if (command != CLIMATE_CMD_START
             && (driver_seat != CLIMATE_SEAT_NO_CHANGE
-                || passenger_seat != CLIMATE_SEAT_NO_CHANGE)) {
+                || passenger_seat != CLIMATE_SEAT_NO_CHANGE
+                || rear_left_seat != CLIMATE_SEAT_NO_CHANGE
+                || rear_right_seat != CLIMATE_SEAT_NO_CHANGE)) {
         return ESP_ERR_INVALID_ARG;
     }
     // Start and stop replay the I-CAN heartbeat as well as the M-CAN burst, so
@@ -1085,6 +1124,8 @@ esp_err_t climate_request_start_temp(uint8_t command, int16_t setpoint_tenths,
     climate.options = (uint16_t)(options & CLIMATE_OPTION_ALL);
     climate.driver_seat = driver_seat;
     climate.passenger_seat = passenger_seat;
+    climate.rear_left_seat = rear_left_seat;
+    climate.rear_right_seat = rear_right_seat;
     // Block the head unit's copies from here, before the precondition task
     // gets a chance to start the sequence.
     atomic_store_explicit(&climate.command, command, memory_order_release);
@@ -1230,12 +1271,16 @@ bool climate_get_mcan_bus(uint8_t *mcan_bus) {
 
 esp_err_t climate_request_start_temp(uint8_t command, int16_t setpoint_tenths,
                                      uint16_t options, uint8_t driver_seat,
-                                     uint8_t passenger_seat) {
+                                     uint8_t passenger_seat,
+                                     uint8_t rear_left_seat,
+                                     uint8_t rear_right_seat) {
     (void)command;
     (void)setpoint_tenths;
     (void)options;
     (void)driver_seat;
     (void)passenger_seat;
+    (void)rear_left_seat;
+    (void)rear_right_seat;
     return ESP_ERR_NOT_SUPPORTED;
 }
 

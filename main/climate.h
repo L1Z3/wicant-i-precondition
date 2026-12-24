@@ -37,13 +37,16 @@ typedef enum {
 // mirrors it to 0x2AC byte 4 and 0x380 bytes 3..6. Tenths of a degree C,
 // 140..320, e.g. 225 = 22.5 C.
 //
-// driver_seat and passenger_seat are optional 0x4A2 seat levels for a start:
-// 0 no change, 2 off, 6 low heat, 7 medium heat, 8 high heat. No rear-seat or
-// ventilation command was observed on the car, so only the front seats are
-// exposed. Pass 0 for a start without a seat command.
+// driver_seat, passenger_seat, rear_left_seat and rear_right_seat are optional
+// 0x4A2 seat levels for a start: 0 no change, 2 off, 6 low heat, 7 medium heat,
+// 8 high heat. The front levels go in byte 4; the rear left/right levels go in
+// byte 5. The rear seats only use off/low/high in the captured frames, so 7 is
+// rejected for them. Pass 0 for a start without a seat command.
 esp_err_t climate_request_start_temp(uint8_t command, int16_t setpoint_tenths,
                                      uint16_t options, uint8_t driver_seat,
-                                     uint8_t passenger_seat);
+                                     uint8_t passenger_seat,
+                                     uint8_t rear_left_seat,
+                                     uint8_t rear_right_seat);
 
 // Options for a climate start, OR-ed together. Each one was captured on its own;
 // combinations are an OR of the observed bits and rear+steering has never been

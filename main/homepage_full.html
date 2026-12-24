@@ -1632,6 +1632,25 @@
                                 <option value="8">High heat</option>
                             </select>
                         </label>
+                        <br />
+                        <label style="font-weight: normal; margin-right: 12px;">
+                            Rear left
+                            <select id="climate_seat_rear_left" name="climate_seat_rear_left">
+                                <option value="0">No change</option>
+                                <option value="2">Off</option>
+                                <option value="6">Low heat</option>
+                                <option value="8">High heat</option>
+                            </select>
+                        </label>
+                        <label style="font-weight: normal;">
+                            Rear right
+                            <select id="climate_seat_rear_right" name="climate_seat_rear_right">
+                                <option value="0">No change</option>
+                                <option value="2">Off</option>
+                                <option value="6">Low heat</option>
+                                <option value="8">High heat</option>
+                            </select>
+                        </label>
                     </td>
                 </tr>
                 <tr>
@@ -3504,7 +3523,7 @@ function loadAutoTable(jsonData) {
 	// The climate start takes the setpoint, option checkboxes and front seat
 	// levels with it; lock, unlock and stop ignore them. Options are bits:
 	// 1 front defrost, 2 rear/side defrost, 4 steering wheel heat. Seat
-	// values are 0 no change, 2 off, 6 low, 7 medium, 8 high.
+	// values are 0 no change, 2 off, 6 low, 7 medium (front only), 8 high.
 	function remoteCommandQuery(command) {
 		const field = document.getElementById("climate_temp");
 		let tenths = 220;
@@ -3532,8 +3551,12 @@ function loadAutoTable(jsonData) {
 		if (command === 0) {
 			const driver = document.getElementById("climate_seat_driver");
 			const passenger = document.getElementById("climate_seat_passenger");
+			const rearLeft = document.getElementById("climate_seat_rear_left");
+			const rearRight = document.getElementById("climate_seat_rear_right");
 			query += "&s=" + (driver ? driver.value : "0")
-				+ "," + (passenger ? passenger.value : "0");
+				+ "," + (passenger ? passenger.value : "0")
+				+ "," + (rearLeft ? rearLeft.value : "0")
+				+ "," + (rearRight ? rearRight.value : "0");
 		}
 		return query;
 	}
@@ -3571,7 +3594,8 @@ function loadAutoTable(jsonData) {
 		const stopGated = active || !independent || climateIcanLatch;
 		for (const id of ["remote_command_0",
 			"climate_option_front", "climate_option_rear", "climate_option_wheel",
-			"climate_temp", "climate_seat_driver", "climate_seat_passenger"]) {
+			"climate_temp", "climate_seat_driver", "climate_seat_passenger",
+			"climate_seat_rear_left", "climate_seat_rear_right"]) {
 			const control = document.getElementById(id);
 			if (control) {
 				control.disabled = startGated;

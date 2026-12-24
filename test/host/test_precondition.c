@@ -2541,10 +2541,9 @@ static void run_utility_mode_without_ready(void) {
     CHECK(precondition_fwd_hook(&forwarded, CAR_BUS) == FWD_PASSTHROUGH);
 }
 
-// Seat and body indicators from the new parser branches. Seats are accepted
-// on either bus because the 0x496/0x475 frames were seen on the M-CAN and the
-// 0x438/0x453 definitions are not tied to a bus; the single-bit body frames
-// are also bus-agnostic here.
+// Seat and body indicators from the new parser branches. Seats and the
+// single-bit body frames are accepted on either bus; the frames are observed
+// on I-CAN in the Ioniq 5, and the parser itself does not hard-code a bus.
 static void run_status_indicators(void) {
     precondition_init();
 
@@ -2589,6 +2588,12 @@ static void run_status_indicators(void) {
     CHECK(seats.rear_right.valid && seats.rear_right.raw == 0x41U);
     CHECK(seats.rear_right.level == EGMP_SEAT_LEVEL_HIGH_HEAT);
     CHECK(strcmp(egmp_seat_level_name(seats.driver.level), "high heat") == 0);
+
+    const uint8_t driver_medium[1] = {0x4EU};
+    rx_frame_len(0x496U, driver_medium, 1U, CAN_BUS_0);
+    CHECK(egmp_get_seat_status(&seats));
+    CHECK(seats.driver.valid && seats.driver.raw == 0x4EU);
+    CHECK(seats.driver.level == EGMP_SEAT_LEVEL_MEDIUM_HEAT);
 
     const uint8_t unknown[1] = {0x99U};
     rx_frame_len(0x496U, unknown, 1U, CAN_BUS_0);
