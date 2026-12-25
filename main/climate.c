@@ -366,6 +366,9 @@ typedef struct {
     _Atomic bool cabin_fan_seen;
     _Atomic uint32_t cabin_fan_tick;
     _Atomic uint8_t cabin_fan_level;
+    _Atomic bool cabin_auto_seen;
+    _Atomic bool cabin_auto_on;
+    _Atomic uint32_t cabin_auto_tick;
     // Retries already spent on the running sequence.
     uint8_t retries;
     // Set by the sender when can_send() rejects a frame; tick-only.
@@ -902,6 +905,14 @@ static void note_cabin_state(const twai_message_t *msg) {
         atomic_store_explicit(&climate.cabin_fan_tick, now,
                               memory_order_relaxed);
         atomic_store_explicit(&climate.cabin_fan_seen, true,
+                              memory_order_relaxed);
+    } else if (msg->identifier == 0x42AU && msg->data_length_code >= 4U) {
+        atomic_store_explicit(&climate.cabin_auto_on,
+                              msg->data[3] == 0x04U,
+                              memory_order_relaxed);
+        atomic_store_explicit(&climate.cabin_auto_tick, now,
+                              memory_order_relaxed);
+        atomic_store_explicit(&climate.cabin_auto_seen, true,
                               memory_order_relaxed);
     }
 }
@@ -1449,12 +1460,18 @@ bool climate_get_cabin_status(climate_cabin_status_t *out) {
         atomic_load_explicit(&climate.cabin_fan_seen, memory_order_relaxed);
     const uint32_t fan_tick =
         atomic_load_explicit(&climate.cabin_fan_tick, memory_order_relaxed);
+    const bool auto_seen =
+        atomic_load_explicit(&climate.cabin_auto_seen, memory_order_relaxed);
+    const uint32_t auto_tick =
+        atomic_load_explicit(&climate.cabin_auto_tick, memory_order_relaxed);
     const bool mode_fresh =
         mode_seen && (now - mode_tick) < CLIMATE_CABIN_STALE_TICKS;
     const bool sp_fresh =
         sp_seen && (now - sp_tick) < CLIMATE_CABIN_STALE_TICKS;
     const bool fan_fresh =
         fan_seen && (now - fan_tick) < CLIMATE_CABIN_STALE_TICKS;
+    const bool auto_fresh =
+        auto_seen && (now - auto_tick) < CLIMATE_CABIN_STALE_TICKS;
 
     if (sp_fresh) {
         const uint32_t packed =
@@ -1486,7 +1503,12 @@ bool climate_get_cabin_status(climate_cabin_status_t *out) {
         out->fan_level = atomic_load_explicit(&climate.cabin_fan_level,
                                               memory_order_relaxed);
     }
-    out->valid = mode_fresh || sp_fresh || fan_fresh;
+    if (auto_fresh) {
+        out->auto_valid = true;
+        out->auto_on = atomic_load_explicit(&climate.cabin_auto_on,
+                                            memory_order_relaxed);
+    }
+    out->valid = mode_fresh || sp_fresh || fan_fresh || auto_fresh;
     return out->valid;
 }
 

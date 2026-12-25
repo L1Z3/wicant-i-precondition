@@ -664,6 +664,10 @@
                     <td><div id="climate_setpoint_status">Waiting for CAN data&nbsp;</div></td>
                 </tr>
                 <tr>
+                    <td>Auto Mode:</td>
+                    <td><div id="climate_auto_status">Waiting for CAN data&nbsp;</div></td>
+                </tr>
+                <tr>
                     <td>Fan Speed:</td>
                     <td><div id="climate_fan_status">Waiting for CAN data&nbsp;</div></td>
                 </tr>
@@ -3085,6 +3089,13 @@ function loadAutoTable(jsonData) {
 					`Level ${obj.climate_fan_level}`;
 			} else {
 				document.getElementById("climate_fan_status").textContent =
+					"Waiting for CAN data";
+			}
+			if (obj.climate_auto_valid) {
+				document.getElementById("climate_auto_status").textContent =
+					obj.climate_auto_on ? "On" : "Off";
+			} else {
+				document.getElementById("climate_auto_status").textContent =
 					"Waiting for CAN data";
 			}
 			if (obj.front_defrost_valid || obj.rear_defrost_valid) {

@@ -1588,6 +1588,10 @@ char *config_server_get_status_json(bool remove_sensitive_info)
 		cJSON_AddNumberToObject(root, "climate_setpoint_c",
 				cabin_status.setpoint_tenths / 10.0);
 	}
+	cJSON_AddBoolToObject(root, "climate_auto_valid", cabin_status.auto_valid);
+	if (cabin_status.auto_valid) {
+		cJSON_AddBoolToObject(root, "climate_auto_on", cabin_status.auto_on);
+	}
 
 	// car identified from CAN this session; the web UI filters the buttons
 	// by it when the vehicle setting is "auto"
