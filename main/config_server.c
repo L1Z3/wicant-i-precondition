@@ -24,6 +24,7 @@
 #include <esp_log.h>
 #include <esp_system.h>
 #include <sys/param.h>
+#include <stdlib.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/event_groups.h"
@@ -34,6 +35,7 @@
 #include "esp_eth.h"
 #include "esp_tls_crypto.h"
 #include <esp_http_server.h>
+#include "lwip/sockets.h"
 #include "freertos/timers.h"
 #include "esp_err.h"
 #include "esp_timer.h"
@@ -44,6 +46,8 @@
 #include <time.h>
 
 #include "config_server.h"
+#include "remote_http.h"
+#include "remote_pin.h"
 #include "filesystem.h"
 #include "cJSON.h"
 #include "dev_status.h"
@@ -59,7 +63,7 @@
 #include "nvs_flash.h"
 #include "esp_netif.h"
 #include "esp_eth.h"
-#include "lwip/sockets.h"
+#include "esp_random.h"
 
 #include "esp_http_server.h"
 #include "comm_server.h"
@@ -75,6 +79,7 @@
 #include "wc_mdns.h"
 #include "hw_config.h"
 #include "ha_webhooks.h"
+#include "climate.h"
 #include "precondition.h"
 #include "track_popup.h"
 #include "esp_timer.h"
@@ -135,6 +140,8 @@ const char device_config_default[] = R"json({
 "can1_mode":"normal",
 "can1_en":"enable",
 "can_fwd_mode":"mitm",
+"can_role_bus0":"auto",
+"can_role_bus1":"auto",
 "port_type":"tcp",
 "port":"3333",
 "ap_pass":"@meatpi#",
@@ -407,11 +414,55 @@ int8_t config_server_get_can1_en(void)
 	return (strcmp(device_config.can1_en, "enable") == 0) ? 1 : 0;
 }
 
-// 1 = MITM mode (bridge/forward frames between the buses), 0 = parallel mode
-// (both buses tap the same wires; no forwarding)
+// 0 = MITM (bridge), 1 = parallel (inject modified duplicates on the bus the
+// frame arrived on), 2 = independent (no forwarding, no injection: two plain
+// RX/TX channels). Anything unrecognised falls back to MITM.
+int8_t config_server_get_fwd_mode(void)
+{
+	if (strcmp(device_config.can_fwd_mode, "parallel") == 0)
+	{
+		return FWD_MODE_PARALLEL;
+	}
+	if (strcmp(device_config.can_fwd_mode, "independent") == 0)
+	{
+		return FWD_MODE_INDEPENDENT;
+	}
+	return FWD_MODE_MITM;
+}
+
+// 1 = the two buses are bridged (MITM), 0 = they are not
 int8_t config_server_get_fwd_en(void)
 {
-	return (strcmp(device_config.can_fwd_mode, "parallel") == 0) ? 0 : 1;
+	return (config_server_get_fwd_mode() == FWD_MODE_MITM) ? 1 : 0;
+}
+
+// Which bus carries the I-CAN in Independent mode. Bus 0's stored role is the
+// source of truth; bus 1 always takes the opposite role, so a half-written or
+// duplicated pair still resolves to a usable mapping. "auto" follows the
+// independently detected role for this bus, falling back to the default wiring
+// until that role is known.
+uint8_t config_server_get_ican_bus(void)
+{
+	if (strcmp(device_config.can_role_bus0, "auto") == 0) {
+		uint8_t ican = 0;
+		if (climate_get_ican_bus(&ican)) {
+			return ican;
+		}
+		return 0;
+	}
+	return (strcmp(device_config.can_role_bus0, "mcan") == 0) ? 1 : 0;
+}
+
+uint8_t config_server_get_mcan_bus(void)
+{
+	if (strcmp(device_config.can_role_bus0, "auto") == 0) {
+		uint8_t mcan = 1;
+		if (climate_get_mcan_bus(&mcan)) {
+			return mcan;
+		}
+		return 1;
+	}
+	return (config_server_get_ican_bus() == 0) ? 1 : 0;
 }
 
 int8_t config_server_get_port_type(void)
@@ -441,6 +492,10 @@ int32_t config_server_get_port(void)
 static esp_err_t index_handler(httpd_req_t *req)
 {
     httpd_resp_set_type(req, "text/html");
+    // The page is embedded at build time; never let the browser keep an older
+    // client after a firmware update, because its requests may not match the
+    // current API (for example the remote-command PIN header).
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     
     const size_t homepage_size = homepage_end - homepage_start;
     
@@ -502,6 +557,7 @@ static void config_redact_secrets(cJSON *obj)
 		}
 	}
 }
+
 
 // Put the stored value back for any secret the body sent as "". Returns 0 and
 // sets *out to a newly allocated body when one had to be restored, 1 when the
@@ -886,6 +942,12 @@ static esp_err_t load_config_handler(httpd_req_t *req)
 // serialises, so a broken config cannot leave the device unredacted.
 static esp_err_t reveal_config_handler(httpd_req_t *req)
 {
+	esp_err_t pin_err = remote_http_require_pin(req, "Show passwords");
+	if (pin_err != ESP_OK)
+	{
+		return pin_err;
+	}
+
 	httpd_resp_set_type(req, "application/json");
 	httpd_resp_set_hdr(req, "Cache-Control", "no-store");
 
@@ -1142,6 +1204,24 @@ static esp_err_t store_car_data_handler(httpd_req_t *req)
     return ESP_OK;
 }
 
+static void add_seat_status_json(cJSON *root, const char *seat,
+                                 const egmp_seat_state_t *state) {
+    char key[40];
+
+    snprintf(key, sizeof(key), "%s_seat_valid", seat);
+    cJSON_AddBoolToObject(root, key, state->valid);
+    if (!state->valid) {
+        return;
+    }
+    snprintf(key, sizeof(key), "%s_seat_level", seat);
+    cJSON_AddStringToObject(root, key, egmp_seat_level_name(state->level));
+    snprintf(key, sizeof(key), "%s_seat_raw", seat);
+    cJSON_AddNumberToObject(root, key, state->raw);
+    snprintf(key, sizeof(key), "%s_seat_age_ms", seat);
+    int64_t age_us = esp_timer_get_time() - state->updated_at_us;
+    cJSON_AddNumberToObject(root, key, age_us >= 0 ? age_us / 1000 : 0);
+}
+
 static esp_err_t check_status_handler(httpd_req_t *req)
 {
 	char *resp_str = config_server_get_status_json(false);
@@ -1232,6 +1312,28 @@ char *config_server_get_status_json(bool remove_sensitive_info)
 	cJSON_AddStringToObject(root, "can1_mode", device_config.can1_mode);
 	cJSON_AddStringToObject(root, "can1_en", device_config.can1_en);
 	cJSON_AddStringToObject(root, "can_fwd_mode", device_config.can_fwd_mode);
+	cJSON_AddStringToObject(root, "can_role_bus0", device_config.can_role_bus0);
+	cJSON_AddStringToObject(root, "can_role_bus1", device_config.can_role_bus1);
+	{
+		uint8_t ican = 0;
+		uint8_t mcan = 1;
+		bool have_ican = climate_get_ican_bus(&ican);
+		bool have_mcan = climate_get_mcan_bus(&mcan);
+		const char *detected[CAN_BUS_COUNT] = {0};
+		if (have_ican && ican < CAN_BUS_COUNT) {
+			detected[ican] = "ican";
+		}
+		if (have_mcan && mcan < CAN_BUS_COUNT) {
+			detected[mcan] = "mcan";
+		}
+		for (uint8_t i = 0; i < CAN_BUS_COUNT; i++) {
+			if (detected[i] != NULL) {
+				char key[32];
+				snprintf(key, sizeof(key), "can_role_bus%u_detected", i);
+				cJSON_AddStringToObject(root, key, detected[i]);
+			}
+		}
+	}
 #endif
 	cJSON_AddStringToObject(root, "port_type", device_config.port_type);
 	cJSON_AddStringToObject(root, "port", device_config.port);
@@ -1349,11 +1451,146 @@ char *config_server_get_status_json(bool remove_sensitive_info)
         cJSON_AddBoolToObject(root, "battery_heater_valid", false);
 	}
 
+	egmp_door_status_t door;
+	if (egmp_get_door_status(&door)) {
+        int64_t age_us = esp_timer_get_time() - door.updated_at_us;
+
+        cJSON_AddBoolToObject(root, "door_status_valid", true);
+        cJSON_AddBoolToObject(root, "doors_unlocked", door.unlocked);
+        cJSON_AddBoolToObject(root, "driver_door_open", door.driver_open);
+        cJSON_AddBoolToObject(root, "passenger_door_open", door.passenger_open);
+        cJSON_AddBoolToObject(root, "rear_left_door_open", door.rear_left_open);
+        cJSON_AddBoolToObject(root, "rear_right_door_open", door.rear_right_open);
+        cJSON_AddBoolToObject(root, "hood_open", door.hood_open);
+        cJSON_AddNumberToObject(root, "door_status_age_ms",
+                                age_us >= 0 ? age_us / 1000 : 0);
+	} else {
+        cJSON_AddBoolToObject(root, "door_status_valid", false);
+	}
+
+	egmp_defrost_status_t front_defrost;
+	if (egmp_get_front_defrost(&front_defrost)) {
+        int64_t age_us = esp_timer_get_time() - front_defrost.updated_at_us;
+
+        cJSON_AddBoolToObject(root, "front_defrost_valid", true);
+        cJSON_AddBoolToObject(root, "front_defrost_on", front_defrost.on);
+        cJSON_AddNumberToObject(root, "front_defrost_age_ms",
+                                age_us >= 0 ? age_us / 1000 : 0);
+	} else {
+        cJSON_AddBoolToObject(root, "front_defrost_valid", false);
+	}
+
+	egmp_defrost_status_t rear_defrost;
+	if (egmp_get_rear_defrost(&rear_defrost)) {
+        int64_t age_us = esp_timer_get_time() - rear_defrost.updated_at_us;
+
+        cJSON_AddBoolToObject(root, "rear_defrost_valid", true);
+        cJSON_AddBoolToObject(root, "rear_defrost_on", rear_defrost.on);
+        cJSON_AddNumberToObject(root, "rear_defrost_age_ms",
+                                age_us >= 0 ? age_us / 1000 : 0);
+	} else {
+        cJSON_AddBoolToObject(root, "rear_defrost_valid", false);
+	}
+
+	egmp_cabin_temperature_t cabin_temp;
+	if (egmp_get_cabin_temperature(&cabin_temp)) {
+        int64_t age_us = esp_timer_get_time() - cabin_temp.updated_at_us;
+
+        cJSON_AddBoolToObject(root, "cabin_temp_valid", true);
+        cJSON_AddNumberToObject(root, "cabin_temp_c", cabin_temp.deci_c / 10.0);
+        cJSON_AddNumberToObject(root, "cabin_temp_age_ms",
+                                age_us >= 0 ? age_us / 1000 : 0);
+	} else {
+        cJSON_AddBoolToObject(root, "cabin_temp_valid", false);
+	}
+
+	egmp_seat_status_t seats;
+	bool seats_valid = egmp_get_seat_status(&seats);
+	cJSON_AddBoolToObject(root, "seat_status_valid", seats_valid);
+	if (seats_valid) {
+        add_seat_status_json(root, "driver", &seats.driver);
+        add_seat_status_json(root, "passenger", &seats.passenger);
+        add_seat_status_json(root, "rear_left", &seats.rear_left);
+        add_seat_status_json(root, "rear_right", &seats.rear_right);
+	}
+
+	egmp_steering_wheel_heat_t steering_wheel;
+	if (egmp_get_steering_wheel_heat(&steering_wheel)) {
+        int64_t age_us = esp_timer_get_time() - steering_wheel.updated_at_us;
+
+        cJSON_AddBoolToObject(root, "steering_wheel_heat_valid", true);
+        cJSON_AddBoolToObject(root, "steering_wheel_heat_on", steering_wheel.on);
+        cJSON_AddNumberToObject(root, "steering_wheel_heat_age_ms",
+                                age_us >= 0 ? age_us / 1000 : 0);
+	} else {
+        cJSON_AddBoolToObject(root, "steering_wheel_heat_valid", false);
+	}
+
+	egmp_trunk_status_t trunk_status;
+	if (egmp_get_trunk_status(&trunk_status)) {
+        int64_t age_us = esp_timer_get_time() - trunk_status.updated_at_us;
+
+        cJSON_AddBoolToObject(root, "trunk_valid", true);
+        cJSON_AddBoolToObject(root, "trunk_open", trunk_status.open);
+        cJSON_AddNumberToObject(root, "trunk_age_ms",
+                                age_us >= 0 ? age_us / 1000 : 0);
+	} else {
+        cJSON_AddBoolToObject(root, "trunk_valid", false);
+	}
+
+	egmp_charge_port_status_t charge_port;
+	if (egmp_get_charge_port_status(&charge_port)) {
+        int64_t age_us = esp_timer_get_time() - charge_port.updated_at_us;
+
+        cJSON_AddBoolToObject(root, "charge_port_valid", true);
+        cJSON_AddBoolToObject(root, "charge_port_open", charge_port.open);
+        cJSON_AddBoolToObject(root, "charge_port_closed", charge_port.closed);
+        // The DBC's Port_Open VAL_ is Cable_Connected. No separate plugged
+        // signal was found on this car, so expose the same bit under both
+        // names for the status page and external readers.
+        cJSON_AddBoolToObject(root, "plugged_in", charge_port.open);
+        cJSON_AddNumberToObject(root, "charge_port_age_ms",
+                                age_us >= 0 ? age_us / 1000 : 0);
+	} else {
+        cJSON_AddBoolToObject(root, "charge_port_valid", false);
+	}
+
 	precondition_state_t pstate;
 	if (precondition_get_state(&pstate)) {
         cJSON_AddBoolToObject(root, "precondition_requested", pstate.requested);
         cJSON_AddBoolToObject(root, "precondition_active", pstate.active);
         cJSON_AddBoolToObject(root, "precondition_starting", pstate.starting);
+	}
+
+	// the UI disables the remote-command buttons while a replay is queued or
+	// running, and shows the short status line next to the preconditioning rows
+	cJSON_AddBoolToObject(root, "remote_climate_active", climate_is_active());
+	cJSON_AddBoolToObject(root, "remote_charge_active", climate_charge_active());
+	// start and stop replay the car's I-CAN heartbeat; the page only enables
+	// them when the bus mode is independent and one has been heard
+	cJSON_AddBoolToObject(root, "climate_ican_heartbeat", climate_ican_heartbeat_seen());
+	char climate_status[192] = {0};
+	if (climate_get_status(climate_status, sizeof(climate_status))) {
+		cJSON_AddStringToObject(root, "remote_climate_status", climate_status);
+	}
+	climate_cabin_status_t cabin_status;
+	const bool cabin_valid = climate_get_cabin_status(&cabin_status);
+	cJSON_AddBoolToObject(root, "climate_state_valid", cabin_valid);
+	cJSON_AddBoolToObject(root, "climate_on", cabin_status.on);
+	cJSON_AddBoolToObject(root, "climate_fan_valid", cabin_status.fan_valid);
+	if (cabin_status.fan_valid) {
+		cJSON_AddNumberToObject(root, "climate_fan_level",
+				cabin_status.fan_level);
+	}
+	cJSON_AddBoolToObject(root, "climate_setpoint_valid",
+			cabin_status.setpoint_valid);
+	if (cabin_status.setpoint_valid) {
+		cJSON_AddNumberToObject(root, "climate_setpoint_c",
+				cabin_status.setpoint_tenths / 10.0);
+	}
+	cJSON_AddBoolToObject(root, "climate_auto_valid", cabin_status.auto_valid);
+	if (cabin_status.auto_valid) {
+		cJSON_AddBoolToObject(root, "climate_auto_on", cabin_status.auto_on);
 	}
 
 	// car identified from CAN this session; the web UI filters the buttons
@@ -1403,6 +1640,7 @@ char *config_server_get_status_json(bool remove_sensitive_info)
 	// shown by the web UI in place of the car-on sense voltage on boards
 	// without the sense pin.
 	cJSON_AddStringToObject(root, "can_ready_state", car_power_state_name(egmp_car_power_state()));
+	cJSON_AddNumberToObject(root, "car_power_state", egmp_car_power_state());
 
 	egmp_car_power_t car_power;
 
@@ -1410,10 +1648,9 @@ char *config_server_get_status_json(bool remove_sensitive_info)
         cJSON_AddBoolToObject(root, "car_power_valid", true);
         // A charging session is active: 0x038 byte 0 = 0x06 plus a live AC
         // (0x3B7) or DC (0x30E) charge-power sample. Byte 1 meaning is not
-        // totally clear and not used. `plugged_in` is the old name, kept for a
-        // release so external pages/scripts reading it do not break.
+        // totally clear and not used. Plugged-in status now comes from 0x3AA
+        // byte 4 bit 1, so it is reported separately below.
         cJSON_AddBoolToObject(root, "charging_session", car_power.charging_session);
-        cJSON_AddBoolToObject(root, "plugged_in", car_power.charging_session);
         cJSON_AddNumberToObject(
             root,
             "car_power_age_ms",
@@ -1456,6 +1693,8 @@ char *config_server_get_status_json(bool remove_sensitive_info)
 		time(&now);
 		cJSON_AddNumberToObject(root, "timestamp", (double)now);
 	}
+
+	cJSON_AddBoolToObject(root, "pin_configured", !remote_pin_is_default());
 
 	// Blanked even when the caller passed remove_sensitive_info=false: that
 	// flag still hides the SSIDs and URLs, but passwords never leave the
@@ -2198,6 +2437,18 @@ static const httpd_uri_t precondition_toggle = {
     .handler   = precondition_toggle_handler,
     .user_ctx  = NULL
 };
+static const httpd_uri_t precondition_climate_start = {
+    .uri       = "/precondition_climate_start",
+    .method    = HTTP_POST,
+    .handler   = remote_http_command_handler,
+    .user_ctx  = NULL
+};
+static const httpd_uri_t remote_pin = {
+    .uri       = "/remote_pin",
+    .method    = HTTP_POST,
+    .handler   = remote_http_pin_handler,
+    .user_ctx  = NULL
+};
 static const httpd_uri_t track_popup = {
     .uri       = "/track_popup",
     .method    = HTTP_POST,
@@ -2772,7 +3023,10 @@ static void config_server_load_cfg(char *cfg)
 
 	//*****
 	key = cJSON_GetObjectItem(root,"can_fwd_mode");
-	if(key == 0 || !cJSON_IsString(key) || strcmp(key->valuestring, "parallel") != 0)
+	if(key == 0 || !cJSON_IsString(key) ||
+	   (strcmp(key->valuestring, "mitm") != 0 &&
+	    strcmp(key->valuestring, "parallel") != 0 &&
+	    strcmp(key->valuestring, "independent") != 0))
 	{
 		strcpy(device_config.can_fwd_mode, "mitm");
 	}
@@ -2781,6 +3035,57 @@ static void config_server_load_cfg(char *cfg)
 		strlcpy(device_config.can_fwd_mode, key->valuestring, sizeof(device_config.can_fwd_mode));
 	}
 	ESP_LOGI(TAG, "device_config.can_fwd_mode: %s", device_config.can_fwd_mode);
+	//*****
+
+	//*****
+	// Per-port bus role for Independent mode. Optional (older config files do
+	// not have it); "auto" follows the observed traffic, otherwise the pair is
+	// kept consistent so a missing or malformed entry cannot leave both ports
+	// claiming the same bus.
+	int roles_auto = 0;
+	key = cJSON_GetObjectItem(root,"can_role_bus0");
+	if(key == 0 || !cJSON_IsString(key) ||
+	   (strcmp(key->valuestring, "ican") != 0 &&
+	    strcmp(key->valuestring, "mcan") != 0 &&
+	    strcmp(key->valuestring, "auto") != 0))
+	{
+		strcpy(device_config.can_role_bus0, "auto");
+		roles_auto = 1;
+	}
+	else if (strcmp(key->valuestring, "auto") == 0)
+	{
+		strcpy(device_config.can_role_bus0, "auto");
+		roles_auto = 1;
+	}
+	else
+	{
+		strlcpy(device_config.can_role_bus0, key->valuestring, sizeof(device_config.can_role_bus0));
+	}
+	key = cJSON_GetObjectItem(root,"can_role_bus1");
+	if (key != 0 && cJSON_IsString(key) &&
+	    strcmp(key->valuestring, "auto") == 0)
+	{
+		strcpy(device_config.can_role_bus0, "auto");
+		roles_auto = 1;
+	}
+	if (roles_auto)
+	{
+		strcpy(device_config.can_role_bus1, "auto");
+	}
+	else if(key == 0 || !cJSON_IsString(key) ||
+	   (strcmp(key->valuestring, "ican") != 0 &&
+	    strcmp(key->valuestring, "mcan") != 0) ||
+	   strcmp(key->valuestring, device_config.can_role_bus0) == 0)
+	{
+		strcpy(device_config.can_role_bus1,
+		       (strcmp(device_config.can_role_bus0, "ican") == 0) ? "mcan" : "ican");
+	}
+	else
+	{
+		strlcpy(device_config.can_role_bus1, key->valuestring, sizeof(device_config.can_role_bus1));
+	}
+	ESP_LOGI(TAG, "device_config.can_role_bus0: %s, can_role_bus1: %s",
+	         device_config.can_role_bus0, device_config.can_role_bus1);
 	//*****
 
 	//*****
@@ -3037,6 +3342,8 @@ static httpd_handle_t config_server_init(void)
         httpd_register_uri_handler(server, &file_upload);
 		httpd_register_uri_handler(server, &system_reboot);
 		httpd_register_uri_handler(server, &precondition_toggle);
+		httpd_register_uri_handler(server, &precondition_climate_start);
+		httpd_register_uri_handler(server, &remote_pin);
 		httpd_register_uri_handler(server, &track_popup);
 		httpd_register_uri_handler(server, &store_canflt_uri);
 		httpd_register_uri_handler(server, &load_canflt_uri);
@@ -3079,6 +3386,8 @@ void config_server_restart(void)
         httpd_register_uri_handler(server, &file_upload);
 		httpd_register_uri_handler(server, &system_reboot);
 		httpd_register_uri_handler(server, &precondition_toggle);
+		httpd_register_uri_handler(server, &precondition_climate_start);
+		httpd_register_uri_handler(server, &remote_pin);
 		httpd_register_uri_handler(server, &track_popup);
 		httpd_register_uri_handler(server, &store_canflt_uri);
 		httpd_register_uri_handler(server, &load_canflt_uri);
@@ -3154,6 +3463,7 @@ void config_server_start(QueueHandle_t *xTXp_Queue, QueueHandle_t *xRXp_Queue, u
     	xTX_Queue = xTXp_Queue;
     	xRX_Queue = xRXp_Queue;
         ESP_LOGI(TAG, "Starting webserver");
+        remote_pin_init();
         server = config_server_init();
 
         xTaskCreate(websocket_task, "ws_task", 4096, (void*)AF_INET, 5, &xwebsocket_handle);

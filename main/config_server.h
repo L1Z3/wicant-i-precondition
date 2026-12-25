@@ -102,7 +102,12 @@ typedef struct _device_config
 	char can1_datarate[65];
 	char can1_mode[65];
 	char can1_en[10];
-	char can_fwd_mode[10];
+	char can_fwd_mode[16];
+	// What each physical CAN port carries in Independent mode: "ican" or
+	// "mcan". The two are always kept different (see
+	// config_server_get_ican_bus()).
+	char can_role_bus0[8];
+	char can_role_bus1[8];
 	char port_type[65];
 	char port[65];
 	char ap_pass[65];
@@ -158,7 +163,26 @@ int8_t config_server_get_can_mode(void);
 int8_t config_server_get_can1_rate(void);
 int8_t config_server_get_can1_mode(void);
 int8_t config_server_get_can1_en(void);
+// How the two CAN buses relate to each other.
+//   MITM        - bridge: every frame is forwarded to the other bus (the kit
+//                 sits in series with one bus and hides its own second port).
+//   PARALLEL    - no bridging; a modified duplicate is injected on the bus the
+//                 frame arrived on (that is what the precondition rewrite needs).
+//   INDEPENDENT - no bridging and no injection: two fully independent RX/TX
+//                 channels, e.g. M-CAN on one port and I-CAN on the other.
+typedef enum {
+	FWD_MODE_MITM = 0,
+	FWD_MODE_PARALLEL = 1,
+	FWD_MODE_INDEPENDENT = 2,
+} fwd_mode_t;
+
+int8_t config_server_get_fwd_mode(void);
 int8_t config_server_get_fwd_en(void);
+// WHICH bus carries the I-CAN and the M-CAN (0 or 1), from the per-port role
+// set in Independent mode. Bus 0's role decides; the other bus takes the
+// opposite role, so the two never collide.
+uint8_t config_server_get_ican_bus(void);
+uint8_t config_server_get_mcan_bus(void);
 int8_t config_server_get_port_type(void);
 int32_t config_server_get_port(void);
 //void config_server_wifi_connected(bool flag);

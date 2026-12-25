@@ -79,6 +79,104 @@ typedef struct {
 
 bool egmp_get_battery_heater_power(egmp_battery_heater_t *out);
 
+// Body status from 0x411: doors_unlocked is byte 2 bit 6. The four door-open
+// signals are byte 3 bit 0 (driver), byte 4 bit 2 (passenger), byte 6 bit 4
+// (rear left) and byte 7 bit 0 (rear right). The hood is byte 5 bit 4, per
+// the EV6 bit-level DBC's Body_Status definition.
+typedef struct {
+    bool unlocked;
+    bool driver_open;
+    bool passenger_open;
+    bool rear_left_open;
+    bool rear_right_open;
+    bool hood_open;
+    int64_t updated_at_us;
+} egmp_door_status_t;
+
+bool egmp_get_door_status(egmp_door_status_t *out);
+
+// Front defrost is DATC_FrDfgSta in 0x383 (DATC_06_200ms). Rear defrost is
+// DATC_RrDfgOpSta in 0x147 (the split DATC_01_20ms frame). Both are operating
+// states, not the head-unit button words.
+typedef struct {
+    bool on;
+    int64_t updated_at_us;
+} egmp_defrost_status_t;
+
+bool egmp_get_front_defrost(egmp_defrost_status_t *out);
+bool egmp_get_rear_defrost(egmp_defrost_status_t *out);
+
+// Cabin temperature from the official DATC4 definition (0x5F8 byte 7): raw is
+// 0.5 C per count with a -40 C offset. This frame is not present in the Ioniq
+// 5 captures, so the getter stays false until a car actually sends it.
+typedef struct {
+    int16_t deci_c;
+    int64_t updated_at_us;
+} egmp_cabin_temperature_t;
+
+bool egmp_get_cabin_temperature(egmp_cabin_temperature_t *out);
+
+// Seat heating/ventilation from 0x496 (driver), 0x475 (passenger), 0x438
+// (rear left) and 0x453 (rear right), byte 0. The front frame values differ
+// between model years: 0x12/0x32/0x3A/0x42 (off/low/medium/high) were
+// observed on this Ioniq 5; the older 0x16/0x36/0x3E/0x46 mapping is in the
+// DBC. No rear 0x438/0x453 frame appears in the Ioniq 5 captures, but the
+// DBC defines 0x11/0x31/0x41 for off/low/high.
+typedef enum {
+    EGMP_SEAT_LEVEL_UNKNOWN = 0,
+    EGMP_SEAT_LEVEL_OFF,
+    EGMP_SEAT_LEVEL_LOW_HEAT,
+    EGMP_SEAT_LEVEL_MEDIUM_HEAT,
+    EGMP_SEAT_LEVEL_HIGH_HEAT,
+    EGMP_SEAT_LEVEL_LOW_VENT,
+    EGMP_SEAT_LEVEL_MEDIUM_VENT,
+    EGMP_SEAT_LEVEL_HIGH_VENT,
+} egmp_seat_level_t;
+
+typedef struct {
+    bool valid;
+    egmp_seat_level_t level;
+    uint8_t raw;
+    int64_t updated_at_us;
+} egmp_seat_state_t;
+
+typedef struct {
+    egmp_seat_state_t driver;
+    egmp_seat_state_t passenger;
+    egmp_seat_state_t rear_left;
+    egmp_seat_state_t rear_right;
+} egmp_seat_status_t;
+
+bool egmp_get_seat_status(egmp_seat_status_t *out);
+const char *egmp_seat_level_name(egmp_seat_level_t level);
+
+// Steering-wheel heat from 0x418 byte 3 bit 0.
+typedef struct {
+    bool on;
+    int64_t updated_at_us;
+} egmp_steering_wheel_heat_t;
+
+bool egmp_get_steering_wheel_heat(egmp_steering_wheel_heat_t *out);
+
+// Trunk open from 0x414 byte 3 bit 0.
+typedef struct {
+    bool open;
+    int64_t updated_at_us;
+} egmp_trunk_status_t;
+
+bool egmp_get_trunk_status(egmp_trunk_status_t *out);
+
+// Charge-port/cable status from 0x3AA byte 4. The DBC calls bit 1 Port_Open
+// with VAL_ Cable_Connected and bit 2 Port_Closed with VAL_ No_Cable. No
+// separate door-only signal was found, so `open` is also the plugged-in bit.
+typedef struct {
+    bool open;
+    bool closed;
+    int64_t updated_at_us;
+} egmp_charge_port_status_t;
+
+bool egmp_get_charge_port_status(egmp_charge_port_status_t *out);
+
 // E-GMP model identified from the precondition status frame. The web UI's
 // button filter uses it when the vehicle setting is "auto"; an Ioniq 6 also gets
 // a longer start timeout and its own popup fallback media type.

@@ -16,6 +16,7 @@ typedef void *TaskHandle_t;
 typedef void (*TaskFunction_t)(void *);
 
 void vTaskDelay(TickType_t ticks);
+UBaseType_t uxTaskGetStackHighWaterMark(TaskHandle_t task);
 
 static inline BaseType_t xTaskCreate(TaskFunction_t task, const char *name,
                                     uint32_t stack_size, void *arg,
