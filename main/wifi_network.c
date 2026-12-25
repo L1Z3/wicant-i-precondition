@@ -35,6 +35,7 @@
  #include "ble.h"
  #include "dev_status.h"
  #include "wifi_network.h"
+ #include "brute_force.h"
  
  #define WIFI_CONNECTED_BIT 			BIT0
  #define WIFI_FAIL_BIT     			BIT1
@@ -51,6 +52,22 @@
  static EventGroupHandle_t s_wifi_event_group = NULL;
  static const TickType_t connect_delay[] = {1000, 1000, 1000, 1000, 1000,1000};
  static int8_t ap_auto_disable = 0;
+ static bool s_ap_lockout = false;
+ static wifi_mode_t s_lockout_saved_mode = WIFI_MODE_NULL;
+
+ static bool wifi_reason_is_auth_failure(uint16_t reason)
+ {
+     switch (reason) {
+     case WIFI_REASON_AUTH_EXPIRE:
+     case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT:
+     case WIFI_REASON_INVALID_PMKID:
+     case WIFI_REASON_MIC_FAILURE:
+     case WIFI_REASON_AUTH_FAIL:
+         return true;
+     default:
+         return false;
+     }
+ }
  
  static void wifi_network_event_handler(void* arg, esp_event_base_t event_base,
                                  int32_t event_id, void* event_data)
@@ -83,7 +100,7 @@
          esp_err_t err = esp_wifi_get_mode(&current_mode);
  
         if (err == ESP_OK && current_mode == WIFI_MODE_STA && !sta_successfuly_connected 
-                    && ap_auto_disable && wifi_init)
+                    && ap_auto_disable && wifi_init && !s_ap_lockout)
         {
              ESP_LOGI(WIFI_TAG, "Switching to APSTA mode");
              esp_wifi_stop();
@@ -99,7 +116,8 @@
          wifi_mode_t current_mode;
          esp_err_t err = esp_wifi_get_mode(&current_mode);
  
-         if (err == ESP_OK && current_mode == WIFI_MODE_APSTA && ap_auto_disable && wifi_init)
+        if (err == ESP_OK && current_mode == WIFI_MODE_APSTA && ap_auto_disable && wifi_init
+                    && !s_ap_lockout)
          {
              ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
              ESP_LOGI(WIFI_TAG, "Got IP: " IPSTR, IP2STR(&event->ip_info.ip));
@@ -136,35 +154,113 @@
          dev_status_set_wifi_connected();
      }
  
-     if (event_id == WIFI_EVENT_AP_STACONNECTED)
-     {
-         ESP_LOGI(WIFI_TAG, "WIFI_EVENT_AP_STACONNECTED");
-         wifi_event_ap_staconnected_t* event = (wifi_event_ap_staconnected_t*) event_data;
-         ESP_LOGI(WIFI_TAG, "station "MACSTR" join, AID=%d",
-                  MAC2STR(event->mac), event->aid);
-         if(config_server_get_ble_config())
-         {
-             ble_disable();
+    if (event_id == WIFI_EVENT_AP_STACONNECTED)
+    {
+        ESP_LOGI(WIFI_TAG, "WIFI_EVENT_AP_STACONNECTED");
+        wifi_event_ap_staconnected_t* event = (wifi_event_ap_staconnected_t*) event_data;
+        ESP_LOGI(WIFI_TAG, "station "MACSTR" join, AID=%d",
+                 MAC2STR(event->mac), event->aid);
+        brute_force_record_success();
+        if(config_server_get_ble_config())
+        {
+            ble_disable();
              ESP_LOGW(WIFI_TAG, "disable ble");
          }
      }
      else if (event_id == WIFI_EVENT_AP_STADISCONNECTED)
      {
          ESP_LOGI(WIFI_TAG, "WIFI_EVENT_AP_STADISCONNECTED");
-         wifi_event_ap_stadisconnected_t* event = (wifi_event_ap_stadisconnected_t*) event_data;
-         ESP_LOGI(WIFI_TAG, "station "MACSTR" leave, AID=%d",
-                  MAC2STR(event->mac), event->aid);
-         if(config_server_get_ble_config())
-         {
-             ble_enable();
-             ESP_LOGW(WIFI_TAG, "enable ble");
+        wifi_event_ap_stadisconnected_t* event = (wifi_event_ap_stadisconnected_t*) event_data;
+        ESP_LOGI(WIFI_TAG, "station "MACSTR" leave, AID=%d",
+                 MAC2STR(event->mac), event->aid);
+        if (wifi_reason_is_auth_failure(event->reason))
+        {
+            brute_force_record_failure(BRUTE_FORCE_SOURCE_WIFI_AP);
+        }
+        if(config_server_get_ble_config() && !s_ap_lockout
+                && !brute_force_is_locked_out())
+        {
+            ble_enable();
+            ESP_LOGW(WIFI_TAG, "enable ble");
          }
      }
-     else if(event_id == WIFI_EVENT_AP_START)
-     {
-         ESP_LOGI(WIFI_TAG, "WIFI_EVENT_AP_START");
-     }
+    else if(event_id == WIFI_EVENT_AP_START)
+    {
+        ESP_LOGI(WIFI_TAG, "WIFI_EVENT_AP_START");
+    }
  }
+
+/* Drop the SoftAP during a lockout while keeping the station interface (if
+ * any) connected, and restore the previous mode when the lockout expires. */
+void wifi_network_set_locked_out(bool locked)
+{
+    if (locked) {
+        if (s_ap_lockout) {
+            return;
+        }
+        s_ap_lockout = true;
+        s_lockout_saved_mode = WIFI_MODE_NULL;
+
+        if (!wifi_network_is_initialized()) {
+            ESP_LOGW(WIFI_TAG, "brute-force lockout: Wi-Fi is not active");
+            return;
+        }
+
+        wifi_mode_t mode = WIFI_MODE_NULL;
+        if (esp_wifi_get_mode(&mode) != ESP_OK) {
+            ESP_LOGE(WIFI_TAG, "brute-force lockout: failed to read Wi-Fi mode");
+            return;
+        }
+        s_lockout_saved_mode = mode;
+
+        if (mode == WIFI_MODE_STA) {
+            /* AP is already off (station-only mode); leave STA up. */
+            return;
+        }
+
+        ESP_LOGW(WIFI_TAG, "brute-force lockout: dropping AP");
+        esp_wifi_stop();
+        if (mode == WIFI_MODE_APSTA) {
+            if (esp_wifi_set_mode(WIFI_MODE_STA) == ESP_OK) {
+                esp_wifi_start();
+                esp_wifi_connect();
+            } else {
+                ESP_LOGE(WIFI_TAG, "brute-force lockout: failed to switch to STA mode");
+            }
+        } else {
+            esp_wifi_set_mode(WIFI_MODE_NULL);
+        }
+    } else {
+        if (!s_ap_lockout) {
+            return;
+        }
+        s_ap_lockout = false;
+        wifi_mode_t restore_mode = s_lockout_saved_mode;
+        s_lockout_saved_mode = WIFI_MODE_NULL;
+
+        if (restore_mode == WIFI_MODE_NULL) {
+            /* Wi-Fi was already off when the lockout began (e.g. BLE owned
+             * the radio); leave it off. */
+            return;
+        }
+        if (!wifi_network_is_initialized()) {
+            /* Another teardown (sleep) took Wi-Fi down while locked out. */
+            return;
+        }
+        if (restore_mode == WIFI_MODE_STA) {
+            /* AP was already disabled before the lockout; keep STA-only. */
+            return;
+        }
+
+        ESP_LOGW(WIFI_TAG, "brute-force lockout expired: restoring AP");
+        esp_wifi_stop();
+        esp_wifi_set_mode(restore_mode);
+        esp_wifi_start();
+        if (restore_mode == WIFI_MODE_APSTA) {
+            esp_wifi_connect();
+        }
+    }
+}
  
  void wifi_network_deinit(void)
  {
@@ -424,4 +520,3 @@
      ESP_LOGI(WIFI_TAG, "wifi_init finished.");
  
  }
- 
