@@ -41,7 +41,7 @@ int main(void) {
     expect_error("t=22&o=0", REMOTE_COMMAND_MISSING_COMMAND);
     expect_error("t=22", REMOTE_COMMAND_MISSING_COMMAND);
     expect_error("c=", REMOTE_COMMAND_BAD_COMMAND);
-    expect_error("c=4", REMOTE_COMMAND_BAD_COMMAND);
+    expect_error("c=6", REMOTE_COMMAND_BAD_COMMAND);
     expect_error("c=start", REMOTE_COMMAND_BAD_COMMAND);
     expect_error("c=-1", REMOTE_COMMAND_BAD_COMMAND);
     expect_error("c=0&o=8", REMOTE_COMMAND_BAD_OPTIONS);
@@ -62,6 +62,8 @@ int main(void) {
     expect_ok("c=1&t=22.5&o=5", 1, 225, 5);
     expect_ok("c=2&t=21,5", 2, 215, 0);
     expect_ok("c=3&o=7", 3, 220, 7);
+    expect_ok("c=4", 4, 220, 0);
+    expect_ok("c=5&t=22.5&o=5", 5, 225, 5);
     expect_ok("c=1&t=13", 1, 140, 0);
     expect_ok("c=1&t=33", 1, 320, 0);
     expect_ok("x=1&c=0&t=24&o=1", 0, 240, 1);

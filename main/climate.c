@@ -175,6 +175,25 @@ static can_bus_t climate_tmu_bus(void)
     (CLIMATE_LOCK_SESSION_TICK + CLIMATE_LOCK_SESSION_TICKS)
 #define CLIMATE_LOCK_END_TICK (CLIMATE_LOCK_CLOSE_TICK + CLIMATE_BURST_TICKS)
 
+// Remote charging. The Bluelink start stream opens the session with 0x4F1 00 D0,
+// then repeats the base 0x39B telegrams and, from 1.1 s, the class-3 0x39B F1
+// stream at 5 Hz with 0x4F1 00 D0 at 1 Hz. The session follows the stream, so a
+// start never ends by itself: it stays active until charge stop is requested.
+// Stop replays the class-0x43 stream and the class-3 tail, then closes the
+// session with 0x4F1 00 C0. All ticks are 40 ms from the command start.
+#define CLIMATE_CHARGE_OPEN_TICKS 3U
+#define CLIMATE_CHARGE_BASE_TICK 3U
+#define CLIMATE_CHARGE_BASE_FRAMES 5U
+#define CLIMATE_CHARGE_COMMAND_TICK 28U
+#define CLIMATE_CHARGE_START_STATE_TICK 29U
+#define CLIMATE_CHARGE_STOP_STATE_TICK 27U
+#define CLIMATE_CHARGE_STOP_CLASS_END_TICK 78U
+#define CLIMATE_CHARGE_STOP_TAIL_TICK 80U
+#define CLIMATE_CHARGE_STOP_TAIL_FRAMES 5U
+#define CLIMATE_CHARGE_STOP_CLOSE_TICK 105U
+#define CLIMATE_CHARGE_STOP_END_TICK \
+    (CLIMATE_CHARGE_STOP_CLOSE_TICK + CLIMATE_BURST_TICKS)
+
 // A command whose result the car contradicted is re-sent once. The first
 // attempt after a long idle is sometimes ignored; a second telegram a few
 // seconds later works (seen twice on kit-started sessions, 2026-11-06).
@@ -249,10 +268,14 @@ static const climate_command_t climate_commands[] = {
                             (uint8_t)(CLIMATE_WAKE_LEAD_TICKS + CLIMATE_BURST_TICKS),
                             {0x00U, 0x00U, 0xF3U, 0x43U, 0x00U, 0x00U, 0xC0U, 0x00U},
                             {0x00U, 0x00U, 0xF3U, 0xC3U, 0x00U, 0x00U, 0xD0U, 0x00U}},
+    [CLIMATE_CMD_CHARGE_START] = {"charge start", 0x00U, 0U, {0}, {0}},
+    [CLIMATE_CMD_CHARGE_STOP] = {"charge stop", 0x00U, 0U, {0}, {0}},
 };
 
 _Static_assert(CLIMATE_CMD_START == 0 && CLIMATE_CMD_STOP == 1
-                   && CLIMATE_CMD_LOCK == 2 && CLIMATE_CMD_UNLOCK == 3,
+                   && CLIMATE_CMD_LOCK == 2 && CLIMATE_CMD_UNLOCK == 3
+                   && CLIMATE_CMD_CHARGE_START == 4
+                   && CLIMATE_CMD_CHARGE_STOP == 5,
                "climate command IDs must match the table indexes");
 _Static_assert(sizeof(climate_commands) / sizeof(climate_commands[0])
                    == CLIMATE_CMD_COUNT,
@@ -350,6 +373,22 @@ static const uint8_t state_data[8] = {0x00U, 0x00U, 0x00U, 0x00U,
 // 0xFE ("a command is pending") and drops it back to 0x00 at the apply.
 static const uint8_t state_pending_data[8] = {0x00U, 0x00U, 0xFEU, 0x00U,
                                               0x08U, 0x00U, 0x00U, 0x00U};
+
+// 0x39B counters captured from the Bluelink charge start and stop streams.
+static const uint8_t charge_base_counters[5] = {
+    0x00U, 0x04U, 0x08U, 0x0CU, 0x10U,
+};
+static const uint8_t charge_start_counters[15] = {
+    0x54U, 0x58U, 0x5CU, 0x60U, 0x64U, 0x68U, 0x6CU, 0x70U,
+    0x74U, 0x78U, 0x7CU, 0x40U, 0x44U, 0x48U, 0x4CU,
+};
+static const uint8_t charge_stop_counters[10] = {
+    0x14U, 0x18U, 0x1CU, 0x20U, 0x24U,
+    0x28U, 0x2CU, 0x30U, 0x34U, 0x38U,
+};
+static const uint8_t charge_tail_counters[5] = {
+    0x3CU, 0x00U, 0x04U, 0x08U, 0x0CU,
+};
 
 // ********************* senders *********************
 
@@ -498,6 +537,104 @@ static void send_tmu(uint8_t state, uint8_t setpoint, uint8_t command_class,
                        command_class, phase, 0x00U};
     climate.session_counter = (uint8_t)((climate.session_counter + 4U) & 0x3FU);
     send_frame_on(climate_tmu_bus(), CLIMATE_TMU_FRAME_ID, data);
+}
+
+// The charge telegrams step through their own captured counter tables rather
+// than the shared session counter used by the climate telegrams.
+static void send_charge_tmu(uint8_t counter, uint8_t byte4,
+                            uint8_t command_class, uint8_t phase) {
+    uint8_t data[8] = {0x00U, 0x00U, 0x00U, counter, byte4, command_class,
+                       phase, 0x00U};
+    send_frame_on(climate_tmu_bus(), CLIMATE_TMU_FRAME_ID, data);
+}
+
+static void send_charge_base(uint32_t tick) {
+    if (tick < CLIMATE_CHARGE_BASE_TICK
+            || tick >= CLIMATE_CHARGE_COMMAND_TICK
+            || (tick - CLIMATE_CHARGE_BASE_TICK)
+                   % CLIMATE_SESSION_PERIOD_TICKS != 0U) {
+        return;
+    }
+    const uint32_t index =
+        (tick - CLIMATE_CHARGE_BASE_TICK) / CLIMATE_SESSION_PERIOD_TICKS;
+    if (index < CLIMATE_CHARGE_BASE_FRAMES) {
+        send_charge_tmu(charge_base_counters[index], 0x00U, 0x03U, 0x10U);
+    }
+}
+
+static void send_charge_start_frame(uint32_t tick) {
+    if (tick < CLIMATE_CHARGE_OPEN_TICKS) {
+        send_wake_frame();
+        return;
+    }
+    if (tick < CLIMATE_CHARGE_COMMAND_TICK) {
+        if (tick % CLIMATE_KEEPALIVE_TICKS == 0U) {
+            send_wake_frame();
+        }
+        send_charge_base(tick);
+        return;
+    }
+    if (tick % CLIMATE_KEEPALIVE_TICKS == 0U) {
+        send_wake_frame();
+    }
+    if (tick % CLIMATE_SESSION_PERIOD_TICKS == 3U) {
+        const uint32_t index =
+            ((tick - CLIMATE_CHARGE_COMMAND_TICK) / CLIMATE_SESSION_PERIOD_TICKS)
+            % (sizeof(charge_start_counters) / sizeof(charge_start_counters[0]));
+        send_charge_tmu(charge_start_counters[index], 0xF1U, 0x03U, 0x10U);
+    }
+    if (tick >= CLIMATE_CHARGE_START_STATE_TICK
+            && tick % CLIMATE_SESSION_PERIOD_TICKS == 4U) {
+        send_climate_frame(CLIMATE_STATE_FRAME_ID, state_data);
+    }
+}
+
+static void send_charge_stop_frame(uint32_t tick) {
+    if (tick >= CLIMATE_CHARGE_STOP_STATE_TICK
+            && tick < CLIMATE_CHARGE_STOP_CLOSE_TICK
+            && tick % CLIMATE_SESSION_PERIOD_TICKS == 2U) {
+        send_climate_frame(CLIMATE_STATE_FRAME_ID, state_data);
+    }
+    if (tick < CLIMATE_CHARGE_OPEN_TICKS) {
+        send_wake_frame();
+        return;
+    }
+    if (tick < CLIMATE_CHARGE_COMMAND_TICK) {
+        if (tick % CLIMATE_KEEPALIVE_TICKS == 0U) {
+            send_wake_frame();
+        }
+        send_charge_base(tick);
+        return;
+    }
+    if (tick < CLIMATE_CHARGE_STOP_CLASS_END_TICK) {
+        if (tick % CLIMATE_SESSION_PERIOD_TICKS == 3U) {
+            const uint32_t index = ((tick - CLIMATE_CHARGE_COMMAND_TICK)
+                    / CLIMATE_SESSION_PERIOD_TICKS)
+                % (sizeof(charge_stop_counters)
+                        / sizeof(charge_stop_counters[0]));
+            send_charge_tmu(charge_stop_counters[index], 0x00U, 0x43U, 0x10U);
+        }
+        return;
+    }
+    if (tick < CLIMATE_CHARGE_STOP_TAIL_TICK) {
+        if (tick == CLIMATE_CHARGE_STOP_CLASS_END_TICK) {
+            send_wake_frame();
+        }
+        return;
+    }
+    if (tick < CLIMATE_CHARGE_STOP_CLOSE_TICK) {
+        if ((tick - CLIMATE_CHARGE_STOP_TAIL_TICK)
+                % CLIMATE_SESSION_PERIOD_TICKS == 0U) {
+            const uint32_t index = (tick - CLIMATE_CHARGE_STOP_TAIL_TICK)
+                / CLIMATE_SESSION_PERIOD_TICKS;
+            if (index < CLIMATE_CHARGE_STOP_TAIL_FRAMES) {
+                send_charge_tmu(charge_tail_counters[index], 0x00U, 0x03U,
+                                0x10U);
+            }
+        }
+        return;
+    }
+    send_idle_frame();
 }
 
 // The session announce. With the head unit talking the car is already in a
@@ -790,6 +927,20 @@ void climate_tick(void) {
     uint32_t t = atomic_fetch_add_explicit(
         &climate.tick, 1U, memory_order_relaxed);
 
+    if (command_id(command) == CLIMATE_CMD_CHARGE_START) {
+        send_charge_start_frame(t);
+        return;
+    }
+    if (command_id(command) == CLIMATE_CMD_CHARGE_STOP) {
+        send_charge_stop_frame(t);
+        if (t + 1U >= CLIMATE_CHARGE_STOP_END_TICK) {
+            atomic_store_explicit(&climate.active, false, memory_order_relaxed);
+            ESP_LOGI(TAG, "remote command: %s sequence finished",
+                     command->label);
+        }
+        return;
+    }
+
     // Every start opens with the wake preamble: 3 s of 0x4F1 00 C0, then (for
     // a sleeping car) the 0x4A2 F3 43 / F3 C3 session envelope, then the
     // 0x4F1 00 D0 burst. An already-awake car gets no F3 pair.
@@ -1078,7 +1229,10 @@ esp_err_t climate_request_start_temp(uint8_t command, int16_t setpoint_tenths,
     // M-CAN bus enabled. A start can run before the first heartbeat so its
     // wake preamble brings the telematics unit up, and a stop can run while
     // the car is asleep.
-    const bool needs_tmu = command == CLIMATE_CMD_START || command == CLIMATE_CMD_STOP;
+    const bool needs_tmu = command == CLIMATE_CMD_START
+        || command == CLIMATE_CMD_STOP
+        || command == CLIMATE_CMD_CHARGE_START
+        || command == CLIMATE_CMD_CHARGE_STOP;
     if (needs_tmu && config_server_get_fwd_mode() != FWD_MODE_INDEPENDENT) {
         return ESP_ERR_NOT_SUPPORTED;
     }
@@ -1108,8 +1262,17 @@ esp_err_t climate_request_start_temp(uint8_t command, int16_t setpoint_tenths,
         const uint32_t done_tick = cur == CLIMATE_CMD_STOP
             ? (uint32_t)CLIMATE_STOP_APPLY_END + 1U
             : (uint32_t)CLIMATE_SESSION_TICK;
-        if (command == CLIMATE_CMD_START
+        if (command == CLIMATE_CMD_CHARGE_STOP
+                && cur == CLIMATE_CMD_CHARGE_START) {
+            // The charging session follows the 0x39B/0x4F1 stream, so a stop
+            // must interrupt the start and begin its closing sequence now.
+            atomic_store_explicit(&climate.active, false, memory_order_relaxed);
+            atomic_store_explicit(&climate.requested, false,
+                                  memory_order_relaxed);
+        } else if (command == CLIMATE_CMD_START
                 && cur != CLIMATE_CMD_START
+                && cur != CLIMATE_CMD_CHARGE_START
+                && cur != CLIMATE_CMD_CHARGE_STOP
                 && (picking_up || t >= done_tick)) {
             atomic_store_explicit(&climate.active, false, memory_order_relaxed);
             atomic_store_explicit(&climate.requested, false,
@@ -1146,6 +1309,12 @@ const char *climate_command_label(uint8_t command) {
 
 bool climate_is_active(void) {
     return climate_blocking();
+}
+
+bool climate_charge_active(void) {
+    return climate_blocking()
+        && atomic_load_explicit(&climate.command, memory_order_relaxed)
+            == CLIMATE_CMD_CHARGE_START;
 }
 
 bool climate_ican_heartbeat_seen(void) {
@@ -1193,18 +1362,28 @@ bool climate_get_status(char *out, size_t len) {
     char phase[64];
     if (active) {
         const uint32_t elapsed = tick * 4U / 10U;
-        uint32_t total_ticks = (uint32_t)CLIMATE_CLEAR_TICKS;
-        if (command_id(current_command()) == CLIMATE_CMD_START) {
-            total_ticks += CLIMATE_PREWAKE_TICKS;
-            if (!climate.car_awake) {
-                total_ticks += CLIMATE_BURST_TICKS;
+        const uint8_t current = command_id(current_command());
+        if (current == CLIMATE_CMD_CHARGE_START) {
+            snprintf(phase, sizeof(phase), "replaying %s %u.%u s (open)",
+                     label, (unsigned)(elapsed / 10U),
+                     (unsigned)(elapsed % 10U));
+        } else {
+            uint32_t total_ticks = (uint32_t)CLIMATE_CLEAR_TICKS;
+            if (current == CLIMATE_CMD_START) {
+                total_ticks += CLIMATE_PREWAKE_TICKS;
+                if (!climate.car_awake) {
+                    total_ticks += CLIMATE_BURST_TICKS;
+                }
+            } else if (current == CLIMATE_CMD_CHARGE_STOP) {
+                total_ticks = CLIMATE_CHARGE_STOP_END_TICK;
             }
+            const uint32_t total = total_ticks * 4U / 10U;
+            snprintf(phase, sizeof(phase), "replaying %s %u.%u/%u.%u s%s",
+                     label, (unsigned)(elapsed / 10U),
+                     (unsigned)(elapsed % 10U), (unsigned)(total / 10U),
+                     (unsigned)(total % 10U),
+                     climate.car_awake ? " (awake)" : "");
         }
-        const uint32_t total = total_ticks * 4U / 10U;
-        snprintf(phase, sizeof(phase), "replaying %s %u.%u/%u.%u s%s", label,
-                 (unsigned)(elapsed / 10U), (unsigned)(elapsed % 10U),
-                 (unsigned)(total / 10U), (unsigned)(total % 10U),
-                 climate.car_awake ? " (awake)" : "");
     } else if (queued) {
         snprintf(phase, sizeof(phase), "queued %s", label);
     } else {
@@ -1294,6 +1473,10 @@ const char *climate_command_label(uint8_t command) {
 }
 
 bool climate_is_active(void) {
+    return false;
+}
+
+bool climate_charge_active(void) {
     return false;
 }
 

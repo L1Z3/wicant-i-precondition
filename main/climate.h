@@ -13,14 +13,17 @@
 // announces the session on its second bus, I-CAN, with the telematics frame
 // 0x39B. This module replays both halves: the M-CAN burst that carries the
 // command, and the I-CAN heartbeat that carries the cabin setpoint. A command
-// is queued from the web UI and run by climate_tick() over 8.3 s of replay,
-// after the 3 s wake preamble and the session envelope a sleeping car needs.
+// is queued from the web UI and run by climate_tick(), after the wake preamble
+// and the session envelope a sleeping car needs. Climate and lock commands end
+// after their replay; a charge start stays open until a charge stop arrives.
 //
 // Commands:
 //   0 start   climate start, with an optional setpoint and defrost/wheel bits
 //   1 stop    climate stop; this one is the I-CAN telegram only
 //   2 lock    door lock
 //   3 unlock  door unlock
+//   4 charge start  hold the remote charging session open
+//   5 charge stop   close the session and stop charging
 //
 // The head unit can add front defrost, rear/side defrost or steering-wheel heat
 // to a start. They are not separate commands: they are bits in `options` that
@@ -30,6 +33,8 @@ typedef enum {
     CLIMATE_CMD_STOP,
     CLIMATE_CMD_LOCK,
     CLIMATE_CMD_UNLOCK,
+    CLIMATE_CMD_CHARGE_START,
+    CLIMATE_CMD_CHARGE_STOP,
     CLIMATE_CMD_COUNT,
 } climate_command_id_t;
 
@@ -73,6 +78,9 @@ const char *climate_command_label(uint8_t command);
 
 // True while a command is queued or running; the web UI disables its buttons.
 bool climate_is_active(void);
+
+// True while a remote charge start is holding the charging session open.
+bool climate_charge_active(void);
 
 // True once the car's I-CAN heartbeat (0x39B) has been received since boot.
 // The web page uses this to avoid offering start/stop before the car has been

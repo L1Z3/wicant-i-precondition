@@ -243,12 +243,12 @@ esp_err_t remote_http_command_handler(httpd_req_t *req)
 											   command.rear_left_seat,
 											   command.rear_right_seat);
 	if (err == ESP_ERR_NOT_SUPPORTED) {
-		// single-bus build, or can_fwd_mode is not independent: start and stop
-		// replay the car's I-CAN heartbeat and need both buses as separate
-		// channels instead of the bridge
+		// single-bus build, or can_fwd_mode is not independent: climate and
+		// charge start/stop replay the car's I-CAN heartbeat and need both
+		// buses as separate channels instead of the bridge
 		httpd_resp_set_status(req, "409 Conflict");
 		snprintf(resp_str, sizeof(resp_str),
-				 "Climate start/stop need Independent Bus Mode (Settings: CAN Connection Mode)");
+				 "Climate and charge commands need Independent Bus Mode (Settings: CAN Connection Mode)");
 	} else if (err == ESP_ERR_INVALID_ARG) {
 		httpd_resp_set_status(req, "400 Bad Request");
 		snprintf(resp_str, sizeof(resp_str), "Unknown remote command %u",

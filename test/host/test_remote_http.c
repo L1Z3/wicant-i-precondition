@@ -285,6 +285,10 @@ const char *climate_command_label(uint8_t command)
 		return "lock";
 	case CLIMATE_CMD_UNLOCK:
 		return "unlock";
+	case CLIMATE_CMD_CHARGE_START:
+		return "charge start";
+	case CLIMATE_CMD_CHARGE_STOP:
+		return "charge stop";
 	default:
 		return "?";
 	}
@@ -492,6 +496,23 @@ static void test_stop_success(void)
 	CHECK(last_command == CLIMATE_CMD_STOP);
 }
 
+static void test_charge_commands(void)
+{
+	setup();
+	CHECK(run("c=4") == ESP_OK);
+	expect_status("");
+	CHECK(strcmp(resp_body, "Remote command requested: charge start") == 0);
+	CHECK(climate_calls == 1);
+	CHECK(last_command == CLIMATE_CMD_CHARGE_START);
+
+	setup();
+	CHECK(run("c=5&t=22.5&o=5") == ESP_OK);
+	expect_status("");
+	CHECK(strcmp(resp_body, "Remote command requested: charge stop") == 0);
+	CHECK(climate_calls == 1);
+	CHECK(last_command == CLIMATE_CMD_CHARGE_STOP);
+}
+
 static void test_pin_refusals(void)
 {
 	setup();
@@ -670,6 +691,7 @@ int main(void)
 	test_seat_selection();
 	test_setpoint_defaults_and_clamp();
 	test_stop_success();
+	test_charge_commands();
 	test_pin_refusals();
 	test_require_pin_helper();
 	test_climate_errors();

@@ -1583,6 +1583,15 @@
                             style="display: none; margin-top: 6px; font-weight: normal; color: #b8860b;"></div>
                     </td>
                 </tr>
+                <tr class="can1_row" id="charge_commands_row" style="display:none">
+                    <td>Remote Charging:</td>
+                    <td>
+                        <input id="remote_command_4" name="remote_command_4" type="button"
+                            onclick="remoteCommand(4)" title="Open the remote charging session and keep it open until Stop Charging" value="Start Charging" />
+                        <input id="remote_command_5" name="remote_command_5" type="button"
+                            onclick="remoteCommand(5)" title="Close the remote charging session" value="Stop Charging" />
+                    </td>
+                </tr>
                 <tr class="can1_row" id="climate_options_row" style="display:none">
                     <td>Climate Options:</td>
                     <td>
@@ -3122,7 +3131,8 @@ function loadAutoTable(jsonData) {
 			} else if (typeof obj.car_power_state === "number" && obj.car_power_state > 0) {
 				climateIcanLatch = true;
 			}
-			updateClimateControls(!!obj.remote_climate_active);
+			updateClimateControls(!!obj.remote_climate_active,
+				!!obj.remote_charge_active);
 			if (obj.remote_climate_active) {
 				scheduleClimateStatusPoll();
 			} else if (climateStatusPollTimer !== null) {
@@ -3518,10 +3528,11 @@ function loadAutoTable(jsonData) {
 	// Remote commands: the device replays one of the head unit's own sequences
 	// and blocks the head unit's copies while it runs.
 	const remoteCommandButtons = ["remote_command_0", "remote_command_1",
-		"remote_command_2", "remote_command_3"];
+		"remote_command_2", "remote_command_3", "remote_command_4",
+		"remote_command_5"];
 
 	// The climate start takes the setpoint, option checkboxes and front seat
-	// levels with it; lock, unlock and stop ignore them. Options are bits:
+	// levels with it; the other commands ignore them. Options are bits:
 	// 1 front defrost, 2 rear/side defrost, 4 steering wheel heat. Seat
 	// values are 0 no change, 2 off, 6 low, 7 medium (front only), 8 high.
 	function remoteCommandQuery(command) {
@@ -3564,24 +3575,27 @@ function loadAutoTable(jsonData) {
 	// Start and stop replay the car's I-CAN heartbeat, so they need
 	// Independent bus mode. Neither needs a 0x39B heartbeat since boot: a
 	// start runs its wake preamble, and a stop is what puts an asleep car back
-	// to sleep. Lock and Unlock are M-CAN only and stay available in every
-	// mode.
+	// to sleep. Charge start holds its telematics session open until charge
+	// stop, so it has no auto-release timer. Lock and Unlock are M-CAN only and
+	// stay available in every mode.
 	var climateGateMode = "mitm";
 	var climateIcanLatch = false;
 	var canBusCount = 0;
+	var remoteChargeActive = false;
 	var climateCommandReleaseTimer = null;
 	var climateStatusPollTimer = null;
 	const CLIMATE_COMMAND_SETTLE_MS = 12000;
 	const CLIMATE_STATUS_POLL_MS = 1000;
 
-	function updateClimateControls(active) {
-		if (active) {
+	function updateClimateControls(active, chargeActive) {
+		remoteChargeActive = !!chargeActive;
+		if (active && !remoteChargeActive) {
 			// Release the buttons after the longest replay even if the status
 			// polling below gets stuck.
 			if (climateCommandReleaseTimer === null) {
 				climateCommandReleaseTimer = setTimeout(function() {
 					climateCommandReleaseTimer = null;
-					updateClimateControls(false);
+					updateClimateControls(false, false);
 				}, CLIMATE_COMMAND_SETTLE_MS);
 			}
 		} else if (climateCommandReleaseTimer !== null) {
@@ -3592,6 +3606,8 @@ function loadAutoTable(jsonData) {
 		const climateRowsVisible = independent && canBusCount > 1;
 		const startGated = active || !independent || climateIcanLatch;
 		const stopGated = active || !independent || climateIcanLatch;
+		const chargeStartGated = active || !independent;
+		const chargeStopGated = !independent || (active && !remoteChargeActive);
 		for (const id of ["remote_command_0",
 			"climate_option_front", "climate_option_rear", "climate_option_wheel",
 			"climate_temp", "climate_seat_driver", "climate_seat_passenger",
@@ -3605,14 +3621,23 @@ function loadAutoTable(jsonData) {
 		if (stop) {
 			stop.disabled = stopGated;
 		}
-		for (const id of ["remote_command_0", "remote_command_1"]) {
+		const chargeStart = document.getElementById("remote_command_4");
+		if (chargeStart) {
+			chargeStart.disabled = chargeStartGated;
+		}
+		const chargeStop = document.getElementById("remote_command_5");
+		if (chargeStop) {
+			chargeStop.disabled = chargeStopGated;
+		}
+		for (const id of ["remote_command_0", "remote_command_1",
+			"remote_command_4", "remote_command_5"]) {
 			const button = document.getElementById(id);
 			if (button) {
 				button.style.display = climateRowsVisible ? "" : "none";
 			}
 		}
 		for (const id of ["climate_options_row", "climate_temperature_row",
-			"climate_seats_row"]) {
+			"climate_seats_row", "charge_commands_row"]) {
 			const row = document.getElementById(id);
 			if (row) {
 				row.style.display = climateRowsVisible ? "" : "none";
@@ -3628,8 +3653,10 @@ function loadAutoTable(jsonData) {
 		const hint = document.getElementById("climate_gate_hint");
 		if (hint) {
 			let text = "";
-			if (!active && !independent) {
-				text = "Climate start/stop need CAN Connection Mode set to Independent.";
+			if (remoteChargeActive) {
+				text = "Charging session active; Stop Charging ends the replay.";
+			} else if (!active && !independent) {
+				text = "Climate and charge commands need CAN Connection Mode set to Independent.";
 			} else if (!active && climateIcanLatch) {
 				text = "Start/Stop unavailable: the car is awake but no I-CAN frames (0x39B) have been seen.";
 			}
@@ -3724,7 +3751,13 @@ function loadAutoTable(jsonData) {
 		const xhttp = new XMLHttpRequest();
 		xhttp.open("POST", remoteCommandQuery(command));
 		xhttp.setRequestHeader("X-Remote-Pin", pin);
-		updateClimateControls(true);
+		if (command === 4) {
+			updateClimateControls(true, true);
+		} else if (command === 5) {
+			updateClimateControls(true, false);
+		} else {
+			updateClimateControls(true);
+		}
 		xhttp.onload = function() {
 			if (xhttp.status === 200) {
 				const dialog = document.getElementById("unlock_pin_dialog");

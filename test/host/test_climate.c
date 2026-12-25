@@ -183,6 +183,8 @@ static void suite_ican_refusals(void) {
     CHECK(!climate_ican_heartbeat_seen());
     CHECK(request_command(0) == ESP_ERR_NOT_SUPPORTED);
     CHECK(request_command(1) == ESP_ERR_NOT_SUPPORTED);
+    CHECK(request_command(4) == ESP_ERR_NOT_SUPPORTED);
+    CHECK(request_command(5) == ESP_ERR_NOT_SUPPORTED);
     CHECK(!climate_is_active());
     CHECK(sent_count == before);
 
@@ -318,8 +320,10 @@ static void suite_blocking_window(void) {
     CHECK(request_command(0) == ESP_OK);
     CHECK(climate_is_active());
     CHECK(strcmp(climate_command_label(0), "start") == 0);
-    CHECK(climate_command_count() == 4U);
+    CHECK(climate_command_count() == 6U);
     CHECK(strcmp(climate_command_label(1), "stop") == 0);
+    CHECK(strcmp(climate_command_label(4), "charge start") == 0);
+    CHECK(strcmp(climate_command_label(5), "charge stop") == 0);
     frame.identifier = 0x4A2U;
     CHECK(climate_fwd_hook(&frame, CAN_BUS_1) == FWD_BLOCK);
     frame.identifier = 0x4F1U;
@@ -333,7 +337,7 @@ static void suite_blocking_window(void) {
     // a second request while this one is queued is refused, and off the end of
     // the table is an argument error rather than a run
     CHECK(request_command(0) == ESP_ERR_INVALID_STATE);
-    CHECK(request_command(4) == ESP_ERR_INVALID_ARG);
+    CHECK(request_command(6) == ESP_ERR_INVALID_ARG);
 }
 
 // A start from sleep: the 3 s wake preamble, the F3 envelope, a 1.04 s lead
@@ -613,6 +617,129 @@ static void suite_stop(void) {
     // 40 telegrams and nothing else
     CHECK(sent_count - before == 40U);
     CHECK(!climate_is_active());
+}
+
+// A charge start holds the telematics session open indefinitely. Its base,
+// F1, keepalive and 0x4DD schedule mirrors the Bluelink capture; a charge stop
+// preempts it and closes the session with the class-0x43 and class-3 tail.
+static void suite_charge(void) {
+    const size_t charge_stop_ticks = 108U; // 4.3 s at 40 ms
+    static const uint8_t base_counters[] = {0x00U, 0x04U, 0x08U, 0x0CU, 0x10U};
+    static const uint8_t start_counters[] = {
+        0x54U, 0x58U, 0x5CU, 0x60U, 0x64U, 0x68U, 0x6CU, 0x70U,
+        0x74U, 0x78U, 0x7CU, 0x40U, 0x44U, 0x48U, 0x4CU,
+    };
+    static const uint8_t stop_counters[] = {
+        0x14U, 0x18U, 0x1CU, 0x20U, 0x24U,
+        0x28U, 0x2CU, 0x30U, 0x34U, 0x38U,
+    };
+    static const uint8_t stop_class3_counters[] = {
+        0x00U, 0x04U, 0x08U, 0x0CU, 0x10U,
+        0x3CU, 0x00U, 0x04U, 0x08U, 0x0CU,
+    };
+
+    run_current_sequence();
+    sent_count = 0;
+    CHECK(request_command(4) == ESP_OK);
+    CHECK(climate_is_active());
+    CHECK(climate_charge_active());
+    CHECK(request_command(4) == ESP_ERR_INVALID_STATE);
+    CHECK(request_command(0) == ESP_ERR_INVALID_STATE);
+    CHECK(request_command(2) == ESP_ERR_INVALID_STATE);
+    CHECK(request_command(5) == ESP_OK);
+    CHECK(climate_is_active());
+    CHECK(!climate_charge_active());
+    sent_count = 0;
+    for (size_t tick = 0; tick < charge_stop_ticks; tick++) {
+        climate_tick();
+    }
+    CHECK(!climate_is_active());
+
+    // No completion after 320 ticks: charge start stays open until stopped.
+    sent_count = 0;
+    CHECK(request_command(4) == ESP_OK);
+    size_t d0 = 0, base = 0, f1 = 0, state = 0;
+    uint8_t base_index = 0, f1_index = 0;
+    for (size_t tick = 0; tick < 60; tick++) {
+        size_t previous = sent_count;
+        climate_tick();
+        for (size_t k = previous; k < sent_count; k++) {
+            if (sent[k].id == 0x4F1U && sent[k].data[1] == 0xD0U) {
+                d0++;
+            } else if (sent[k].id == 0x4DDU) {
+                state++;
+            } else if (sent[k].id == 0x39BU && sent[k].data[4] == 0xF1U) {
+                CHECK(sent[k].data[3] == start_counters[f1_index]);
+                f1_index = (uint8_t)((f1_index + 1U)
+                                     % (sizeof(start_counters)
+                                        / sizeof(start_counters[0])));
+                f1++;
+            } else if (sent[k].id == 0x39BU && sent[k].data[4] == 0x00U
+                    && sent[k].data[5] == 0x03U) {
+                CHECK(base_index < sizeof(base_counters));
+                CHECK(sent[k].data[3] == base_counters[base_index]);
+                base_index++;
+                base++;
+            }
+        }
+    }
+    CHECK(d0 == 5U);
+    CHECK(base == 5U);
+    CHECK(f1 == 7U);
+    CHECK(state == 7U);
+    CHECK(climate_is_active());
+    CHECK(climate_charge_active());
+    char status[96];
+    CHECK(climate_get_status(status, sizeof(status)));
+    CHECK(strstr(status, "charge start") != NULL);
+    CHECK(strstr(status, "(open)") != NULL);
+
+    // Charge stop preempts the open start and closes in 108 ticks.
+    CHECK(request_command(5) == ESP_OK);
+    CHECK(climate_is_active());
+    CHECK(!climate_charge_active());
+    sent_count = 0;
+    size_t stop_d0 = 0, stop_base = 0, stop_f1 = 0, stop_state = 0;
+    size_t stop_class = 0, stop_tail = 0, stop_idle = 0;
+    uint8_t stop_class_index = 0, stop_tail_index = 0;
+    for (size_t tick = 0; tick < charge_stop_ticks; tick++) {
+        size_t previous = sent_count;
+        climate_tick();
+        for (size_t k = previous; k < sent_count; k++) {
+            if (sent[k].id == 0x4F1U && sent[k].data[1] == 0xD0U) {
+                stop_d0++;
+            } else if (sent[k].id == 0x4F1U && sent[k].data[1] == 0xC0U) {
+                stop_idle++;
+            } else if (sent[k].id == 0x4DDU) {
+                stop_state++;
+            } else if (sent[k].id == 0x39BU && sent[k].data[5] == 0x43U) {
+                CHECK(stop_class_index < sizeof(stop_counters));
+                CHECK(sent[k].data[3] == stop_counters[stop_class_index]);
+                stop_class_index++;
+                stop_class++;
+            } else if (sent[k].id == 0x39BU && sent[k].data[4] == 0x00U
+                    && sent[k].data[5] == 0x03U) {
+                CHECK(stop_tail_index < sizeof(stop_class3_counters));
+                CHECK(sent[k].data[3]
+                      == stop_class3_counters[stop_tail_index]);
+                stop_tail_index++;
+                if (stop_tail_index <= sizeof(base_counters)) {
+                    stop_base++;
+                } else {
+                    stop_tail++;
+                }
+            }
+        }
+    }
+    CHECK(stop_d0 == 5U);
+    CHECK(stop_base == 5U);
+    CHECK(stop_f1 == 0U);
+    CHECK(stop_state == 16U);
+    CHECK(stop_class == 10U);
+    CHECK(stop_tail == 5U);
+    CHECK(stop_idle == 3U);
+    CHECK(!climate_is_active());
+    CHECK(!climate_charge_active());
 }
 
 // Lock and unlock replay the full 0x4A2 state progression, then open the
@@ -1005,6 +1132,7 @@ int main(void) {
     suite_start_awake();
     suite_awake_gate();
     suite_stop();
+    suite_charge();
     suite_lock_unlock();
     suite_options();
     suite_seat_heat();
