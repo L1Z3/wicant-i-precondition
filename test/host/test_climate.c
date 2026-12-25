@@ -1133,6 +1133,49 @@ static void suite_bus_disabled(void) {
     buses_enabled = true;
 }
 
+static void feed_cabin_state(uint32_t identifier, const uint8_t *data) {
+    twai_message_t frame = {0};
+    frame.identifier = identifier;
+    frame.data_length_code = 8U;
+    memcpy(frame.data, data, 8U);
+    climate_rx_hook(&frame, CAN_BUS_0);
+}
+
+static void suite_cabin_state(void) {
+    const uint8_t setpoints[8] = {0x00U, 0x00U, 0x00U, 0x10U,
+                                  0x10U, 0x10U, 0x10U, 0x01U};
+    const uint8_t mode_on[8] = {0x00U, 0x00U, 0x00U, 0x00U,
+                                0x00U, 0x05U, 0x00U, 0x00U};
+    const uint8_t fan_high[8] = {0x00U, 0x53U, 0x00U, 0xD0U,
+                                 0x00U, 0x00U, 0x00U, 0x00U};
+    climate_cabin_status_t status;
+
+    feed_cabin_state(0x380U, setpoints);
+    feed_cabin_state(0x146U, mode_on);
+    feed_cabin_state(0x149U, fan_high);
+    CHECK(climate_get_cabin_status(&status));
+    CHECK(status.valid);
+    CHECK(status.on);
+    CHECK(status.setpoint_valid);
+    CHECK(status.setpoint_tenths == 220U);
+    CHECK(status.fan_valid);
+    CHECK(status.fan_level == 4U);
+
+    const uint8_t off[8] = {0};
+    feed_cabin_state(0x380U, off);
+    feed_cabin_state(0x146U, off);
+    CHECK(climate_get_cabin_status(&status));
+    CHECK(!status.on);
+    CHECK(!status.setpoint_valid);
+
+    for (int i = 0; i < 60; i++) {
+        climate_tick();
+    }
+    CHECK(!climate_get_cabin_status(&status));
+    CHECK(!status.valid);
+    CHECK(!status.fan_valid);
+}
+
 int main(void) {
     suite_logging();
     suite_bus_roles();
@@ -1151,6 +1194,7 @@ int main(void) {
     suite_send_failure();
     suite_bus_disabled();
     suite_retry();
+    suite_cabin_state();
 
     CHECK(wrong_bus == 0);
     return test_report("test_climate");

@@ -656,6 +656,18 @@
                     <td><div id="cabin_temp_status">Not available&nbsp;</div></td>
                 </tr>
                 <tr>
+                    <td>Climate:</td>
+                    <td><div id="climate_state_status">Waiting for CAN data&nbsp;</div></td>
+                </tr>
+                <tr>
+                    <td>Climate Setpoint:</td>
+                    <td><div id="climate_setpoint_status">Waiting for CAN data&nbsp;</div></td>
+                </tr>
+                <tr>
+                    <td>Fan Speed:</td>
+                    <td><div id="climate_fan_status">Waiting for CAN data&nbsp;</div></td>
+                </tr>
+                <tr>
                     <td>Defroster:</td>
                     <td><div id="defroster_status">Waiting for CAN data&nbsp;</div></td>
                 </tr>
@@ -3053,6 +3065,27 @@ function loadAutoTable(jsonData) {
 					`${formatBatteryTemperature(obj.cabin_temp_c, obj.battery_temp_unit)}; (${formatAge(obj.cabin_temp_age_ms)} ago)`;
 			} else {
 				document.getElementById("cabin_temp_status").textContent = "Not available on this vehicle";
+			}
+			if (obj.climate_state_valid) {
+				document.getElementById("climate_state_status").textContent =
+					obj.climate_on ? "On" : "Off";
+			} else {
+				document.getElementById("climate_state_status").textContent =
+					"Waiting for CAN data";
+			}
+			if (obj.climate_setpoint_valid) {
+				document.getElementById("climate_setpoint_status").textContent =
+					formatBatteryTemperature(obj.climate_setpoint_c, obj.battery_temp_unit);
+			} else {
+				document.getElementById("climate_setpoint_status").textContent =
+					"Waiting for CAN data";
+			}
+			if (obj.climate_fan_valid) {
+				document.getElementById("climate_fan_status").textContent =
+					`Level ${obj.climate_fan_level}`;
+			} else {
+				document.getElementById("climate_fan_status").textContent =
+					"Waiting for CAN data";
 			}
 			if (obj.front_defrost_valid || obj.rear_defrost_valid) {
 				const front = obj.front_defrost_valid

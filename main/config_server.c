@@ -1573,6 +1573,21 @@ char *config_server_get_status_json(bool remove_sensitive_info)
 	if (climate_get_status(climate_status, sizeof(climate_status))) {
 		cJSON_AddStringToObject(root, "remote_climate_status", climate_status);
 	}
+	climate_cabin_status_t cabin_status;
+	const bool cabin_valid = climate_get_cabin_status(&cabin_status);
+	cJSON_AddBoolToObject(root, "climate_state_valid", cabin_valid);
+	cJSON_AddBoolToObject(root, "climate_on", cabin_status.on);
+	cJSON_AddBoolToObject(root, "climate_fan_valid", cabin_status.fan_valid);
+	if (cabin_status.fan_valid) {
+		cJSON_AddNumberToObject(root, "climate_fan_level",
+				cabin_status.fan_level);
+	}
+	cJSON_AddBoolToObject(root, "climate_setpoint_valid",
+			cabin_status.setpoint_valid);
+	if (cabin_status.setpoint_valid) {
+		cJSON_AddNumberToObject(root, "climate_setpoint_c",
+				cabin_status.setpoint_tenths / 10.0);
+	}
 
 	// car identified from CAN this session; the web UI filters the buttons
 	// by it when the vehicle setting is "auto"

@@ -215,6 +215,10 @@ static can_bus_t climate_tmu_bus(void)
 // before stopping at sleep; a recent non-zero state means the car is awake.
 #define CLIMATE_AWAKE_TICKS 50U
 
+// Cabin state frames repeat at 100 ms while the car is awake; treat them as
+// stale after the same 2 s window as the power-status frame.
+#define CLIMATE_CABIN_STALE_TICKS 50U
+
 // Stop telegram schedule, in 40 ms ticks from the first 0x4F1 00 D0 burst.
 #define CLIMATE_STOP_ANNOUNCE_TICK 5U
 #define CLIMATE_STOP_ANNOUNCE_END 80U
@@ -350,6 +354,18 @@ typedef struct {
     // sequence started, 1 on, 2 off. A sequence that ends with the car
     // disagreeing is retried once (see the end of climate_tick).
     _Atomic uint8_t car_climate;
+    // DATC cabin state for the Status tab. 0x380 carries the zone setpoints,
+    // 0x146 byte 5 is 0x05 while climate runs and 0x01 while it is off, and
+    // 0x149 byte 3 bits 2..5 is the blower level.
+    _Atomic bool cabin_mode_seen;
+    _Atomic bool cabin_mode_on;
+    _Atomic uint32_t cabin_mode_tick;
+    _Atomic bool cabin_setpoints_seen;
+    _Atomic uint32_t cabin_setpoints_tick;
+    _Atomic uint32_t cabin_setpoints_packed;
+    _Atomic bool cabin_fan_seen;
+    _Atomic uint32_t cabin_fan_tick;
+    _Atomic uint8_t cabin_fan_level;
     // Retries already spent on the running sequence.
     uint8_t retries;
     // Set by the sender when can_send() rejects a frame; tick-only.
@@ -858,6 +874,38 @@ static void note_climate_state(const twai_message_t *msg) {
     }
 }
 
+static void note_cabin_state(const twai_message_t *msg) {
+    const uint32_t now =
+        atomic_load_explicit(&climate.now_tick, memory_order_relaxed);
+    if (msg->identifier == 0x380U && msg->data_length_code >= 8U) {
+        const uint32_t packed = (uint32_t)msg->data[3]
+            | ((uint32_t)msg->data[4] << 8)
+            | ((uint32_t)msg->data[5] << 16)
+            | ((uint32_t)msg->data[6] << 24);
+        atomic_store_explicit(&climate.cabin_setpoints_packed, packed,
+                              memory_order_relaxed);
+        atomic_store_explicit(&climate.cabin_setpoints_tick, now,
+                              memory_order_relaxed);
+        atomic_store_explicit(&climate.cabin_setpoints_seen, true,
+                              memory_order_relaxed);
+    } else if (msg->identifier == 0x146U && msg->data_length_code >= 6U) {
+        atomic_store_explicit(&climate.cabin_mode_on, msg->data[5] == 0x05U,
+                              memory_order_relaxed);
+        atomic_store_explicit(&climate.cabin_mode_tick, now,
+                              memory_order_relaxed);
+        atomic_store_explicit(&climate.cabin_mode_seen, true,
+                              memory_order_relaxed);
+    } else if (msg->identifier == 0x149U && msg->data_length_code >= 4U) {
+        atomic_store_explicit(&climate.cabin_fan_level,
+                              (uint8_t)((msg->data[3] >> 2) & 0x0FU),
+                              memory_order_relaxed);
+        atomic_store_explicit(&climate.cabin_fan_tick, now,
+                              memory_order_relaxed);
+        atomic_store_explicit(&climate.cabin_fan_seen, true,
+                              memory_order_relaxed);
+    }
+}
+
 // ********************* sequence handling *********************
 
 static bool climate_blocking(void) {
@@ -1143,6 +1191,7 @@ void climate_rx_hook(const twai_message_t *msg, can_bus_t rx_bus) {
     if (msg->data_length_code < 8U) {
         return;
     }
+    note_cabin_state(msg);
     note_climate_state(msg);
     for (size_t i = 0; i < sizeof(climate_watch) / sizeof(climate_watch[0]); i++) {
         if (msg->identifier != climate_watch[i].id) {
@@ -1377,6 +1426,68 @@ bool climate_get_mcan_bus(uint8_t *mcan_bus) {
     }
     *mcan_bus = (uint8_t)(stored - 1U);
     return true;
+}
+
+bool climate_get_cabin_status(climate_cabin_status_t *out) {
+    if (out == NULL) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    const uint32_t now =
+        atomic_load_explicit(&climate.now_tick, memory_order_relaxed);
+    const bool mode_seen =
+        atomic_load_explicit(&climate.cabin_mode_seen, memory_order_relaxed);
+    const uint32_t mode_tick =
+        atomic_load_explicit(&climate.cabin_mode_tick, memory_order_relaxed);
+    const bool sp_seen =
+        atomic_load_explicit(&climate.cabin_setpoints_seen,
+                             memory_order_relaxed);
+    const uint32_t sp_tick =
+        atomic_load_explicit(&climate.cabin_setpoints_tick,
+                             memory_order_relaxed);
+    const bool fan_seen =
+        atomic_load_explicit(&climate.cabin_fan_seen, memory_order_relaxed);
+    const uint32_t fan_tick =
+        atomic_load_explicit(&climate.cabin_fan_tick, memory_order_relaxed);
+    const bool mode_fresh =
+        mode_seen && (now - mode_tick) < CLIMATE_CABIN_STALE_TICKS;
+    const bool sp_fresh =
+        sp_seen && (now - sp_tick) < CLIMATE_CABIN_STALE_TICKS;
+    const bool fan_fresh =
+        fan_seen && (now - fan_tick) < CLIMATE_CABIN_STALE_TICKS;
+
+    if (sp_fresh) {
+        const uint32_t packed =
+            atomic_load_explicit(&climate.cabin_setpoints_packed,
+                                 memory_order_relaxed);
+        bool on = false;
+        uint8_t raw = 0U;
+        for (unsigned i = 0U; i < 4U; i++) {
+            const uint8_t value = (uint8_t)((packed >> (i * 8U)) & 0xFFU);
+            if (value != 0U) {
+                on = true;
+                if (raw == 0U) {
+                    raw = value;
+                }
+            }
+        }
+        out->on = on;
+        out->setpoint_valid = on;
+        if (on) {
+            // 0x380 uses the same raw code as 0x39B: raw = 2T - 28.
+            out->setpoint_tenths = (uint16_t)((uint32_t)raw * 5U + 140U);
+        }
+    } else if (mode_fresh) {
+        out->on = atomic_load_explicit(&climate.cabin_mode_on,
+                                       memory_order_relaxed);
+    }
+    if (fan_fresh) {
+        out->fan_valid = true;
+        out->fan_level = atomic_load_explicit(&climate.cabin_fan_level,
+                                              memory_order_relaxed);
+    }
+    out->valid = mode_fresh || sp_fresh || fan_fresh;
+    return out->valid;
 }
 
 bool climate_get_status(char *out, size_t len) {
