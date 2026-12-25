@@ -10,7 +10,7 @@
 
 // ********************* recording can_send *********************
 
-#define MAX_SENT 2048U
+#define MAX_SENT 8192U
 
 typedef struct {
     uint32_t id;
@@ -69,6 +69,11 @@ static const uint8_t request_payload[8] = {0x00U, 0x00U, 0x0FU, 0x03U,
 // 0x4A2 apply phase: D2 = 0xFF, D4/D5 = 0xFF 0xFF
 static const uint8_t apply_payload[8] = {0x00U, 0x00U, 0xFFU, 0x03U,
                                          0xFFU, 0xFFU, 0x00U, 0x00U};
+// awake writes carry the C3 commit bit in D3
+static const uint8_t request_payload_c3[8] = {0x00U, 0x00U, 0x0FU, 0xC3U,
+                                              0x00U, 0x00U, 0x00U, 0x00U};
+static const uint8_t apply_payload_c3[8] = {0x00U, 0x00U, 0xFFU, 0xC3U,
+                                            0xFFU, 0xFFU, 0x00U, 0x00U};
 static const uint8_t session_open_payload[8] = {0x00U, 0x00U, 0xF3U, 0x43U,
                                                 0x00U, 0x00U, 0x00U, 0x00U};
 static const uint8_t session_commit_payload[8] = {0x00U, 0x00U, 0xF3U, 0xC3U,
@@ -130,7 +135,7 @@ static bool tmu_is_announce(const sent_t *frame) {
 }
 
 // long enough for the whole replay plus the release checks
-#define CLIMATE_TEST_TICKS 320U
+#define CLIMATE_TEST_TICKS 520U
 
 // ticks until the running command finishes, for suites that start later
 static void run_current_sequence(void) {
@@ -152,7 +157,7 @@ static bool run_start_for_awake_check(void) {
     climate_tick();
     CHECK(climate_get_status(status, sizeof(status)));
     const bool awake = strstr(status, "(awake)") != NULL;
-    CHECK_MSG(strstr(status, awake ? "/11.3 s" : "/11.4 s") != NULL,
+    CHECK_MSG(strstr(status, awake ? "/20.3 s" : "/11.4 s") != NULL,
               "unexpected status: %s", status);
     run_current_sequence();
     return awake;
@@ -449,9 +454,9 @@ static void suite_start_sleeping(void) {
 }
 
 // An awake car: the head unit has been on 0x4F1 and a non-asleep power-status
-// frame has been seen within the last 2 s, so the announce keeps the running
-// state and class 1 (45% against 74% for the idle form; the awake case is the
-// one where the head unit's own session is open).
+// frame has been seen within the last 2 s. The verified awake cloud shape is
+// 12 s of class-1 idle, then class-3 idle, one class-0 phase 0x10, and the C3
+// request. The head unit's 1 Hz C0 is beaten by D0 sent every tick.
 static void suite_start_awake(void) {
     feed_head_unit();
     feed_power_status(0x038U, 0x01U, CAN_BUS_1);
@@ -464,20 +469,23 @@ static void suite_start_awake(void) {
     }
 
     size_t announce = 0, running = 0, class1 = 0, envelope = 0, requests = 0;
+    size_t applies = 0;
     for (size_t i = before; i < sent_count; i++) {
         if (sent[i].id == 0x4A2U) {
             if (memcmp(sent[i].data, session_open_payload, 8U) == 0
                     || memcmp(sent[i].data, session_commit_payload, 8U) == 0) {
                 envelope++;
-            } else if (payload_is(i, 0x4A2U, request_payload)) {
+            } else if (payload_is(i, 0x4A2U, request_payload_c3)) {
                 requests++;
+            } else if (payload_is(i, 0x4A2U, apply_payload_c3)) {
+                applies++;
             }
         }
         if (sent[i].id != 0x39BU) {
             continue;
         }
         if (tmu_is_announce(&sent[i])) {
-            CHECK(sent[i].data[1] == 0x10U);
+            CHECK(sent[i].data[1] == 0x00U);
             announce++;
             if (sent[i].data[5] == 0x01U) {
                 CHECK(sent[i].data[6] == 0x10U);
@@ -493,6 +501,7 @@ static void suite_start_awake(void) {
     CHECK(class1 > 0U);
     CHECK(envelope == 0U);
     CHECK(requests == 3U);
+    CHECK(applies == 3U);
     CHECK(!climate_is_active());
 }
 
@@ -1038,9 +1047,9 @@ static void suite_retry(void) {
             idle++;
         }
     }
-    CHECK(requests == 6U);
-    CHECK(envelopes == 6U);
-    CHECK(idle == 16U);
+    CHECK_MSG(requests == 6U, "requests %u", (unsigned)requests);
+    CHECK_MSG(envelopes == 6U, "envelopes %u", (unsigned)envelopes);
+    CHECK_MSG(idle == 16U, "idle %u", (unsigned)idle);
     CHECK(!climate_is_active());
 
     // a silent car is not retried: the sequence runs once
@@ -1056,7 +1065,7 @@ static void suite_retry(void) {
             requests++;
         }
     }
-    CHECK(requests == 3U);
+    CHECK_MSG(requests == 3U, "silent requests %u", (unsigned)requests);
     CHECK(!climate_is_active());
 }
 
@@ -1087,7 +1096,7 @@ static void suite_status_totals(void) {
     CHECK(request_command(0) == ESP_OK);
     climate_tick();
     CHECK(climate_get_status(status, sizeof(status)));
-    CHECK(strstr(status, "/11.3 s") != NULL);
+    CHECK(strstr(status, "/20.3 s") != NULL);
     CHECK(strstr(status, "(awake)") != NULL);
     run_current_sequence();
 

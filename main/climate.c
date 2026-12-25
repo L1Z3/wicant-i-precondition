@@ -145,6 +145,15 @@ static can_bus_t climate_tmu_bus(void)
 // 0x4A2 F3 43 / F3 C3 envelope (captured 2026-11-04 at 4713.954 and 4716.951 s).
 #define CLIMATE_PREWAKE_TICKS 75U
 
+// The trusted awake cloud start (2026-12-25): a 12 s class-1 idle announce
+// (00 00), 0.8 s of class-3 idle, one class-0 idle phase 0x10, then the C3
+// request. The head unit keeps sending 1 Hz C0 while awake, so D0 has to be
+// sent on every tick to keep the session window open.
+#define CLIMATE_AWAKE_LEAD_TICKS 300U
+#define CLIMATE_AWAKE_CLASS0_TICK (CLIMATE_AWAKE_LEAD_TICKS + 22U)
+#define CLIMATE_AWAKE_REQUEST_TICK \
+    (CLIMATE_AWAKE_LEAD_TICKS + CLIMATE_WAKE_LEAD_TICKS)
+
 // 0x39B and 0x4DD run at 5 Hz during the session, 0x4F1 at 1 Hz.
 #define CLIMATE_SESSION_PERIOD_TICKS 5U
 #define CLIMATE_KEEPALIVE_TICKS 25U
@@ -438,7 +447,7 @@ static uint8_t setpoint_raw_from_tenths(int16_t tenths) {
 static void build_climate_payload(uint8_t out[8], bool apply) {
     const uint16_t options = climate.options;
     uint8_t mask = 0x0FU;
-    uint8_t commit = 0x03U;
+    uint8_t commit = climate.car_awake ? 0xC3U : 0x03U;
     uint8_t extra = 0x00U;
     if ((options & (CLIMATE_OPTION_REAR_DEFROST | CLIMATE_OPTION_STEERING_HEAT))
             != 0U) {
@@ -640,11 +649,7 @@ static void send_charge_stop_frame(uint32_t tick) {
 // announce has to open the session, which only the idle form does. See the
 // header comment for the measured rates.
 static void send_start_announce(uint8_t command_class) {
-    if (climate.car_awake) {
-        send_tmu(0x50U, climate.setpoint_raw, command_class, 0x10U);
-    } else {
-        send_tmu(0x00U, 0x00U, command_class, 0x10U);
-    }
+    send_tmu(0x00U, 0x00U, command_class, 0x10U);
 }
 
 // The class that opens a start: the cloud sequence uses class 1, the head-unit
@@ -740,9 +745,11 @@ static void send_session_frames(const climate_command_t *command, uint32_t tick)
             // heartbeat to the telematics unit so the two never interleave.
         } else if (command_id(command) == CLIMATE_CMD_START
                    && tick < CLIMATE_TRAILER_TICK) {
-            const uint8_t cls = (tick < CLIMATE_WAKE_LEAD_TICKS)
-                                    ? start_announce_class() : 0x03U;
-            send_start_announce(cls);
+            if (!climate.car_awake) {
+                const uint8_t cls = (tick < CLIMATE_WAKE_LEAD_TICKS)
+                                        ? start_announce_class() : 0x03U;
+                send_start_announce(cls);
+            }
         } else {
             // The running heartbeat is class 0, phase 0. Only a start names a
             // setpoint; lock, unlock and the idle states announce 0x00, which
@@ -939,10 +946,37 @@ void climate_tick(void) {
         return;
     }
 
-    // Every start opens with the wake preamble: 3 s of 0x4F1 00 C0, then (for
-    // a sleeping car) the 0x4A2 F3 43 / F3 C3 session envelope, then the
-    // 0x4F1 00 D0 burst. An already-awake car gets no F3 pair.
-    if (command_id(command) == CLIMATE_CMD_START) {
+    // An awake start must keep 0x4F1 D0 dominant over the head unit's 1 Hz
+    // C0, then announce class-1 idle for the cloud latency window, class-3
+    // idle for 0.8 s, and one class-0 phase-0x10 before the request.
+    if (command_id(command) == CLIMATE_CMD_START && climate.car_awake) {
+        send_wake_frame();
+        if (t < CLIMATE_AWAKE_REQUEST_TICK) {
+            if (t < CLIMATE_AWAKE_LEAD_TICKS) {
+                if (t >= 3U
+                        && (t % CLIMATE_SESSION_PERIOD_TICKS) == 3U) {
+                    send_tmu(0x00U, 0x00U, 0x01U, 0x10U);
+                }
+                if (t == 25U) {
+                    send_climate_frame(CLIMATE_STATE_FRAME_ID,
+                                       state_pending_data);
+                }
+                if (t >= 25U && t < 28U) {
+                    send_climate_frame(CLIMATE_OPCODE_FRAME_ID, opcode_data);
+                } else if (t >= 29U && t < 32U) {
+                    send_climate_frame(CLIMATE_OPCODE_FRAME_ID, trailer_data);
+                }
+            } else if (t < CLIMATE_AWAKE_CLASS0_TICK) {
+                if ((t % CLIMATE_SESSION_PERIOD_TICKS) == 3U) {
+                    send_tmu(0x00U, 0x00U, 0x03U, 0x10U);
+                }
+            } else if (t == CLIMATE_AWAKE_CLASS0_TICK) {
+                send_tmu(0x00U, 0x00U, 0x00U, 0x10U);
+            }
+            return;
+        }
+        t -= CLIMATE_AWAKE_LEAD_TICKS;
+    } else if (command_id(command) == CLIMATE_CMD_START) {
         if (t < CLIMATE_PREWAKE_TICKS) {
             if (t < CLIMATE_BURST_TICKS
                     || (t % CLIMATE_KEEPALIVE_TICKS) == 0U) {
@@ -1368,7 +1402,8 @@ bool climate_get_status(char *out, size_t len) {
         } else {
             uint32_t total_ticks = (uint32_t)CLIMATE_CLEAR_TICKS;
             if (current == CLIMATE_CMD_START) {
-                total_ticks += CLIMATE_PREWAKE_TICKS;
+                total_ticks += climate.car_awake ? CLIMATE_AWAKE_LEAD_TICKS
+                                                 : CLIMATE_PREWAKE_TICKS;
                 if (!climate.car_awake) {
                     total_ticks += CLIMATE_BURST_TICKS;
                 }
