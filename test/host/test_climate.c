@@ -620,7 +620,8 @@ static void suite_stop(void) {
 }
 
 // A charge start holds the telematics session open indefinitely. Its base,
-// F1, keepalive and 0x4DD schedule mirrors the Bluelink capture; a charge stop
+// F1, per-tick 0x4F1 D0 and 0x4DD schedule mirrors the Bluelink capture; a
+// charge stop
 // preempts it and closes the session with the class-0x43 and class-3 tail.
 static void suite_charge(void) {
     const size_t charge_stop_ticks = 108U; // 4.3 s at 40 ms
@@ -683,7 +684,7 @@ static void suite_charge(void) {
             }
         }
     }
-    CHECK(d0 == 5U);
+    CHECK(d0 == 60U);
     CHECK(base == 5U);
     CHECK(f1 == 7U);
     CHECK(state == 7U);

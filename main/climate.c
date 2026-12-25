@@ -563,19 +563,17 @@ static void send_charge_base(uint32_t tick) {
 }
 
 static void send_charge_start_frame(uint32_t tick) {
+    // In independent mode the head unit keeps sending its own 1 Hz 0x4F1
+    // idle frame. A 1 Hz D0 loses that race for a tick and the car drops
+    // out of the charging session, so keep the remote-session bit dominant
+    // by sending D0 on every 40 ms tick while the session is open.
+    send_wake_frame();
     if (tick < CLIMATE_CHARGE_OPEN_TICKS) {
-        send_wake_frame();
         return;
     }
     if (tick < CLIMATE_CHARGE_COMMAND_TICK) {
-        if (tick % CLIMATE_KEEPALIVE_TICKS == 0U) {
-            send_wake_frame();
-        }
         send_charge_base(tick);
         return;
-    }
-    if (tick % CLIMATE_KEEPALIVE_TICKS == 0U) {
-        send_wake_frame();
     }
     if (tick % CLIMATE_SESSION_PERIOD_TICKS == 3U) {
         const uint32_t index =
