@@ -1348,27 +1348,11 @@ fwd_result_t climate_fwd_hook(twai_message_t *msg, can_bus_t fwd_bus) {
         }
         return FWD_PASSTHROUGH;
     }
-    if (msg->identifier == CLIMATE_STATE_FRAME_ID
-            && msg->data_length_code >= 3U) {
-        // 0x4DD runs at 4 Hz whenever the car is awake. Raise byte 2 to 0xFE,
-        // the marker the head unit itself sets while a remote request is in
-        // flight -- only when it is not already 0xFE.
-        if (msg->data[2] != 0xFEU) {
-            msg->data[2] = 0xFEU;
-            return FWD_MODIFIED;
-        }
-        return FWD_PASSTHROUGH;
-    }
-    if (msg->identifier == CLIMATE_HU_STATUS_FRAME_ID
-            && msg->data_length_code >= 5U) {
-        // 0x4EB is the head unit's other 4 Hz awake heartbeat; byte 4 is 0x80
-        // while it is carrying a request and 0x00 otherwise.
-        if (msg->data[4] != 0x80U) {
-            msg->data[4] = 0x80U;
-            return FWD_MODIFIED;
-        }
-        return FWD_PASSTHROUGH;
-    }
+    // The head unit itself raises the request markers on 0x4DD (byte 2) and
+    // 0x4EB (byte 4) when it sees our request. Injecting them from the first
+    // tick made them overlap the whole session; the real captures have 0x4DD
+    // 0xFE for one frame and 0x4EB 0x80 only after the request, so leave both
+    // frames untouched and let the head unit's own timing through.
     if (msg->identifier == CLIMATE_REQUEST_FRAME_ID
             || msg->identifier == CLIMATE_WAKE_FRAME_ID) {
         // too short to rewrite safely; block rather than pass the HU's copy on
