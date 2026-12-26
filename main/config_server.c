@@ -1592,6 +1592,20 @@ char *config_server_get_status_json(bool remove_sensitive_info)
 	if (cabin_status.auto_valid) {
 		cJSON_AddBoolToObject(root, "climate_auto_on", cabin_status.auto_on);
 	}
+	cJSON_AddBoolToObject(root, "climate_cabin_temp_valid",
+			cabin_status.cabin_temp_valid);
+	if (cabin_status.cabin_temp_valid) {
+		cJSON_AddNumberToObject(root, "climate_cabin_temp_c",
+				cabin_status.cabin_temp_tenths / 10.0);
+		cJSON_AddNumberToObject(root, "climate_cabin_temp2_c",
+				cabin_status.cabin_temp2_tenths / 10.0);
+	}
+	cJSON_AddBoolToObject(root, "climate_outside_temp_valid",
+			cabin_status.outside_temp_valid);
+	if (cabin_status.outside_temp_valid) {
+		cJSON_AddNumberToObject(root, "climate_outside_temp_c",
+				cabin_status.outside_temp_tenths / 10.0);
+	}
 
 	// car identified from CAN this session; the web UI filters the buttons
 	// by it when the vehicle setting is "auto"

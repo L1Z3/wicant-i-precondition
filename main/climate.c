@@ -127,6 +127,7 @@ static can_bus_t climate_tmu_bus(void)
 #define CLIMATE_POWER_STATUS_IONIQ6_FRAME_ID 0x00C03503U
 #define CLIMATE_POWER_STATUS_MASK 0x0FU
 #define CLIMATE_POWER_STATUS_ASLEEP 0x00U
+#define CLIMATE_POWER_STATUS_ON_NOT_READY 0x02U
 
 // The car announces the cabin setpoint the way its own ECUs do: the telematics
 // frame 0x39B carries it in byte 1, the VCU re-broadcasts it on M-CAN in 0x2AC
@@ -153,6 +154,12 @@ static can_bus_t climate_tmu_bus(void)
 #define CLIMATE_AWAKE_CLASS0_TICK (CLIMATE_AWAKE_LEAD_TICKS + 22U)
 #define CLIMATE_AWAKE_REQUEST_TICK \
     (CLIMATE_AWAKE_LEAD_TICKS + CLIMATE_WAKE_LEAD_TICKS)
+// ON (Not Ready) takes the short class-3 lead: 1 s of idle/base, 9 s of
+// class-3 running, then class-0. The sequence is a little longer than the
+// sleeping start so the class-0 tail is actually sent.
+#define CLIMATE_ON_NOT_READY_CLASS0_TICK 230U
+#define CLIMATE_ON_NOT_READY_CLEAR_TICKS \
+    (CLIMATE_ON_NOT_READY_CLASS0_TICK + 40U)
 
 // 0x39B and 0x4DD run at 5 Hz during the session, 0x4F1 at 1 Hz.
 #define CLIMATE_SESSION_PERIOD_TICKS 5U
@@ -334,6 +341,9 @@ typedef struct {
     // inside the awake window: the car is awake, so the I-CAN announce uses
     // the running shape and no sleeping-car envelope is sent.
     bool car_awake;
+    // At sequence start the car reported ON (Not Ready), which accepts the
+    // short class-3 lead instead of the 12 s class-1 wake announce.
+    bool on_not_ready;
     // now_tick of the last head-unit 0x4F1 frame seen, from either bus.
     _Atomic uint32_t hu_4f1_last_tick;
     _Atomic bool hu_4f1_seen;
@@ -369,6 +379,15 @@ typedef struct {
     _Atomic bool cabin_auto_seen;
     _Atomic bool cabin_auto_on;
     _Atomic uint32_t cabin_auto_tick;
+    // 0x1B3 bytes 4 and 5 carry the in-car and second cabin temperatures, and
+    // 0x148 byte 5 the outside temperature; all use 0.5 C per count, -40 C.
+    _Atomic bool cabin_temp_seen;
+    _Atomic uint32_t cabin_temp_tick;
+    _Atomic int16_t cabin_temp_tenths;
+    _Atomic int16_t cabin_temp2_tenths;
+    _Atomic bool outside_temp_seen;
+    _Atomic uint32_t outside_temp_tick;
+    _Atomic int16_t outside_temp_tenths;
     // Retries already spent on the running sequence.
     uint8_t retries;
     // Set by the sender when can_send() rejects a frame; tick-only.
@@ -426,10 +445,13 @@ static void send_frame_on(can_bus_t bus, uint32_t identifier,
     packet.identifier = identifier;
     packet.data_length_code = 8U;
     memcpy(packet.data, data, 8U);
-    if (can_send(bus, &packet, 1) != ESP_OK) {
+    const esp_err_t err = can_send(bus, &packet, 1);
+    if (err != ESP_OK) {
         if (!climate.tx_failed) {
-            ESP_LOGE(TAG, "remote command: CAN send failed on bus %d",
-                     (int)bus);
+            ESP_LOGE(TAG,
+                     "remote command: CAN send failed on bus %d frame 0x%03lX "
+                     "result %d",
+                     (int)bus, (unsigned long)identifier, (int)err);
         }
         climate.tx_failed = true;
     }
@@ -765,6 +787,10 @@ static void send_session_frames(const climate_command_t *command, uint32_t tick)
             // Lock and unlock are M-CAN only; leave the car's I-CAN
             // heartbeat to the telematics unit so the two never interleave.
         } else if (command_id(command) == CLIMATE_CMD_START
+                   && climate.on_not_ready) {
+            // The ON (Not Ready) start drives 0x39B from climate_tick()
+            // itself, on its own 5-tick grid.
+        } else if (command_id(command) == CLIMATE_CMD_START
                    && tick < CLIMATE_TRAILER_TICK) {
             if (!climate.car_awake) {
                 const uint8_t cls = (tick < CLIMATE_WAKE_LEAD_TICKS)
@@ -869,7 +895,7 @@ static void note_climate_state(const twai_message_t *msg) {
         return;
     }
     uint8_t state = 0U;
-    if (msg->data[0] == 0x04U && msg->data[1] == 0x01U) {
+    if ((msg->data[0] & 0x04U) != 0U && msg->data[1] == 0x01U) {
         state = 1U;
     } else if (msg->data[0] == 0x00U && msg->data[1] == 0x02U) {
         state = 2U;
@@ -917,6 +943,32 @@ static void note_cabin_state(const twai_message_t *msg) {
                               memory_order_relaxed);
         atomic_store_explicit(&climate.cabin_auto_seen, true,
                               memory_order_relaxed);
+    } else if (msg->identifier == 0x1B3U && msg->data_length_code >= 8U) {
+        if (msg->data[5] != 0xFFU && msg->data[4] != 0xFFU) {
+            atomic_store_explicit(
+                &climate.cabin_temp_tenths,
+                (int16_t)((uint16_t)msg->data[5] * 5U - 400U),
+                memory_order_relaxed);
+            atomic_store_explicit(
+                &climate.cabin_temp2_tenths,
+                (int16_t)((uint16_t)msg->data[4] * 5U - 400U),
+                memory_order_relaxed);
+            atomic_store_explicit(&climate.cabin_temp_tick, now,
+                                  memory_order_relaxed);
+            atomic_store_explicit(&climate.cabin_temp_seen, true,
+                                  memory_order_relaxed);
+        }
+    } else if (msg->identifier == 0x148U && msg->data_length_code >= 8U) {
+        if (msg->data[5] != 0xFFU) {
+            atomic_store_explicit(
+                &climate.outside_temp_tenths,
+                (int16_t)((uint16_t)msg->data[5] * 5U - 400U),
+                memory_order_relaxed);
+            atomic_store_explicit(&climate.outside_temp_tick, now,
+                                  memory_order_relaxed);
+            atomic_store_explicit(&climate.outside_temp_seen, true,
+                                  memory_order_relaxed);
+        }
     }
 }
 
@@ -947,6 +999,20 @@ static bool car_power_status_awake(uint32_t now) {
            && (now - last) < CLIMATE_AWAKE_TICKS;
 }
 
+static bool car_power_status_on_not_ready(uint32_t now) {
+    if (!atomic_load_explicit(&climate.power_status_seen,
+                              memory_order_acquire)) {
+        return false;
+    }
+    const uint32_t last =
+        atomic_load_explicit(&climate.power_status_last_tick,
+                             memory_order_relaxed);
+    const uint8_t state =
+        atomic_load_explicit(&climate.power_status_state, memory_order_relaxed);
+    return state == CLIMATE_POWER_STATUS_ON_NOT_READY
+           && (now - last) < CLIMATE_AWAKE_TICKS;
+}
+
 // Start a fresh attempt at the queued command. `retry` keeps the retry budget;
 // a new command resets it.
 static void begin_command(uint32_t now, bool retry) {
@@ -964,6 +1030,8 @@ static void begin_command(uint32_t now, bool retry) {
         atomic_load_explicit(&climate.hu_4f1_seen, memory_order_relaxed)
         && (now - hu_last) < CLIMATE_AWAKE_TICKS
         && car_power_status_awake(now);
+    climate.on_not_ready =
+        climate.car_awake && car_power_status_on_not_ready(now);
     if (!retry) {
         climate.retries = 0U;
         ESP_LOGI(TAG, "remote command: replaying %s", current_command()->label);
@@ -993,6 +1061,12 @@ void climate_tick(void) {
     const climate_command_t *command = current_command();
     uint32_t t = atomic_fetch_add_explicit(
         &climate.tick, 1U, memory_order_relaxed);
+    const uint32_t sequence_ticks =
+        climate.on_not_ready ? CLIMATE_ON_NOT_READY_CLASS0_TICK
+                             : CLIMATE_SEQUENCE_TICKS;
+    const uint32_t clear_ticks =
+        climate.on_not_ready ? CLIMATE_ON_NOT_READY_CLEAR_TICKS
+                             : CLIMATE_CLEAR_TICKS;
 
     if (command_id(command) == CLIMATE_CMD_CHARGE_START) {
         send_charge_start_frame(t);
@@ -1013,7 +1087,23 @@ void climate_tick(void) {
     // idle for 0.8 s, and one class-0 phase-0x10 before the request.
     if (command_id(command) == CLIMATE_CMD_START && climate.car_awake) {
         send_wake_frame();
-        if (t < CLIMATE_AWAKE_REQUEST_TICK) {
+        if (climate.on_not_ready) {
+            if (t < CLIMATE_WAKE_LEAD_TICKS) {
+                if (t == CLIMATE_WAKE_LEAD_TICKS - 1U) {
+                    send_tmu(0x50U, climate.setpoint_raw, 0x03U, 0x10U);
+                } else if ((t % CLIMATE_SESSION_PERIOD_TICKS) == 0U) {
+                    send_tmu(0x00U, 0x00U, 0x03U, 0x10U);
+                }
+                return;
+            }
+            if ((t % CLIMATE_SESSION_PERIOD_TICKS) == 0U) {
+                if (t < 230U) {
+                    send_tmu(0x50U, climate.setpoint_raw, 0x03U, 0x10U);
+                } else {
+                    send_tmu(0x50U, climate.setpoint_raw, 0x00U, 0x00U);
+                }
+            }
+        } else if (t < CLIMATE_AWAKE_REQUEST_TICK) {
             if (t < CLIMATE_AWAKE_LEAD_TICKS) {
                 if (t >= 3U
                         && (t % CLIMATE_SESSION_PERIOD_TICKS) == 3U) {
@@ -1036,8 +1126,9 @@ void climate_tick(void) {
                 send_tmu(0x00U, 0x00U, 0x00U, 0x10U);
             }
             return;
+        } else {
+            t -= CLIMATE_AWAKE_LEAD_TICKS;
         }
-        t -= CLIMATE_AWAKE_LEAD_TICKS;
     } else if (command_id(command) == CLIMATE_CMD_START) {
         if (t < CLIMATE_PREWAKE_TICKS) {
             if (t < CLIMATE_BURST_TICKS
@@ -1104,7 +1195,7 @@ void climate_tick(void) {
             send_climate_frame(CLIMATE_OPCODE_FRAME_ID, trailer_data);
         }
         send_session_frames(command, t);
-    } else if (t < CLIMATE_SEQUENCE_TICKS) {
+    } else if (t < sequence_ticks) {
         if (command_id(command) == CLIMATE_CMD_START) {
             if (t >= CLIMATE_SEAT_REQUEST_TICK
                     && t < CLIMATE_SEAT_APPLY_TICK) {
@@ -1115,7 +1206,7 @@ void climate_tick(void) {
             }
         }
         send_session_frames(command, t);
-    } else if (t < CLIMATE_CLEAR_TICKS) {
+    } else if (t < clear_ticks) {
         // close the session the way the head unit does, so the car does not
         // think a remote request is still open; a stop is I-CAN only
         if (command_id(command) != CLIMATE_CMD_STOP) {
@@ -1238,6 +1329,12 @@ fwd_result_t climate_fwd_hook(twai_message_t *msg, can_bus_t fwd_bus) {
         // The head unit starts the same remote command on its own as soon as
         // the request reaches it; suppress its copy so the car sees one.
         return FWD_BLOCK;
+    }
+    if (command_id(current_command()) == CLIMATE_CMD_STOP) {
+        // A stop is this telegram and nothing else. Rewriting the head unit's
+        // 0x4F1/0x4DD/0x4EB heartbeats to the start-session markers here would
+        // reopen the session the stop is trying to close.
+        return FWD_PASSTHROUGH;
     }
     if (msg->identifier == CLIMATE_WAKE_FRAME_ID
             && msg->data_length_code >= 2U) {
@@ -1475,6 +1572,19 @@ bool climate_get_cabin_status(climate_cabin_status_t *out) {
         fan_seen && (now - fan_tick) < CLIMATE_CABIN_STALE_TICKS;
     const bool auto_fresh =
         auto_seen && (now - auto_tick) < CLIMATE_CABIN_STALE_TICKS;
+    const bool temp_seen =
+        atomic_load_explicit(&climate.cabin_temp_seen, memory_order_relaxed);
+    const uint32_t temp_tick =
+        atomic_load_explicit(&climate.cabin_temp_tick, memory_order_relaxed);
+    const bool temp_fresh =
+        temp_seen && (now - temp_tick) < CLIMATE_CABIN_STALE_TICKS;
+    const bool outside_seen =
+        atomic_load_explicit(&climate.outside_temp_seen, memory_order_relaxed);
+    const uint32_t outside_tick =
+        atomic_load_explicit(&climate.outside_temp_tick,
+                             memory_order_relaxed);
+    const bool outside_fresh =
+        outside_seen && (now - outside_tick) < CLIMATE_CABIN_STALE_TICKS;
 
     if (sp_fresh) {
         const uint32_t packed =
@@ -1511,6 +1621,19 @@ bool climate_get_cabin_status(climate_cabin_status_t *out) {
         out->auto_on = atomic_load_explicit(&climate.cabin_auto_on,
                                             memory_order_relaxed);
     }
+    if (temp_fresh) {
+        out->cabin_temp_valid = true;
+        out->cabin_temp_tenths = atomic_load_explicit(
+            &climate.cabin_temp_tenths, memory_order_relaxed);
+        out->cabin_temp2_valid = true;
+        out->cabin_temp2_tenths = atomic_load_explicit(
+            &climate.cabin_temp2_tenths, memory_order_relaxed);
+    }
+    if (outside_fresh) {
+        out->outside_temp_valid = true;
+        out->outside_temp_tenths = atomic_load_explicit(
+            &climate.outside_temp_tenths, memory_order_relaxed);
+    }
     out->valid = mode_fresh || sp_fresh || fan_fresh || auto_fresh;
     return out->valid;
 }
@@ -1538,10 +1661,15 @@ bool climate_get_status(char *out, size_t len) {
         } else {
             uint32_t total_ticks = (uint32_t)CLIMATE_CLEAR_TICKS;
             if (current == CLIMATE_CMD_START) {
-                total_ticks += climate.car_awake ? CLIMATE_AWAKE_LEAD_TICKS
-                                                 : CLIMATE_PREWAKE_TICKS;
-                if (!climate.car_awake) {
-                    total_ticks += CLIMATE_BURST_TICKS;
+                if (climate.on_not_ready) {
+                    total_ticks = CLIMATE_ON_NOT_READY_CLEAR_TICKS;
+                } else {
+                    total_ticks += climate.car_awake
+                                       ? CLIMATE_AWAKE_LEAD_TICKS
+                                       : CLIMATE_PREWAKE_TICKS;
+                    if (!climate.car_awake) {
+                        total_ticks += CLIMATE_BURST_TICKS;
+                    }
                 }
             } else if (current == CLIMATE_CMD_CHARGE_STOP) {
                 total_ticks = CLIMATE_CHARGE_STOP_END_TICK;

@@ -96,6 +96,12 @@ typedef struct {
     uint8_t fan_level;
     bool auto_valid;
     bool auto_on;
+    bool cabin_temp_valid;
+    int16_t cabin_temp_tenths;
+    bool cabin_temp2_valid;
+    int16_t cabin_temp2_tenths;
+    bool outside_temp_valid;
+    int16_t outside_temp_tenths;
 } climate_cabin_status_t;
 
 bool climate_get_cabin_status(climate_cabin_status_t *out);

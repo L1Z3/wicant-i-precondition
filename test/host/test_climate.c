@@ -157,7 +157,10 @@ static bool run_start_for_awake_check(void) {
     climate_tick();
     CHECK(climate_get_status(status, sizeof(status)));
     const bool awake = strstr(status, "(awake)") != NULL;
-    CHECK_MSG(strstr(status, awake ? "/20.3 s" : "/11.4 s") != NULL,
+    const bool short_lead = strstr(status, "/10.8 s") != NULL;
+    CHECK_MSG(strstr(status,
+                     awake ? (short_lead ? "/10.8 s" : "/20.3 s")
+                           : "/11.4 s") != NULL,
               "unexpected status: %s", status);
     run_current_sequence();
     return awake;
@@ -578,6 +581,60 @@ static void suite_awake_gate(void) {
     sent_count = 0U;
 }
 
+// ON (Not Ready) accepts the short class-3 lead instead of the 12 s class-1
+// wake announce: five base frames at 5 Hz, class-3 running from 1 s through
+// 9 s, and class-0 after that.
+static void suite_start_on_not_ready(void) {
+    age_out_awake_window();
+    const size_t before = sent_count;
+    feed_head_unit();
+    feed_power_status(0x038U, 0x02U, CAN_BUS_1);
+    CHECK(request_command(0) == ESP_OK);
+    for (size_t tick = 0; tick < CLIMATE_TEST_TICKS; tick++) {
+        climate_tick();
+    }
+
+    size_t base = 0, class3_running = 0, class0_running = 0, class1 = 0;
+    size_t requests = 0, applies = 0, envelope = 0;
+    for (size_t i = before; i < sent_count; i++) {
+        if (sent[i].id == 0x4A2U) {
+            if (payload_is(i, 0x4A2U, request_payload_c3)) {
+                requests++;
+            } else if (payload_is(i, 0x4A2U, apply_payload_c3)) {
+                applies++;
+            } else if (memcmp(sent[i].data, session_open_payload, 8U) == 0
+                    || memcmp(sent[i].data, session_commit_payload, 8U) == 0) {
+                envelope++;
+            }
+        } else if (sent[i].id == 0x39BU) {
+            if (sent[i].data[5] == 0x01U) {
+                class1++;
+            } else if (sent[i].data[0] == 0x00U
+                    && sent[i].data[5] == 0x03U
+                    && sent[i].data[6] == 0x10U) {
+                base++;
+            } else if (sent[i].data[0] == 0x50U
+                    && sent[i].data[5] == 0x03U
+                    && sent[i].data[6] == 0x10U) {
+                class3_running++;
+            } else if (sent[i].data[0] == 0x50U
+                    && sent[i].data[5] == 0x00U
+                    && sent[i].data[6] == 0x00U) {
+                class0_running++;
+            }
+        }
+    }
+    CHECK(class1 == 0U);
+    CHECK(base == 5U);
+    CHECK(class3_running > 0U);
+    CHECK(class0_running > 0U);
+    CHECK(envelope == 0U);
+    CHECK(requests == 3U);
+    CHECK(applies == 3U);
+    CHECK(!climate_is_active());
+    sent_count = 0U;
+}
+
 // A stop is the telematics telegram on the I-CAN and nothing else: no 0x4A2,
 // no 0x0C7, no 0x4DD. 0x39B runs class 0x01 phase 0x10 for three seconds, then
 // class 0x03 phase 0x10 for one, then class 0x03 phase 0x14, and the car is off
@@ -585,6 +642,16 @@ static void suite_awake_gate(void) {
 static void suite_stop(void) {
     const size_t before = sent_count;
     CHECK(request_command(1) == ESP_OK);
+    twai_message_t hu_keepalive = {0};
+    hu_keepalive.identifier = 0x4F1U;
+    hu_keepalive.data_length_code = 8U;
+    hu_keepalive.data[1] = 0xC0U;
+    CHECK(climate_fwd_hook(&hu_keepalive, CAN_BUS_1) == FWD_PASSTHROUGH);
+    CHECK(hu_keepalive.data[1] == 0xC0U);
+    twai_message_t hu_request = {0};
+    hu_request.identifier = 0x4A2U;
+    hu_request.data_length_code = 8U;
+    CHECK(climate_fwd_hook(&hu_request, CAN_BUS_1) == FWD_BLOCK);
     for (size_t tick = 0; tick < CLIMATE_TEST_TICKS; tick++) {
         climate_tick();
     }
@@ -1190,6 +1257,20 @@ static void suite_cabin_state(void) {
     CHECK(!status.on);
     CHECK(!status.setpoint_valid);
 
+    const uint8_t temps[8] = {0x1CU, 0x33U, 0x00U, 0x04U,
+                              0x60U, 0x5AU, 0x55U, 0x55U};
+    const uint8_t outside[8] = {0x00U, 0x00U, 0x00U, 0x00U,
+                                0x00U, 0x5CU, 0x00U, 0x00U};
+    feed_cabin_state(0x1B3U, temps);
+    feed_cabin_state(0x148U, outside);
+    CHECK(climate_get_cabin_status(&status));
+    CHECK(status.cabin_temp_valid);
+    CHECK(status.cabin_temp_tenths == 50);
+    CHECK(status.cabin_temp2_valid);
+    CHECK(status.cabin_temp2_tenths == 80);
+    CHECK(status.outside_temp_valid);
+    CHECK(status.outside_temp_tenths == 60);
+
     for (int i = 0; i < 60; i++) {
         climate_tick();
     }
@@ -1197,6 +1278,8 @@ static void suite_cabin_state(void) {
     CHECK(!status.valid);
     CHECK(!status.fan_valid);
     CHECK(!status.auto_valid);
+    CHECK(!status.cabin_temp_valid);
+    CHECK(!status.outside_temp_valid);
 }
 
 int main(void) {
@@ -1206,6 +1289,7 @@ int main(void) {
     suite_blocking_window();
     suite_start_sleeping();
     suite_start_awake();
+    suite_start_on_not_ready();
     suite_awake_gate();
     suite_stop();
     suite_charge();

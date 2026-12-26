@@ -656,6 +656,14 @@
                     <td><div id="cabin_temp_status">Not available&nbsp;</div></td>
                 </tr>
                 <tr>
+                    <td>Cabin Temperature 2:</td>
+                    <td><div id="climate_cabin_temp2_status">Waiting for CAN data&nbsp;</div></td>
+                </tr>
+                <tr>
+                    <td>Outside Temperature:</td>
+                    <td><div id="climate_outside_temp_status">Waiting for CAN data&nbsp;</div></td>
+                </tr>
+                <tr>
                     <td>Climate:</td>
                     <td><div id="climate_state_status">Waiting for CAN data&nbsp;</div></td>
                 </tr>
@@ -3064,11 +3072,27 @@ function loadAutoTable(jsonData) {
 				document.getElementById("door_open_status").textContent = "Waiting for CAN data";
 				document.getElementById("hood_status").textContent = "Waiting for CAN data";
 			}
-			if (obj.cabin_temp_valid) {
+			if (obj.climate_cabin_temp_valid) {
+				document.getElementById("cabin_temp_status").textContent =
+					formatBatteryTemperature(obj.climate_cabin_temp_c, obj.battery_temp_unit);
+				document.getElementById("climate_cabin_temp2_status").textContent =
+					formatBatteryTemperature(obj.climate_cabin_temp2_c, obj.battery_temp_unit);
+			} else if (obj.cabin_temp_valid) {
 				document.getElementById("cabin_temp_status").textContent =
 					`${formatBatteryTemperature(obj.cabin_temp_c, obj.battery_temp_unit)}; (${formatAge(obj.cabin_temp_age_ms)} ago)`;
+				document.getElementById("climate_cabin_temp2_status").textContent =
+					"Waiting for CAN data";
 			} else {
 				document.getElementById("cabin_temp_status").textContent = "Not available on this vehicle";
+				document.getElementById("climate_cabin_temp2_status").textContent =
+					"Waiting for CAN data";
+			}
+			if (obj.climate_outside_temp_valid) {
+				document.getElementById("climate_outside_temp_status").textContent =
+					formatBatteryTemperature(obj.climate_outside_temp_c, obj.battery_temp_unit);
+			} else {
+				document.getElementById("climate_outside_temp_status").textContent =
+					"Waiting for CAN data";
 			}
 			if (obj.climate_state_valid) {
 				document.getElementById("climate_state_status").textContent =
