@@ -22,6 +22,9 @@
  * image for another board variant is refused the same way. Nothing here is
  * heap until a transfer starts. tools/ble_ota/ble_ota.py is a desktop client.
  */
+#include "hw_config.h"
+
+#if HW_HAS_MCP2518FD
 #include "ble_ota.h"
 
 #include <stdio.h>
@@ -236,3 +239,4 @@ void ble_ota_cancel(void)
 	esp_ota_abort(s_handle);
 	s_active = false;
 }
+#endif
