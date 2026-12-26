@@ -84,8 +84,9 @@ bool climate_charge_active(void);
 
 // Cabin state decoded from the DATC broadcasts. `on` follows 0x380's zone
 // setpoints, with 0x146 byte 5 as the early on/off edge. `fan_level` is the
-// 0..15 field in 0x149 byte 3 bits 2..5. `auto_on` follows 0x42A byte 3:
-// 0x04 while automatic mode is running, 0x01 while it is off.
+// 0..15 field in 0x149 byte 3 bits 2..5. `auto_on` follows 0x42A byte 3
+// bits 0..2 (DATC_MltAutoBlrTxt): 2 LOW, 3 MEDIUM and 4 HIGH are automatic
+// mode running; 1 is Blank (off).
 typedef struct {
     bool valid;
     bool on;

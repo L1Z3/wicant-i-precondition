@@ -907,8 +907,9 @@ static void note_cabin_state(const twai_message_t *msg) {
         atomic_store_explicit(&climate.cabin_fan_seen, true,
                               memory_order_relaxed);
     } else if (msg->identifier == 0x42AU && msg->data_length_code >= 4U) {
+        const uint8_t auto_level = (uint8_t)(msg->data[3] & 0x07U);
         atomic_store_explicit(&climate.cabin_auto_on,
-                              msg->data[3] == 0x04U,
+                              auto_level >= 2U && auto_level <= 4U,
                               memory_order_relaxed);
         atomic_store_explicit(&climate.cabin_auto_tick, now,
                               memory_order_relaxed);

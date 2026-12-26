@@ -1148,27 +1148,29 @@ static void suite_cabin_state(void) {
                                 0x00U, 0x05U, 0x00U, 0x00U};
     const uint8_t fan_high[8] = {0x00U, 0x53U, 0x00U, 0xD0U,
                                  0x00U, 0x00U, 0x00U, 0x00U};
-    const uint8_t auto_on[8] = {0x1CU, 0x33U, 0x00U, 0x04U,
-                                0x00U, 0x10U, 0x00U, 0x00U};
-    const uint8_t auto_off[8] = {0x68U, 0x0DU, 0x01U, 0x01U,
-                                 0x00U, 0x10U, 0x00U, 0x00U};
+    uint8_t auto_frame[8] = {0x1CU, 0x33U, 0x00U, 0x04U,
+                             0x00U, 0x10U, 0x00U, 0x00U};
     climate_cabin_status_t status;
 
     feed_cabin_state(0x380U, setpoints);
     feed_cabin_state(0x146U, mode_on);
     feed_cabin_state(0x149U, fan_high);
-    feed_cabin_state(0x42AU, auto_on);
-    CHECK(climate_get_cabin_status(&status));
-    CHECK(status.valid);
-    CHECK(status.on);
-    CHECK(status.setpoint_valid);
-    CHECK(status.setpoint_tenths == 220U);
-    CHECK(status.fan_valid);
-    CHECK(status.fan_level == 4U);
-    CHECK(status.auto_valid);
-    CHECK(status.auto_on);
+    for (uint8_t auto_level = 2U; auto_level <= 4U; auto_level++) {
+        auto_frame[3] = auto_level;
+        feed_cabin_state(0x42AU, auto_frame);
+        CHECK(climate_get_cabin_status(&status));
+        CHECK(status.valid);
+        CHECK(status.on);
+        CHECK(status.setpoint_valid);
+        CHECK(status.setpoint_tenths == 220U);
+        CHECK(status.fan_valid);
+        CHECK(status.fan_level == 4U);
+        CHECK(status.auto_valid);
+        CHECK(status.auto_on);
+    }
 
-    feed_cabin_state(0x42AU, auto_off);
+    auto_frame[3] = 0x01U;
+    feed_cabin_state(0x42AU, auto_frame);
     CHECK(climate_get_cabin_status(&status));
     CHECK(status.auto_valid);
     CHECK(!status.auto_on);
