@@ -62,8 +62,33 @@ void can_disable(can_bus_t bus);
 // down is brought back. Until can_park().
 void can_lock_bridge(void);
 // Sleep: takes every bus down and unlocks MITM forwarding. No bus comes back
-// up until the board wakes, which is a restart.
-void can_park(void);
+// up until the board wakes, which is a restart. With wake_on_bus (EB-FD only),
+// traffic on either bus then wakes the chip from light sleep; see
+// can_woke_on_traffic().
+void can_park(bool wake_on_bus);
+#if HW_HAS_MCP2518FD
+// Whether a bus taken down, by recovery too, stays able to wake the board
+// (the EB-FD's MCP2518FD). can_park(true) sets it; setting it early covers a
+// bus that recovery has taken down when sleep comes.
+void can_set_bus_wake(bool enable);
+// After a GPIO wake from light sleep, or a light sleep refused because a wake
+// pin was already low: whether bus traffic did it. False for bus 0's RX pin
+// held low for 1 ms, a bus stuck dominant that carries no traffic: that pin
+// then stops waking the board until it reads high again.
+bool can_woke_on_traffic(void);
+// Whether bus 0's RX pin is latched off as stuck: it's checked again, and
+// re-armed once released, on each can_park(true)
+bool can_wake_stuck(void);
+// Frames received on every bus since boot, queued or dropped: tells a quiet
+// bus from a live one
+uint32_t can_rx_frame_count(void);
+#else
+// Only the EB-FD's buses can wake the board (Smart Sleep)
+static inline void can_set_bus_wake(bool enable) { (void)enable; }
+static inline bool can_woke_on_traffic(void) { return false; }
+static inline bool can_wake_stuck(void) { return false; }
+static inline uint32_t can_rx_frame_count(void) { return 0; }
+#endif
 // An OTA upload: true holds every task-side send, and the stall scan, off the
 // TX slot spinlock while the flash writes park the other core; false gives TX
 // back. Reception keeps working either way. Any path that abandons an upload

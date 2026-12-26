@@ -440,6 +440,7 @@ int32_t config_server_get_port(void)
 
 static esp_err_t index_handler(httpd_req_t *req)
 {
+    sleep_mode_activity();
     httpd_resp_set_type(req, "text/html");
     
     const size_t homepage_size = homepage_end - homepage_start;
@@ -560,6 +561,7 @@ static int config_keep_stored_secrets(const char *body, size_t len, char **out)
 
 static esp_err_t store_config_handler(httpd_req_t *req)
 {
+    sleep_mode_activity();
     char *buf = NULL;
     size_t buf_size = req->content_len;
 
@@ -925,6 +927,7 @@ static esp_err_t load_car_config_handler(httpd_req_t *req)
 
 static esp_err_t system_reboot_handler(httpd_req_t *req)
 {
+    sleep_mode_activity();
 	const char *resp_str = "Configuration saved! Rebooting...";
     httpd_resp_send(req, resp_str, HTTPD_RESP_USE_STRLEN);
 
@@ -1514,6 +1517,7 @@ static async_resp_arg_t rsp_arg;
  */
 static esp_err_t ws_handler(httpd_req_t *req)
 {
+    sleep_mode_activity();
     if (req->method == HTTP_GET)
     {
 //        ESP_LOGI(TAG, "Handshake done, the new connection was opened");
@@ -1618,7 +1622,7 @@ static bool app_variant(const esp_app_desc_t *app, char *out, size_t out_len)
 }
 
 /* Handler to upload a file onto the server */
-static esp_err_t upload_post_handler(httpd_req_t *req)
+static esp_err_t upload_post_handler_impl(httpd_req_t *req)
 {
     char filepath[FILE_PATH_MAX];
     uint32_t total_size = 0;
@@ -1883,6 +1887,16 @@ static esp_err_t upload_post_handler(httpd_req_t *req)
 #endif
     httpd_resp_sendstr(req, "File uploaded successfully");
     return ESP_OK;
+}
+
+static esp_err_t upload_post_handler(httpd_req_t *req)
+{
+    sleep_mode_ota_busy(true);
+    esp_err_t ret = upload_post_handler_impl(req);
+    sleep_mode_ota_busy(false);
+    // The upload may have taken longer than the activity timeout.
+    sleep_mode_activity();
+    return ret;
 }
 
 static esp_err_t upload_car_data_handler(httpd_req_t *req)
@@ -2349,12 +2363,14 @@ static void config_server_load_cfg(char *cfg)
 	strcpy(device_config.ble_pass, key->valuestring);
 
 	key = cJSON_GetObjectItem(root,"sleep_status");
-	if(key == 0)
+	if(key == 0 || !cJSON_IsString(key))
 	{
 		goto config_error;
 	}
 
-	strcpy(device_config.sleep_status, key->valuestring);
+	// Stored as the page sent it, so copy with a bound. An unknown value
+	// reads as sleep disabled.
+	strlcpy(device_config.sleep_status, key->valuestring, sizeof(device_config.sleep_status));
 	ESP_LOGE(TAG, "device_config.sleep_status: %s", device_config.sleep_status);
 
 	key = cJSON_GetObjectItem(root,"ble_status");
@@ -2711,20 +2727,17 @@ static void config_server_load_cfg(char *cfg)
 	
 	//*****
 	key = cJSON_GetObjectItem(root,"sleep_time");
-	if(key == 0)
+	// Keep a whole number of minutes from 1 to 30 (the page's range), else 2
+	char *sleep_end = NULL;
+	long sleep_time = (key != 0 && cJSON_IsString(key)) ? strtol(key->valuestring, &sleep_end, 10) : 0;
+	if(sleep_end == NULL || sleep_end == key->valuestring || *sleep_end != '\0'
+		|| sleep_time < 1 || sleep_time > 30)
 	{
 		strcpy(device_config.sleep_time, "2");
 	}
 	else
 	{
-		uint32_t sleep_time = atoi(device_config.sleep_time);
-
-		if(sleep_time > 30 && sleep_time < 1)
-		{
-			strcpy(device_config.sleep_time, "2");
-		}
-
-		strcpy(device_config.sleep_time, key->valuestring);
+		strlcpy(device_config.sleep_time, key->valuestring, sizeof(device_config.sleep_time));
 	}
 
 	ESP_LOGE(TAG, "device_config.sleep_time: %s", device_config.sleep_time);
@@ -3182,6 +3195,10 @@ int8_t config_server_get_sleep_config(void)
 	else if(strcmp(device_config.sleep_status, "car_off") == 0)
 	{
 		return 2;
+	}
+	else if(strcmp(device_config.sleep_status, "smart") == 0)
+	{
+		return 3;
 	}
 	else if(strcmp(device_config.sleep_status, "disable") == 0)
 	{

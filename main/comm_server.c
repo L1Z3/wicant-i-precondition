@@ -39,6 +39,7 @@
 #include "types.h"
 #include "comm_server.h"
 #include "hw_config.h"
+#include "sleep_mode.h"
 
 #define TAG 		__func__
 
@@ -106,6 +107,7 @@ wait_skt_rx:
 		}
 		else
 		{
+			sleep_mode_activity();
 			rx_buffer.dev_channel = DEV_WIFI;
 			rx_buffer.ucElement[rx_buffer.usLen] = 0; // Null-terminate whatever is received and treat it like a string
 //			ESP_LOGI(TAG, "Received %d bytes: %s", rx_buffer.usLen, rx_buffer.ucElement);
@@ -146,6 +148,7 @@ wait_skt_rx:
 		}
 		else
 		{
+			sleep_mode_activity();
 			rx_buffer.dev_channel = DEV_WIFI;
 			rx_buffer.ucElement[rx_buffer.usLen] = 0; // Null-terminate whatever is received and treat it like a string
 			xQueueSend( *xRX_Queue, ( void * ) &rx_buffer, portMAX_DELAY );
@@ -609,5 +612,4 @@ void tcp_server_resume(void)
 	vTaskResume(xtx_handle);
 	vTaskResume(xrx_handle);
 }
-
 
