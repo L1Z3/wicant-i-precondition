@@ -333,6 +333,14 @@ static void suite_blocking_window(void) {
     CHECK(climate_fwd_hook(&frame, CAN_BUS_1) == FWD_BLOCK);
     frame.identifier = 0x4F1U;
     CHECK(climate_fwd_hook(&frame, CAN_BUS_1) == FWD_BLOCK);
+    // A full head-unit keepalive is rewritten to the remote session window,
+    // and a frame that already carries D0 is not duplicated.
+    frame.data_length_code = 2U;
+    frame.data[1] = 0xF0U;
+    CHECK(climate_fwd_hook(&frame, CAN_BUS_1) == FWD_MODIFIED);
+    CHECK(frame.data[1] == 0xD0U);
+    CHECK(climate_fwd_hook(&frame, CAN_BUS_1) == FWD_PASSTHROUGH);
+    frame.data_length_code = 0U;
     // the head unit side is untouched, and so is every other frame
     frame.identifier = 0x4A2U;
     CHECK(climate_fwd_hook(&frame, CAN_BUS_0) == FWD_PASSTHROUGH);
@@ -629,8 +637,8 @@ static void suite_stop(void) {
 }
 
 // A charge start holds the telematics session open indefinitely. Its base,
-// F1, per-tick 0x4F1 D0 and 0x4DD schedule mirrors the Bluelink capture; a
-// charge stop
+// F1, 1 Hz 0x4F1 D0 and 0x4DD schedule mirrors the Bluelink capture; the head
+// unit's own 0x4F1 is rewritten to D0 by the forwarding hook. A charge stop
 // preempts it and closes the session with the class-0x43 and class-3 tail.
 static void suite_charge(void) {
     const size_t charge_stop_ticks = 108U; // 4.3 s at 40 ms
@@ -693,7 +701,7 @@ static void suite_charge(void) {
             }
         }
     }
-    CHECK(d0 == 60U);
+    CHECK(d0 == 5U);
     CHECK(base == 5U);
     CHECK(f1 == 7U);
     CHECK(state == 7U);

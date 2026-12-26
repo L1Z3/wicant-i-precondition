@@ -442,25 +442,18 @@ static void can_rx_task(void *pvParameters)
                     fwd_result = precondition_fwd_hook(&fwd_msg, fwd_bus);
                     fwd_wanted = (fwd_result != FWD_BLOCK);
                 }
-                else if (fwd_mode == FWD_MODE_PARALLEL)
+                else
                 {
-                    // Parallel mode and single-bus builds: no bridging; inject a
-                    // modified duplicate alongside the original, on the bus it
-                    // arrived on.
+                    // Parallel and independent modes (and single-bus builds):
+                    // no bridging; inject a modified duplicate alongside the
+                    // original, on the bus it arrived on. Independent still
+                    // lets the hooks rewrite a competing frame (for example
+                    // the head unit's 0x4F1 keepalive during a remote session).
                     // precondition_fwd_hook only modifies CAR_BUS-bound frames,
                     // so bus 1 traffic is left alone.
                     fwd_bus = rx_bus;
                     fwd_result = precondition_fwd_hook(&fwd_msg, fwd_bus);
                     fwd_wanted = (fwd_result == FWD_MODIFIED);
-                }
-                else
-                {
-                    // Independent mode: the two buses are unrelated channels.
-                    // Nothing is forwarded and nothing is rewritten; a frame is
-                    // streamed to the host and injected only when the host asks
-                    // for it by CAN id on a chosen bus.
-                    fwd_bus = rx_bus;
-                    fwd_wanted = false;
                 }
                 if (fwd_wanted)
                 {
