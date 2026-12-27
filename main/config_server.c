@@ -1875,8 +1875,13 @@ static esp_err_t upload_post_handler_impl(httpd_req_t *req)
         {
             ESP_LOGE(TAG, "Couldn't erase the refused firmware (%s)", esp_err_to_name(erase_err));
         }
+        if (xTimerStart(xrestartTimer, pdMS_TO_TICKS(100)) != pdPASS)
+        {
+            ESP_LOGE(TAG, "Couldn't schedule reboot after refusing firmware; restart manually");
+            can_resume(CAN_UPLOAD_WEB);
+            sleep_mode_ota_busy(SLEEP_MODE_OTA_WEB, false);
+        }
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, msg);
-        xTimerStart(xrestartTimer, 0);
         return ESP_FAIL;
     }
 
@@ -1890,7 +1895,15 @@ static esp_err_t upload_post_handler_impl(httpd_req_t *req)
         return ESP_FAIL;
     }
 
-    xTimerStart( xrestartTimer, 0 );
+    if (xTimerStart(xrestartTimer, pdMS_TO_TICKS(100)) != pdPASS)
+    {
+        ESP_LOGE(TAG, "Couldn't schedule reboot after upload; image installed, restart manually");
+        can_resume(CAN_UPLOAD_WEB);
+        sleep_mode_ota_busy(SLEEP_MODE_OTA_WEB, false);
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
+                            "Firmware installed, but the reboot could not be scheduled; reboot manually");
+        return ESP_FAIL;
+    }
 
     /* Redirect onto root to see the updated file list */
     httpd_resp_set_status(req, "303 See Other");

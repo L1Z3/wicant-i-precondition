@@ -80,15 +80,26 @@ static void reboot_cb(void *arg)
 	esp_restart();
 }
 
-static void schedule_reboot(void)
+static bool schedule_reboot(void)
 {
-	const esp_timer_create_args_t args = { .callback = reboot_cb, .name = "ble_ota_reboot" };
-	if (s_reboot_timer == NULL && esp_timer_create(&args, &s_reboot_timer) != ESP_OK)
+	if (s_reboot_timer == NULL)
 	{
-		esp_restart();
+		const esp_timer_create_args_t args = { .callback = reboot_cb, .name = "ble_ota_reboot" };
+		esp_err_t err = esp_timer_create(&args, &s_reboot_timer);
+		if (err != ESP_OK)
+		{
+			ESP_LOGE(TAG, "esp_timer_create failed (%s)", esp_err_to_name(err));
+			return false;
+		}
 	}
 	// Long enough for the reply to go out first.
-	esp_timer_start_once(s_reboot_timer, 500 * 1000);
+	esp_err_t err = esp_timer_start_once(s_reboot_timer, 500 * 1000);
+	if (err != ESP_OK && err != ESP_ERR_INVALID_STATE)
+	{
+		ESP_LOGE(TAG, "esp_timer_start_once failed (%s)", esp_err_to_name(err));
+		return false;
+	}
+	return true;
 }
 
 /* The board variant in an image's name, the field after "wican-fw_", as
@@ -211,8 +222,13 @@ static const char *ble_ota_finish(void)
 		ESP_LOGE(TAG, "esp_ota_set_boot_partition failed (%s)", esp_err_to_name(err));
 		return "XOB:ERR,FINISH";
 	}
+	if (!schedule_reboot())
+	{
+		can_resume(CAN_UPLOAD_BLE);
+		sleep_mode_ota_busy(SLEEP_MODE_OTA_BLE, false);
+		return "XOB:ERR,REBOOT";
+	}
 	ESP_LOGW(TAG, "image accepted; rebooting");
-	schedule_reboot();
 	return "XOB:DONE";
 }
 
