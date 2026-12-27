@@ -212,12 +212,12 @@ static int64_t lock_log_us[CAN_BUS_COUNT];
 static int64_t lock_retry_at_us[CAN_BUS_COUNT];
 static uint8_t lock_retry_backoff[CAN_BUS_COUNT];
 
-// Set for the length of a flash write (can_quiet_tx). Every esp_ota_write()
-// parks the other core with its caches and interrupts off, and a task that
-// spins on tx_slot_mux (the portENTER_CRITICAL in can_send_frame) across such
-// a park can stay there past the 300 ms interrupt watchdog, resetting the chip
-// in the middle of an upload. Receiving stays up (CONFIG_TWAI_ISR_CACHE_SAFE);
-// sending waits for the upload to end.
+// Set by can_suspend() for the uploaded hold. Every esp_ota_write() parks the
+// other core with its caches and interrupts off, and a task that spins on
+// tx_slot_mux (the portENTER_CRITICAL in can_send_frame) across such a park
+// can stay there past the 300 ms interrupt watchdog, resetting the chip in
+// the middle of an upload. Receiving stays up (CONFIG_TWAI_ISR_CACHE_SAFE);
+// sending stays off the slot lock until can_resume() releases the hold.
 static bool tx_quiet;
 
 static bool can_disable_node(can_bus_t bus);
@@ -1086,6 +1086,7 @@ bool can_suspend(can_upload_owner_t owner)
 	// it finish first, then can_enable() sees the hold). The MITM lock stays
 	// set: clients keep seeing locked buses and the config stays frozen.
 	suspend_owner = owner;
+	__atomic_store_n(&tx_quiet, true, __ATOMIC_RELAXED);
 	ESP_LOGI(TAG, "buses suspended for an upload");
 	suspend_enabled = 0;
 	for (int bus = 0; bus < CAN_BUS_COUNT; bus++)
@@ -1111,6 +1112,7 @@ void can_resume(can_upload_owner_t owner)
 	{
 		// Sleep got the buses while the upload held them; it only clears
 		// those on a restart
+		__atomic_store_n(&tx_quiet, false, __ATOMIC_RELAXED);
 		return;
 	}
 	for (int bus = 0; bus < CAN_BUS_COUNT; bus++)
@@ -1120,6 +1122,7 @@ void can_resume(can_upload_owner_t owner)
 			can_enable((can_bus_t)bus);
 		}
 	}
+	__atomic_store_n(&tx_quiet, false, __ATOMIC_RELAXED);
 	ESP_LOGI(TAG, "buses resumed after upload");
 }
 
@@ -1164,25 +1167,6 @@ bool can_woke_on_traffic(void)
 	return false;
 }
 #endif
-
-// Quiesces CAN TX for the length of a flash write (an OTA upload). The nodes
-// stay up, so reception keeps working, but can_send_frame() returns before it
-// takes tx_slot_mux and the stall scan stays out of it too: a task parked on
-// that spinlock while the flash operation has the other core stopped with its
-// caches off trips the interrupt watchdog (see tx_quiet). Every path that
-// abandons an upload must clear it; a completed upload reboots.
-void can_quiet_tx(bool quiet)
-{
-	__atomic_store_n(&tx_quiet, quiet, __ATOMIC_RELAXED);
-	if (quiet)
-	{
-		ESP_LOGI(TAG, "CAN TX quiesced for an upload");
-	}
-	else
-	{
-		ESP_LOGI(TAG, "CAN TX back on");
-	}
-}
 
 void can_lock_bridge(void)
 {

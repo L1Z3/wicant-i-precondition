@@ -101,11 +101,6 @@ static inline bool can_woke_on_traffic(void) { return false; }
 static inline bool can_wake_stuck(void) { return false; }
 static inline uint32_t can_rx_frame_count(void) { return 0; }
 #endif
-// An OTA upload: true holds every task-side send, and the stall scan, off the
-// TX slot spinlock while the flash writes park the other core; false gives TX
-// back. Reception keeps working either way. Any path that abandons an upload
-// must clear it.
-void can_quiet_tx(bool quiet);
 // So clients can tell a refused change from one that took
 bool can_bridge_locked(void);
 void can_set_silent(can_bus_t bus, uint8_t flag);

@@ -1634,11 +1634,11 @@ static esp_err_t upload_post_handler_impl(httpd_req_t *req)
     /* MITM forwarding holds the buses: can_disable() refuses while the bridge
      * is locked, so the upload takes them down with can_suspend(), which works
      * in every forwarding mode and keeps recovery retries from bringing them
-     * back. The flash writes below park the other core with its caches off,
-     * and a task spinning on the TX slot lock across that park trips the
-     * interrupt watchdog, so TX is quiesced too (can_quiet_tx). Every path
-     * that abandons the upload calls can_resume() and turns TX back on; a
-     * completed or refused upload reboots while still held. */
+     * back. The flash writes below park the other core with its caches off;
+     * can_suspend() also keeps TX off the slot lock for the whole window, and
+     * can_resume() restores the buses and TX. Every path that abandons the
+     * upload releases the hold; a completed or refused upload reboots while
+     * still held. */
     /* Skip leading "/upload" from URI to get filename */
     /* Note sizeof() counts NULL termination hence the -1 */
     const char *filename = get_path_from_uri(filepath, ((struct file_server_data *)req->user_ctx)->base_path,
@@ -1714,13 +1714,11 @@ static esp_err_t upload_post_handler_impl(httpd_req_t *req)
         return ESP_FAIL;
     }
     sleep_mode_ota_busy(SLEEP_MODE_OTA_WEB, true);
-    can_quiet_tx(true);
     err = esp_ota_begin(update_partition, OTA_SIZE_UNKNOWN, &update_handle);
     if (err != ESP_OK)
     {
         can_resume(CAN_UPLOAD_WEB);
         sleep_mode_ota_busy(SLEEP_MODE_OTA_WEB, false);
-        can_quiet_tx(false);
         ESP_LOGE(TAG, "esp_ota_begin failed (%s)", esp_err_to_name(err));
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "esp_ota_begin failed");
         return ESP_FAIL;
@@ -1752,8 +1750,7 @@ static esp_err_t upload_post_handler_impl(httpd_req_t *req)
             ESP_LOGE(TAG, "File reception failed!");
             can_resume(CAN_UPLOAD_WEB);
             sleep_mode_ota_busy(SLEEP_MODE_OTA_WEB, false);
-            can_quiet_tx(false);
-            /* Respond with 500 Internal Server Error */
+                /* Respond with 500 Internal Server Error */
             httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to receive file");
             return ESP_FAIL;
         }
@@ -1789,8 +1786,7 @@ static esp_err_t upload_post_handler_impl(httpd_req_t *req)
             esp_ota_abort(update_handle);
             can_resume(CAN_UPLOAD_WEB);
             sleep_mode_ota_busy(SLEEP_MODE_OTA_WEB, false);
-            can_quiet_tx(false);
-            /* Respond with 500 Internal Server Error */
+                /* Respond with 500 Internal Server Error */
             httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to write file to storage");
             return ESP_FAIL;
         }
@@ -1818,7 +1814,6 @@ static esp_err_t upload_post_handler_impl(httpd_req_t *req)
         esp_ota_abort(update_handle);
         can_resume(CAN_UPLOAD_WEB);
         sleep_mode_ota_busy(SLEEP_MODE_OTA_WEB, false);
-        can_quiet_tx(false);
         /* Respond with 500 Internal Server Error */
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to receive file");
         return ESP_FAIL;
@@ -1833,7 +1828,6 @@ static esp_err_t upload_post_handler_impl(httpd_req_t *req)
         }
         can_resume(CAN_UPLOAD_WEB);
         sleep_mode_ota_busy(SLEEP_MODE_OTA_WEB, false);
-        can_quiet_tx(false);
         ESP_LOGE(TAG, "esp_ota_end failed (%s)!", esp_err_to_name(err));
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "esp_ota_end failed");
         return ESP_FAIL;
@@ -1891,7 +1885,6 @@ static esp_err_t upload_post_handler_impl(httpd_req_t *req)
     {
         can_resume(CAN_UPLOAD_WEB);
         sleep_mode_ota_busy(SLEEP_MODE_OTA_WEB, false);
-        can_quiet_tx(false);
         ESP_LOGE(TAG, "esp_ota_set_boot_partition failed (%s)!", esp_err_to_name(err));
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "esp_ota_set_boot_partition failed");
         return ESP_FAIL;
