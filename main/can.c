@@ -202,7 +202,6 @@ static volatile bool can_parked;
 // refuses until that owner calls can_resume(). Separate from can_parked,
 // which only clears on a restart.
 static volatile can_upload_owner_t suspend_owner = CAN_UPLOAD_NONE;
-static bool suspend_was_locked;
 static uint32_t suspend_enabled;
 // Rate limit for the "kept on" warning, which a client can trigger per poll
 #define CAN_LOCK_LOG_US 60000000
@@ -429,6 +428,10 @@ static void can_check_tx_stalls(void)
 // Runs in the recovery task, so it never sees a recovery's own 250 ms gap.
 static void can_retry_locked_buses(void)
 {
+	if (suspend_owner != CAN_UPLOAD_NONE)
+	{
+		return;
+	}
 	int64_t now = esp_timer_get_time();
 
 	for (int bus = 0; bus < CAN_BUS_COUNT; bus++)
@@ -1045,13 +1048,12 @@ bool can_suspend(can_upload_owner_t owner)
 		ESP_LOGW(TAG, "CAN buses already suspended by another upload");
 		return false;
 	}
-	suspend_was_locked = bridge_locked;
 	suspend_enabled = (uint32_t)(xEventGroupGetBits(s_can_event_group) & CAN_ENABLE_BIT_ANY);
 	// Set before taking the buses down, so a retry or recovery re-enable
 	// already in progress can't bring one back (the per-bus node_lock makes
-	// it finish first, then can_enable() sees the hold)
+	// it finish first, then can_enable() sees the hold). The MITM lock stays
+	// set: clients keep seeing locked buses and the config stays frozen.
 	suspend_owner = owner;
-	bridge_locked = false;
 	ESP_LOGI(TAG, "buses suspended for an upload");
 	for (int bus = 0; bus < CAN_BUS_COUNT; bus++)
 	{
@@ -1073,18 +1075,11 @@ void can_resume(can_upload_owner_t owner)
 		// those on a restart
 		return;
 	}
-	if (suspend_was_locked)
+	for (int bus = 0; bus < CAN_BUS_COUNT; bus++)
 	{
-		can_lock_bridge();
-	}
-	else
-	{
-		for (int bus = 0; bus < CAN_BUS_COUNT; bus++)
+		if (suspend_enabled & BIT(bus))
 		{
-			if (suspend_enabled & BIT(bus))
-			{
-				can_enable((can_bus_t)bus);
-			}
+			can_enable((can_bus_t)bus);
 		}
 	}
 	ESP_LOGI(TAG, "buses resumed after upload");
