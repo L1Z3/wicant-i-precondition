@@ -96,7 +96,7 @@ static volatile bool polling_allowed = true;
 // awake: a handler that is talking to us must not be cut off by sleep.
 static volatile uint32_t last_activity_ms = 0;
 static volatile bool activity_seen = false;
-static volatile bool ota_busy = false;
+static volatile uint32_t ota_busy = 0;
 static QueueHandle_t voltage_queue = NULL;
 static QueueHandle_t car_on_sense_voltage_queue = NULL;
 adc_oneshot_unit_handle_t adc_handle;
@@ -493,7 +493,7 @@ static void adc_task(void *pvParameters)
         // Web, TCP and OTA handlers are non-CAN activity: a request in the
         // last 60 s, or an OTA upload in progress, holds sleep off.
         if(sleep_policy_activity_busy((uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS),
-                                      last_activity_ms, activity_seen, ota_busy))
+                                      last_activity_ms, activity_seen, ota_busy != 0))
         {
             decision.sleep = false;
             decision.wake = true;
@@ -726,9 +726,20 @@ void sleep_mode_activity(void)
 	activity_seen = true;
 }
 
-void sleep_mode_ota_busy(bool busy)
+void sleep_mode_ota_busy(uint32_t source, bool busy)
 {
-	ota_busy = busy;
+	if (source == 0)
+	{
+		return;
+	}
+	if (busy)
+	{
+		__atomic_fetch_or(&ota_busy, source, __ATOMIC_SEQ_CST);
+	}
+	else
+	{
+		__atomic_fetch_and(&ota_busy, ~source, __ATOMIC_SEQ_CST);
+	}
 }
 
 int8_t sleep_mode_get_car_on_sense_voltage(float *val)

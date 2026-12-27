@@ -1713,11 +1713,13 @@ static esp_err_t upload_post_handler_impl(httpd_req_t *req)
         httpd_resp_send(req, "Another upload is in progress", HTTPD_RESP_USE_STRLEN);
         return ESP_FAIL;
     }
+    sleep_mode_ota_busy(SLEEP_MODE_OTA_WEB, true);
     can_quiet_tx(true);
     err = esp_ota_begin(update_partition, OTA_SIZE_UNKNOWN, &update_handle);
     if (err != ESP_OK)
     {
         can_resume(CAN_UPLOAD_WEB);
+        sleep_mode_ota_busy(SLEEP_MODE_OTA_WEB, false);
         can_quiet_tx(false);
         ESP_LOGE(TAG, "esp_ota_begin failed (%s)", esp_err_to_name(err));
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "esp_ota_begin failed");
@@ -1749,6 +1751,7 @@ static esp_err_t upload_post_handler_impl(httpd_req_t *req)
 
             ESP_LOGE(TAG, "File reception failed!");
             can_resume(CAN_UPLOAD_WEB);
+            sleep_mode_ota_busy(SLEEP_MODE_OTA_WEB, false);
             can_quiet_tx(false);
             /* Respond with 500 Internal Server Error */
             httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to receive file");
@@ -1785,6 +1788,7 @@ static esp_err_t upload_post_handler_impl(httpd_req_t *req)
             ESP_LOGE(TAG, "File write failed!");
             esp_ota_abort(update_handle);
             can_resume(CAN_UPLOAD_WEB);
+            sleep_mode_ota_busy(SLEEP_MODE_OTA_WEB, false);
             can_quiet_tx(false);
             /* Respond with 500 Internal Server Error */
             httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to write file to storage");
@@ -1813,6 +1817,7 @@ static esp_err_t upload_post_handler_impl(httpd_req_t *req)
         ESP_LOGE(TAG, "File reception failed!");
         esp_ota_abort(update_handle);
         can_resume(CAN_UPLOAD_WEB);
+        sleep_mode_ota_busy(SLEEP_MODE_OTA_WEB, false);
         can_quiet_tx(false);
         /* Respond with 500 Internal Server Error */
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to receive file");
@@ -1827,6 +1832,7 @@ static esp_err_t upload_post_handler_impl(httpd_req_t *req)
             ESP_LOGE(TAG, "Image validation failed, image is corrupted");
         }
         can_resume(CAN_UPLOAD_WEB);
+        sleep_mode_ota_busy(SLEEP_MODE_OTA_WEB, false);
         can_quiet_tx(false);
         ESP_LOGE(TAG, "esp_ota_end failed (%s)!", esp_err_to_name(err));
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "esp_ota_end failed");
@@ -1884,6 +1890,7 @@ static esp_err_t upload_post_handler_impl(httpd_req_t *req)
     if (err != ESP_OK)
     {
         can_resume(CAN_UPLOAD_WEB);
+        sleep_mode_ota_busy(SLEEP_MODE_OTA_WEB, false);
         can_quiet_tx(false);
         ESP_LOGE(TAG, "esp_ota_set_boot_partition failed (%s)!", esp_err_to_name(err));
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "esp_ota_set_boot_partition failed");
@@ -1904,9 +1911,7 @@ static esp_err_t upload_post_handler_impl(httpd_req_t *req)
 
 static esp_err_t upload_post_handler(httpd_req_t *req)
 {
-    sleep_mode_ota_busy(true);
     esp_err_t ret = upload_post_handler_impl(req);
-    sleep_mode_ota_busy(false);
     // The upload may have taken longer than the activity timeout.
     sleep_mode_activity();
     return ret;

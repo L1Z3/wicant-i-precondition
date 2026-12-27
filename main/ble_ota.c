@@ -34,6 +34,7 @@
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "can.h"
+#include "sleep_mode.h"
 #include "types.h"
 
 static const char *TAG = "ble_ota";
@@ -135,6 +136,7 @@ static const char *ble_ota_begin(const char *size_str)
 		s_complete = false;
 		s_active = false;
 		can_resume(CAN_UPLOAD_BLE);
+		sleep_mode_ota_busy(SLEEP_MODE_OTA_BLE, false);
 	}
 	s_partition = esp_ota_get_next_update_partition(NULL);
 	if (s_partition == NULL || size < 1024 || size > s_partition->size)
@@ -149,12 +151,14 @@ static const char *ble_ota_begin(const char *size_str)
 		ESP_LOGE(TAG, "another upload holds the CAN buses");
 		return "XOB:ERR,BUSY";
 	}
+	sleep_mode_ota_busy(SLEEP_MODE_OTA_BLE, true);
 	// Sequential writes erase each sector as it's reached, instead of the
 	// whole partition up front, which would hold up this task for seconds.
 	esp_err_t err = esp_ota_begin(s_partition, OTA_WITH_SEQUENTIAL_WRITES, &s_handle);
 	if (err != ESP_OK)
 	{
 		can_resume(CAN_UPLOAD_BLE);
+		sleep_mode_ota_busy(SLEEP_MODE_OTA_BLE, false);
 		ESP_LOGE(TAG, "esp_ota_begin failed (%s)", esp_err_to_name(err));
 		return "XOB:ERR,BEGIN";
 	}
@@ -174,6 +178,7 @@ static const char *ble_ota_finish(void)
 	if (err != ESP_OK)
 	{
 		can_resume(CAN_UPLOAD_BLE);
+		sleep_mode_ota_busy(SLEEP_MODE_OTA_BLE, false);
 		ESP_LOGE(TAG, "esp_ota_end failed (%s)", esp_err_to_name(err));
 		return err == ESP_ERR_OTA_VALIDATE_FAILED ? "XOB:ERR,IMAGE" : "XOB:ERR,FINISH";
 	}
@@ -193,6 +198,7 @@ static const char *ble_ota_finish(void)
 					 err == ESP_OK ? new_app.project_name : "(unreadable)", running_variant);
 			esp_partition_erase_range(s_partition, 0, s_partition->erase_size);
 			can_resume(CAN_UPLOAD_BLE);
+			sleep_mode_ota_busy(SLEEP_MODE_OTA_BLE, false);
 			return "XOB:ERR,VARIANT";
 		}
 	}
@@ -201,6 +207,7 @@ static const char *ble_ota_finish(void)
 	if (err != ESP_OK)
 	{
 		can_resume(CAN_UPLOAD_BLE);
+		sleep_mode_ota_busy(SLEEP_MODE_OTA_BLE, false);
 		ESP_LOGE(TAG, "esp_ota_set_boot_partition failed (%s)", esp_err_to_name(err));
 		return "XOB:ERR,FINISH";
 	}
@@ -224,6 +231,7 @@ void ble_ota_feed(const uint8_t *data, uint16_t len)
 		esp_ota_abort(s_handle);
 		s_active = false;
 		can_resume(CAN_UPLOAD_BLE);
+		sleep_mode_ota_busy(SLEEP_MODE_OTA_BLE, false);
 		ble_ota_notify("XOB:ERR,LENGTH");
 		return;
 	}
@@ -234,6 +242,7 @@ void ble_ota_feed(const uint8_t *data, uint16_t len)
 		esp_ota_abort(s_handle);
 		s_active = false;
 		can_resume(CAN_UPLOAD_BLE);
+		sleep_mode_ota_busy(SLEEP_MODE_OTA_BLE, false);
 		ble_ota_notify("XOB:ERR,WRITE");
 		return;
 	}
@@ -262,4 +271,5 @@ void ble_ota_cancel(void)
 	s_active = false;
 	s_complete = false;
 	can_resume(CAN_UPLOAD_BLE);
+	sleep_mode_ota_busy(SLEEP_MODE_OTA_BLE, false);
 }

@@ -36,8 +36,11 @@ bool sleep_mode_polling_allowed(void);
 // save, reboot, monitor connection, inbound TCP/UDP data): sleep is held off
 // for 60 s after the last one.
 void sleep_mode_activity(void);
-// An OTA upload holds sleep off while it is in progress.
-void sleep_mode_ota_busy(bool busy);
+// An OTA upload holds sleep off while it is in progress. Sources own separate
+// bits so one upload path's abort cannot clear another's hold.
+#define SLEEP_MODE_OTA_WEB 0x1u
+#define SLEEP_MODE_OTA_BLE 0x2u
+void sleep_mode_ota_busy(uint32_t source, bool busy);
 
 // PWR_12V_7 on/off threshold in harness volts, after ADC divider scaling.
 // Used by car-off sleep on boards with the car-on sense pin.
