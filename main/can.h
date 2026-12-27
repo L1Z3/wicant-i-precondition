@@ -74,8 +74,9 @@ typedef enum
 } can_upload_owner_t;
 // OTA upload: takes every bus down, even while MITM forwarding is locked,
 // and refuses can_enable() until can_resume() or a restart. can_resume()
-// restores the forwarding lock or the buses that were up before. A completed
-// or refused upload reboots while still held.
+// restores the buses that were up before and gives TX back. A path that
+// schedules a reboot may leave the hold in place; every other exit must
+// call can_resume() with the owner that took the hold.
 bool can_suspend(can_upload_owner_t owner);
 void can_resume(can_upload_owner_t owner);
 #if HW_HAS_MCP2518FD

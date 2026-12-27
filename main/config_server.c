@@ -1637,8 +1637,9 @@ static esp_err_t upload_post_handler_impl(httpd_req_t *req)
      * back. The flash writes below park the other core with its caches off;
      * can_suspend() also keeps TX off the slot lock for the whole window, and
      * can_resume() restores the buses and TX. Every path that abandons the
-     * upload releases the hold; a completed or refused upload reboots while
-     * still held. */
+     * upload releases the hold; a completed or refused upload normally
+     * reboots while still held, and releases the hold if that reboot cannot
+     * be scheduled. */
     /* Skip leading "/upload" from URI to get filename */
     /* Note sizeof() counts NULL termination hence the -1 */
     const char *filename = get_path_from_uri(filepath, ((struct file_server_data *)req->user_ctx)->base_path,

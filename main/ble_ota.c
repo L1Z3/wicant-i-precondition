@@ -8,13 +8,16 @@
  * characteristic as the ELM327 commands:
  *
  *   ATXOB          -> XOB:1          the command exists (a client's probe)
- *   ATXOB<size>    -> XOB:READY      or XOB:ERR,<reason>
+ *   ATXOB<size>    -> XOB:READY      or XOB:ERR,BUSY (an upload already
+ *                                    holds the buses) or XOB:ERR,SIZE
  *   <size> bytes   written to the command characteristic, with response,
  *                  so the link paces itself
  *   ATXOBEND       -> XOB:DONE       image checked and set to boot; reboots
  *                                    500 ms later
  *                  -> XOB:ERR,IMAGE    the image failed its check
  *                  -> XOB:ERR,VARIANT  the image is for another board
+ *                  -> XOB:ERR,REBOOT   the image was set to boot but the
+ *                                      restart could not be scheduled
  *
  * A write that fails mid-transfer sends $XOB:ERR,<reason> at once. A dropped
  * link abandons the transfer. The image goes through esp_ota_* as the web

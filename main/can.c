@@ -1068,8 +1068,8 @@ void can_park(bool wake_on_bus)
 
 // OTA upload: takes every bus down, despite the MITM lock, for the length
 // of the flash writes, and refuses can_enable() until can_resume() restores
-// what was there. A completed or refused upload reboots while still held,
-// so it leaves the hold in place.
+// what was there. A path that schedules a reboot may leave the hold in
+// place; every other exit must call can_resume().
 bool can_suspend(can_upload_owner_t owner)
 {
 	if (s_can_event_group == NULL || owner == CAN_UPLOAD_NONE)
