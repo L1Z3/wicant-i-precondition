@@ -220,7 +220,7 @@ static uint8_t lock_retry_backoff[CAN_BUS_COUNT];
 // sending waits for the upload to end.
 static bool tx_quiet;
 
-static void can_disable_node(can_bus_t bus);
+static bool can_disable_node(can_bus_t bus);
 
 // Driver callbacks run in ISR context for the on-chip controller and in a
 // driver task for the SPI controllers, so they pick FreeRTOS APIs to match.
@@ -472,6 +472,14 @@ static void can_recovery_task(void *arg)
 		can_check_tx_stalls();
 		can_retry_locked_buses();
 
+		// Keep bus-off recovery pending while an upload owns the buses: a
+		// recreate attempted now would be refused by the hold and the retry
+		// would be lost.
+		if (suspend_owner != CAN_UPLOAD_NONE)
+		{
+			continue;
+		}
+
 		// Tear down first so can_send() fails fast (bus enable bit cleared)
 		// instead of burning its full timeout per frame against a dead node.
 		uint32_t pending = __atomic_exchange_n(&can_busoff_pending, 0, __ATOMIC_SEQ_CST);
@@ -506,11 +514,35 @@ static void can_recovery_task(void *arg)
 		// fault (e.g. shorted bus) persists across recoveries.
 		vTaskDelay(pdMS_TO_TICKS(250));
 
+		if (suspend_owner != CAN_UPLOAD_NONE)
+		{
+			__atomic_fetch_or(&can_busoff_pending, pending, __ATOMIC_SEQ_CST);
+			continue;
+		}
+
 		for (int bus = 0; bus < CAN_BUS_COUNT; bus++)
 		{
 			if (pending & BIT(bus))
 			{
 				can_enable((can_bus_t)bus);
+			}
+		}
+
+		// If an upload took the hold while the enables above were running,
+		// keep any bus that did not come up pending for after it is released.
+		if (suspend_owner != CAN_UPLOAD_NONE)
+		{
+			uint32_t missed = 0;
+			for (int bus = 0; bus < CAN_BUS_COUNT; bus++)
+			{
+				if ((pending & BIT(bus)) && !can_is_enabled((can_bus_t)bus))
+				{
+					missed |= BIT(bus);
+				}
+			}
+			if (missed)
+			{
+				__atomic_fetch_or(&can_busoff_pending, missed, __ATOMIC_SEQ_CST);
 			}
 		}
 	}
@@ -881,11 +913,11 @@ void can_enable(can_bus_t bus)
 
 // Tear a bus down: stops the interrupt sources, then delete frees the node (no
 // callbacks after this).
-static void can_disable_node(can_bus_t bus)
+static bool can_disable_node(can_bus_t bus)
 {
 	if (bus >= CAN_BUS_COUNT || s_can_event_group == NULL)
 	{
-		return;
+		return false;
 	}
 
 	// The node is deleted with node_lock held so a concurrent can_send() can
@@ -900,7 +932,7 @@ static void can_disable_node(can_bus_t bus)
 		// Bus is already off
 		xSemaphoreGive(node_lock[bus]);
 		xSemaphoreGive(tx_lock[bus]);
-		return;
+		return false;
 	}
 	// The enable bit goes first so new senders fail fast instead of piling up on the lock.
 	xEventGroupClearBits(s_can_event_group, CAN_ENABLE_BIT(bus));
@@ -916,6 +948,7 @@ static void can_disable_node(can_bus_t bus)
 
 	xSemaphoreGive(node_lock[bus]);
 	xSemaphoreGive(tx_lock[bus]);
+	return true;
 }
 
 void can_disable(can_bus_t bus)
@@ -1048,16 +1081,21 @@ bool can_suspend(can_upload_owner_t owner)
 		ESP_LOGW(TAG, "CAN buses already suspended by another upload");
 		return false;
 	}
-	suspend_enabled = (uint32_t)(xEventGroupGetBits(s_can_event_group) & CAN_ENABLE_BIT_ANY);
 	// Set before taking the buses down, so a retry or recovery re-enable
 	// already in progress can't bring one back (the per-bus node_lock makes
 	// it finish first, then can_enable() sees the hold). The MITM lock stays
 	// set: clients keep seeing locked buses and the config stays frozen.
 	suspend_owner = owner;
 	ESP_LOGI(TAG, "buses suspended for an upload");
+	suspend_enabled = 0;
 	for (int bus = 0; bus < CAN_BUS_COUNT; bus++)
 	{
-		can_disable_node((can_bus_t)bus);
+		// Read the state under the same lock can_enable() uses, so a bus
+		// that finished enabling just before the hold is still restored.
+		if (can_disable_node((can_bus_t)bus))
+		{
+			suspend_enabled |= BIT(bus);
+		}
 	}
 	return true;
 }
