@@ -421,12 +421,16 @@ static void suite_start_sleeping(void) {
             if (sent[k].id == 0x39BU) {
                 CHECK_MSG(sent[k].data[3] == counter, "0x39B counter %02X at %u",
                           (unsigned)sent[k].data[3], (unsigned)k);
-                if (tmu_is_announce(&sent[k])) {
-                    // sleeping car: the announce has to open the session, and
-                    // only the idle form with class 3 does (2026-11-06 runs)
-                    CHECK(sent[k].data[1] == 0x00U);
-                    CHECK(sent[k].data[5] == 0x03U);
+                if (sent[k].data[5] == 0x03U) {
+                    // Class 3 opens the sleeping session in its idle form,
+                    // then carries the setpoint before the 0x4A2 request.
                     CHECK(sent[k].data[6] == 0x10U);
+                    if (sent[k].data[1] == 0x00U) {
+                        CHECK(sent[k].data[0] == 0x00U);
+                    } else {
+                        CHECK(sent[k].data[0] == 0x50U);
+                        CHECK(sent[k].data[1] == 0x10U);
+                    }
                 } else {
                     // running heartbeat: class 0, phase 0, setpoint announced
                     CHECK(sent[k].data[0] == 0x50U);
@@ -466,8 +470,9 @@ static void suite_start_sleeping(void) {
 
 // An awake car: the head unit has been on 0x4F1 and a non-asleep power-status
 // frame has been seen within the last 2 s. The verified awake cloud shape is
-// 12 s of class-1 idle, then class-3 idle, one class-0 phase 0x10, and the C3
-// request. The head unit's 1 Hz C0 is beaten by D0 sent every tick.
+// 12 s of class-1 idle, then class-3 idle followed by class-3 with the
+// setpoint, one class-0 phase 0x10, and the C3 request. The head unit's 1 Hz
+// C0 is beaten by D0 sent every tick.
 static void suite_start_awake(void) {
     feed_head_unit();
     feed_power_status(0x038U, 0x01U, CAN_BUS_1);
@@ -495,15 +500,29 @@ static void suite_start_awake(void) {
         if (sent[i].id != 0x39BU) {
             continue;
         }
-        if (tmu_is_announce(&sent[i])) {
+        if (sent[i].data[5] == 0x01U) {
+            CHECK(sent[i].data[1] == 0x00U);
+            CHECK(sent[i].data[6] == 0x10U);
+            announce++;
+            class1++;
+        } else if (sent[i].data[5] == 0x03U) {
+            CHECK(sent[i].data[6] == 0x10U);
+            if (sent[i].data[1] == 0x00U) {
+                CHECK(sent[i].data[0] == 0x00U);
+                announce++;
+            } else {
+                CHECK(sent[i].data[0] == 0x50U);
+                CHECK(sent[i].data[1] == 0x10U);
+                running++;
+            }
+        } else if (sent[i].data[6] == 0x10U) {
+            // class-0 phase-0x10 idle frame before the request
+            CHECK(sent[i].data[0] == 0x00U);
             CHECK(sent[i].data[1] == 0x00U);
             announce++;
-            if (sent[i].data[5] == 0x01U) {
-                CHECK(sent[i].data[6] == 0x10U);
-                class1++;
-            }
         } else {
             CHECK(sent[i].data[0] == 0x50U);
+            CHECK(sent[i].data[1] == 0x10U);
             CHECK(sent[i].data[5] == 0x00U);
             running++;
         }
@@ -1063,21 +1082,29 @@ static void suite_setpoint(void) {
         climate_tick();
     }
 
-    size_t announced = 0, running = 0;
+    size_t announced = 0, class3_setpoint = 0, running = 0;
     for (size_t i = before; i < sent_count; i++) {
         if (sent[i].id != 0x39BU) {
             continue;
         }
-        if (tmu_is_announce(&sent[i])) {
-            CHECK(sent[i].data[1] == 0x00U);
-            announced++;
+        if (sent[i].data[5] == 0x03U) {
+            CHECK(sent[i].data[6] == 0x10U);
+            if (sent[i].data[1] == 0x00U) {
+                CHECK(sent[i].data[0] == 0x00U);
+                announced++;
+            } else {
+                CHECK(sent[i].data[0] == 0x50U);
+                CHECK(sent[i].data[1] == 0x11U);
+                class3_setpoint++;
+            }
         } else {
+            CHECK(sent[i].data[0] == 0x50U);
             CHECK(sent[i].data[1] == 0x11U);
             running++;
         }
         CHECK(sent[i].bus == CAN_BUS_0);
     }
-    CHECK(announced > 0U && running > 0U);
+    CHECK(announced > 0U && class3_setpoint > 0U && running > 0U);
 
     // off the ends of the table: 10 C clamps to 14.0 C (raw 0), 40 C to 32 C
     run_current_sequence();

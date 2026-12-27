@@ -151,6 +151,10 @@ static can_bus_t climate_tmu_bus(void)
 // request. The head unit keeps sending 1 Hz C0 while awake, so D0 has to be
 // sent on every tick to keep the session window open.
 #define CLIMATE_AWAKE_LEAD_TICKS 300U
+// The last couple of class-3 announces before the request carry the setpoint;
+// the earlier class-3 frames are the idle form that opens the session.
+#define CLIMATE_AWAKE_CLASS3_SETPOINT_TICK (CLIMATE_AWAKE_LEAD_TICKS + 10U)
+#define CLIMATE_CLASS3_SETPOINT_LEAD_TICKS 6U
 #define CLIMATE_AWAKE_CLASS0_TICK (CLIMATE_AWAKE_LEAD_TICKS + 22U)
 #define CLIMATE_AWAKE_REQUEST_TICK \
     (CLIMATE_AWAKE_LEAD_TICKS + CLIMATE_WAKE_LEAD_TICKS)
@@ -697,6 +701,13 @@ static void send_start_announce(uint8_t command_class) {
     send_tmu(0x00U, 0x00U, command_class, 0x10U);
 }
 
+// The running class-3 announce carries the requested setpoint. Real cloud and
+// head-unit starts send this before the 0x4A2 request; without it the car
+// keeps its previous setpoint.
+static void send_start_setpoint(uint8_t command_class) {
+    send_tmu(0x50U, climate.setpoint_raw, command_class, 0x10U);
+}
+
 // The class that opens a start: the cloud sequence uses class 1, the head-unit
 // button only ever sends class 3, and the idle form needs class 3 to open the
 // session.
@@ -795,9 +806,19 @@ static void send_session_frames(const climate_command_t *command, uint32_t tick)
         } else if (command_id(command) == CLIMATE_CMD_START
                    && tick < CLIMATE_TRAILER_TICK) {
             if (!climate.car_awake) {
-                const uint8_t cls = (tick < CLIMATE_WAKE_LEAD_TICKS)
-                                        ? start_announce_class() : 0x03U;
-                send_start_announce(cls);
+                if (tick >= CLIMATE_WAKE_LEAD_TICKS
+                        - CLIMATE_CLASS3_SETPOINT_LEAD_TICKS) {
+                    send_start_setpoint(0x03U);
+                } else {
+                    const uint8_t cls = (tick < CLIMATE_WAKE_LEAD_TICKS)
+                                            ? start_announce_class() : 0x03U;
+                    send_start_announce(cls);
+                }
+            } else if (tick >= CLIMATE_WAKE_LEAD_TICKS) {
+                // During the request window the awake start still needs a
+                // class-3 running frame; the idle class-3 window above has
+                // already run before this point.
+                send_start_setpoint(0x03U);
             }
         } else {
             // The running heartbeat is class 0, phase 0. Only a start names a
@@ -1122,7 +1143,11 @@ void climate_tick(void) {
                 }
             } else if (t < CLIMATE_AWAKE_CLASS0_TICK) {
                 if ((t % CLIMATE_SESSION_PERIOD_TICKS) == 3U) {
-                    send_tmu(0x00U, 0x00U, 0x03U, 0x10U);
+                    if (t < CLIMATE_AWAKE_CLASS3_SETPOINT_TICK) {
+                        send_start_announce(0x03U);
+                    } else {
+                        send_start_setpoint(0x03U);
+                    }
                 }
             } else if (t == CLIMATE_AWAKE_CLASS0_TICK) {
                 send_tmu(0x00U, 0x00U, 0x00U, 0x10U);
