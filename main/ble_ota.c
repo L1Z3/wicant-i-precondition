@@ -33,6 +33,7 @@
 #include "esp_partition.h"
 #include "esp_system.h"
 #include "esp_timer.h"
+#include "can.h"
 #include "types.h"
 
 static const char *TAG = "ble_ota";
@@ -126,22 +127,30 @@ static const char *ble_ota_begin(const char *size_str)
 	unsigned long size = strtoul(size_str, &end, 10);
 	if (end == size_str || *end != 0) return NULL;
 
-	// A finished transfer nobody ended: let it go.
-	if (s_complete)
+	// A finished transfer nobody ended, or a new start while one is open:
+	// let it go and give the buses back before checking the new size.
+	if (s_complete || s_active)
 	{
 		esp_ota_abort(s_handle);
 		s_complete = false;
+		s_active = false;
+		can_resume();
 	}
 	s_partition = esp_ota_get_next_update_partition(NULL);
 	if (s_partition == NULL || size < 1024 || size > s_partition->size)
 	{
 		return "XOB:ERR,SIZE";
 	}
+	// Take the CAN buses down for the whole upload, as the web handler does:
+	// the image writes park the other core, and nothing can transmit across
+	// them whatever the forwarding mode.
+	can_suspend();
 	// Sequential writes erase each sector as it's reached, instead of the
 	// whole partition up front, which would hold up this task for seconds.
 	esp_err_t err = esp_ota_begin(s_partition, OTA_WITH_SEQUENTIAL_WRITES, &s_handle);
 	if (err != ESP_OK)
 	{
+		can_resume();
 		ESP_LOGE(TAG, "esp_ota_begin failed (%s)", esp_err_to_name(err));
 		return "XOB:ERR,BEGIN";
 	}
@@ -160,6 +169,7 @@ static const char *ble_ota_finish(void)
 	esp_err_t err = esp_ota_end(s_handle);
 	if (err != ESP_OK)
 	{
+		can_resume();
 		ESP_LOGE(TAG, "esp_ota_end failed (%s)", esp_err_to_name(err));
 		return err == ESP_ERR_OTA_VALIDATE_FAILED ? "XOB:ERR,IMAGE" : "XOB:ERR,FINISH";
 	}
@@ -178,6 +188,7 @@ static const char *ble_ota_finish(void)
 			ESP_LOGE(TAG, "refusing firmware %.32s: not for this %s board",
 					 err == ESP_OK ? new_app.project_name : "(unreadable)", running_variant);
 			esp_partition_erase_range(s_partition, 0, s_partition->erase_size);
+			can_resume();
 			return "XOB:ERR,VARIANT";
 		}
 	}
@@ -185,6 +196,7 @@ static const char *ble_ota_finish(void)
 	err = esp_ota_set_boot_partition(s_partition);
 	if (err != ESP_OK)
 	{
+		can_resume();
 		ESP_LOGE(TAG, "esp_ota_set_boot_partition failed (%s)", esp_err_to_name(err));
 		return "XOB:ERR,FINISH";
 	}
@@ -207,6 +219,7 @@ void ble_ota_feed(const uint8_t *data, uint16_t len)
 	{
 		esp_ota_abort(s_handle);
 		s_active = false;
+		can_resume();
 		ble_ota_notify("XOB:ERR,LENGTH");
 		return;
 	}
@@ -216,6 +229,7 @@ void ble_ota_feed(const uint8_t *data, uint16_t len)
 		ESP_LOGE(TAG, "esp_ota_write failed (%s)", esp_err_to_name(err));
 		esp_ota_abort(s_handle);
 		s_active = false;
+		can_resume();
 		ble_ota_notify("XOB:ERR,WRITE");
 		return;
 	}
@@ -230,9 +244,18 @@ void ble_ota_feed(const uint8_t *data, uint16_t len)
 
 void ble_ota_cancel(void)
 {
-	if (!s_active) return;
-	ESP_LOGW(TAG, "link dropped after %lu of %lu bytes; abandoned",
-			 (unsigned long)s_received, (unsigned long)s_expected);
+	if (!s_active && !s_complete) return;
+	if (s_active)
+	{
+		ESP_LOGW(TAG, "link dropped after %lu of %lu bytes; abandoned",
+				 (unsigned long)s_received, (unsigned long)s_expected);
+	}
+	else
+	{
+		ESP_LOGW(TAG, "link dropped before the image was accepted; abandoned");
+	}
 	esp_ota_abort(s_handle);
 	s_active = false;
+	s_complete = false;
+	can_resume();
 }

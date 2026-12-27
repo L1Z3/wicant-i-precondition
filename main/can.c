@@ -198,6 +198,12 @@ static volatile bool bridge_locked;
 // Set for good by can_park(): can_enable() refuses until the restart that
 // waking is
 static volatile bool can_parked;
+// Set for an OTA upload by can_suspend(): can_enable() refuses until
+// can_resume() puts back the MITM lock or the buses that were up. Separate
+// from can_parked, which only clears on a restart.
+static volatile bool can_suspended;
+static bool suspend_was_locked;
+static uint32_t suspend_enabled;
 // Rate limit for the "kept on" warning, which a client can trigger per poll
 #define CAN_LOCK_LOG_US 60000000
 static int64_t lock_log_us[CAN_BUS_COUNT];
@@ -789,9 +795,9 @@ void can_enable(can_bus_t bus)
 	// can_send()/can_disable() touching the node handle.
 	xSemaphoreTake(node_lock[bus], portMAX_DELAY);
 
-	// Bus is already on, or parked for sleep (checked under node_lock, so a
-	// retry or recovery enable racing can_park() can't win)
-	if (can_cfg[bus].bus_state == ON_BUS || can_parked)
+	// Bus is already on, parked for sleep or held for an OTA upload (checked
+	// under node_lock, so a retry or recovery enable racing them can't win)
+	if (can_cfg[bus].bus_state == ON_BUS || can_parked || can_suspended)
 	{
 		xSemaphoreGive(node_lock[bus]);
 		return;
@@ -1022,6 +1028,60 @@ void can_park(bool wake_on_bus)
 		can_arm_wake();
 	}
 #endif
+}
+
+// OTA upload: takes every bus down, despite the MITM lock, for the length
+// of the flash writes, and refuses can_enable() until can_resume() restores
+// what was there. A completed or refused upload reboots while still held,
+// so it leaves the hold in place.
+void can_suspend(void)
+{
+	if (can_suspended || s_can_event_group == NULL)
+	{
+		return;
+	}
+	suspend_was_locked = bridge_locked;
+	suspend_enabled = (uint32_t)(xEventGroupGetBits(s_can_event_group) & CAN_ENABLE_BIT_ANY);
+	// Set before taking the buses down, so a retry or recovery re-enable
+	// already in progress can't bring one back (the per-bus node_lock makes
+	// it finish first, then can_enable() sees the hold)
+	can_suspended = true;
+	bridge_locked = false;
+	ESP_LOGI(TAG, "buses suspended for an upload");
+	for (int bus = 0; bus < CAN_BUS_COUNT; bus++)
+	{
+		can_disable_node((can_bus_t)bus);
+	}
+}
+
+void can_resume(void)
+{
+	if (!can_suspended)
+	{
+		return;
+	}
+	can_suspended = false;
+	if (can_parked)
+	{
+		// Sleep got the buses while the upload held them; it only clears
+		// those on a restart
+		return;
+	}
+	if (suspend_was_locked)
+	{
+		can_lock_bridge();
+	}
+	else
+	{
+		for (int bus = 0; bus < CAN_BUS_COUNT; bus++)
+		{
+			if (suspend_enabled & BIT(bus))
+			{
+				can_enable((can_bus_t)bus);
+			}
+		}
+	}
+	ESP_LOGI(TAG, "buses resumed after upload");
 }
 
 #if HW_HAS_MCP2518FD

@@ -1632,13 +1632,13 @@ static esp_err_t upload_post_handler_impl(httpd_req_t *req)
     	ble_disable();
     }
     /* MITM forwarding holds the buses: can_disable() refuses while the bridge
-     * is locked (can_lock_bridge), so they stay up for the upload and the
-     * forwarding task keeps calling can_send() throughout it. The flash writes
-     * below park the other core with its caches off, and a task spinning on
-     * the TX slot lock across that park trips the interrupt watchdog, so the
-     * write window quiesces TX instead (can_quiet_tx): bus 0 keeps receiving
-     * (CONFIG_TWAI_ISR_CACHE_SAFE), nothing transmits, and every path that
-     * abandons the upload turns TX back on. */
+     * is locked, so the upload takes them down with can_suspend(), which works
+     * in every forwarding mode and keeps recovery retries from bringing them
+     * back. The flash writes below park the other core with its caches off,
+     * and a task spinning on the TX slot lock across that park trips the
+     * interrupt watchdog, so TX is quiesced too (can_quiet_tx). Every path
+     * that abandons the upload calls can_resume() and turns TX back on; a
+     * completed or refused upload reboots while still held. */
     /* Skip leading "/upload" from URI to get filename */
     /* Note sizeof() counts NULL termination hence the -1 */
     const char *filename = get_path_from_uri(filepath, ((struct file_server_data *)req->user_ctx)->base_path,
@@ -1706,10 +1706,12 @@ static esp_err_t upload_post_handler_impl(httpd_req_t *req)
              update_partition->subtype, update_partition->address);
     /* esp_ota_begin()'s erase and every esp_ota_write() below park the other
      * core, so TX stays off the slot lock for the whole window. */
+    can_suspend();
     can_quiet_tx(true);
     err = esp_ota_begin(update_partition, OTA_SIZE_UNKNOWN, &update_handle);
     if (err != ESP_OK)
     {
+        can_resume();
         can_quiet_tx(false);
         ESP_LOGE(TAG, "esp_ota_begin failed (%s)", esp_err_to_name(err));
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "esp_ota_begin failed");
@@ -1740,6 +1742,7 @@ static esp_err_t upload_post_handler_impl(httpd_req_t *req)
 
 
             ESP_LOGE(TAG, "File reception failed!");
+            can_resume();
             can_quiet_tx(false);
             /* Respond with 500 Internal Server Error */
             httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to receive file");
@@ -1775,6 +1778,7 @@ static esp_err_t upload_post_handler_impl(httpd_req_t *req)
         {
             ESP_LOGE(TAG, "File write failed!");
             esp_ota_abort(update_handle);
+            can_resume();
             can_quiet_tx(false);
             /* Respond with 500 Internal Server Error */
             httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to write file to storage");
@@ -1802,6 +1806,7 @@ static esp_err_t upload_post_handler_impl(httpd_req_t *req)
     {
         ESP_LOGE(TAG, "File reception failed!");
         esp_ota_abort(update_handle);
+        can_resume();
         can_quiet_tx(false);
         /* Respond with 500 Internal Server Error */
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to receive file");
@@ -1815,6 +1820,7 @@ static esp_err_t upload_post_handler_impl(httpd_req_t *req)
         {
             ESP_LOGE(TAG, "Image validation failed, image is corrupted");
         }
+        can_resume();
         can_quiet_tx(false);
         ESP_LOGE(TAG, "esp_ota_end failed (%s)!", esp_err_to_name(err));
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "esp_ota_end failed");
@@ -1871,6 +1877,7 @@ static esp_err_t upload_post_handler_impl(httpd_req_t *req)
     err = esp_ota_set_boot_partition(update_partition);
     if (err != ESP_OK)
     {
+        can_resume();
         can_quiet_tx(false);
         ESP_LOGE(TAG, "esp_ota_set_boot_partition failed (%s)!", esp_err_to_name(err));
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "esp_ota_set_boot_partition failed");
