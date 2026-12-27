@@ -66,12 +66,18 @@ void can_lock_bridge(void);
 // traffic on either bus then wakes the chip from light sleep; see
 // can_woke_on_traffic().
 void can_park(bool wake_on_bus);
+typedef enum
+{
+    CAN_UPLOAD_NONE = 0,
+    CAN_UPLOAD_WEB,
+    CAN_UPLOAD_BLE,
+} can_upload_owner_t;
 // OTA upload: takes every bus down, even while MITM forwarding is locked,
 // and refuses can_enable() until can_resume() or a restart. can_resume()
 // restores the forwarding lock or the buses that were up before. A completed
 // or refused upload reboots while still held.
-void can_suspend(void);
-void can_resume(void);
+bool can_suspend(can_upload_owner_t owner);
+void can_resume(can_upload_owner_t owner);
 #if HW_HAS_MCP2518FD
 // Whether a bus taken down, by recovery too, stays able to wake the board
 // (the EB-FD's MCP2518FD). can_park(true) sets it; setting it early covers a

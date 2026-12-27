@@ -1706,12 +1706,18 @@ static esp_err_t upload_post_handler_impl(httpd_req_t *req)
              update_partition->subtype, update_partition->address);
     /* esp_ota_begin()'s erase and every esp_ota_write() below park the other
      * core, so TX stays off the slot lock for the whole window. */
-    can_suspend();
+    if (!can_suspend(CAN_UPLOAD_WEB))
+    {
+        ESP_LOGW(TAG, "another upload holds the CAN buses");
+        httpd_resp_set_status(req, "409 Conflict");
+        httpd_resp_send(req, "Another upload is in progress", HTTPD_RESP_USE_STRLEN);
+        return ESP_FAIL;
+    }
     can_quiet_tx(true);
     err = esp_ota_begin(update_partition, OTA_SIZE_UNKNOWN, &update_handle);
     if (err != ESP_OK)
     {
-        can_resume();
+        can_resume(CAN_UPLOAD_WEB);
         can_quiet_tx(false);
         ESP_LOGE(TAG, "esp_ota_begin failed (%s)", esp_err_to_name(err));
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "esp_ota_begin failed");
@@ -1742,7 +1748,7 @@ static esp_err_t upload_post_handler_impl(httpd_req_t *req)
 
 
             ESP_LOGE(TAG, "File reception failed!");
-            can_resume();
+            can_resume(CAN_UPLOAD_WEB);
             can_quiet_tx(false);
             /* Respond with 500 Internal Server Error */
             httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to receive file");
@@ -1778,7 +1784,7 @@ static esp_err_t upload_post_handler_impl(httpd_req_t *req)
         {
             ESP_LOGE(TAG, "File write failed!");
             esp_ota_abort(update_handle);
-            can_resume();
+            can_resume(CAN_UPLOAD_WEB);
             can_quiet_tx(false);
             /* Respond with 500 Internal Server Error */
             httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to write file to storage");
@@ -1806,7 +1812,7 @@ static esp_err_t upload_post_handler_impl(httpd_req_t *req)
     {
         ESP_LOGE(TAG, "File reception failed!");
         esp_ota_abort(update_handle);
-        can_resume();
+        can_resume(CAN_UPLOAD_WEB);
         can_quiet_tx(false);
         /* Respond with 500 Internal Server Error */
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to receive file");
@@ -1820,7 +1826,7 @@ static esp_err_t upload_post_handler_impl(httpd_req_t *req)
         {
             ESP_LOGE(TAG, "Image validation failed, image is corrupted");
         }
-        can_resume();
+        can_resume(CAN_UPLOAD_WEB);
         can_quiet_tx(false);
         ESP_LOGE(TAG, "esp_ota_end failed (%s)!", esp_err_to_name(err));
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "esp_ota_end failed");
@@ -1877,7 +1883,7 @@ static esp_err_t upload_post_handler_impl(httpd_req_t *req)
     err = esp_ota_set_boot_partition(update_partition);
     if (err != ESP_OK)
     {
-        can_resume();
+        can_resume(CAN_UPLOAD_WEB);
         can_quiet_tx(false);
         ESP_LOGE(TAG, "esp_ota_set_boot_partition failed (%s)!", esp_err_to_name(err));
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "esp_ota_set_boot_partition failed");

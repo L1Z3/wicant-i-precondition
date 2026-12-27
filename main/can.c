@@ -198,10 +198,10 @@ static volatile bool bridge_locked;
 // Set for good by can_park(): can_enable() refuses until the restart that
 // waking is
 static volatile bool can_parked;
-// Set for an OTA upload by can_suspend(): can_enable() refuses until
-// can_resume() puts back the MITM lock or the buses that were up. Separate
-// from can_parked, which only clears on a restart.
-static volatile bool can_suspended;
+// Owner of the current OTA upload hold, or CAN_UPLOAD_NONE: can_enable()
+// refuses until that owner calls can_resume(). Separate from can_parked,
+// which only clears on a restart.
+static volatile can_upload_owner_t suspend_owner = CAN_UPLOAD_NONE;
 static bool suspend_was_locked;
 static uint32_t suspend_enabled;
 // Rate limit for the "kept on" warning, which a client can trigger per poll
@@ -797,7 +797,7 @@ void can_enable(can_bus_t bus)
 
 	// Bus is already on, parked for sleep or held for an OTA upload (checked
 	// under node_lock, so a retry or recovery enable racing them can't win)
-	if (can_cfg[bus].bus_state == ON_BUS || can_parked || can_suspended)
+	if (can_cfg[bus].bus_state == ON_BUS || can_parked || suspend_owner != CAN_UPLOAD_NONE)
 	{
 		xSemaphoreGive(node_lock[bus]);
 		return;
@@ -1034,33 +1034,39 @@ void can_park(bool wake_on_bus)
 // of the flash writes, and refuses can_enable() until can_resume() restores
 // what was there. A completed or refused upload reboots while still held,
 // so it leaves the hold in place.
-void can_suspend(void)
+bool can_suspend(can_upload_owner_t owner)
 {
-	if (can_suspended || s_can_event_group == NULL)
+	if (s_can_event_group == NULL || owner == CAN_UPLOAD_NONE)
 	{
-		return;
+		return false;
+	}
+	if (suspend_owner != CAN_UPLOAD_NONE)
+	{
+		ESP_LOGW(TAG, "CAN buses already suspended by another upload");
+		return false;
 	}
 	suspend_was_locked = bridge_locked;
 	suspend_enabled = (uint32_t)(xEventGroupGetBits(s_can_event_group) & CAN_ENABLE_BIT_ANY);
 	// Set before taking the buses down, so a retry or recovery re-enable
 	// already in progress can't bring one back (the per-bus node_lock makes
 	// it finish first, then can_enable() sees the hold)
-	can_suspended = true;
+	suspend_owner = owner;
 	bridge_locked = false;
 	ESP_LOGI(TAG, "buses suspended for an upload");
 	for (int bus = 0; bus < CAN_BUS_COUNT; bus++)
 	{
 		can_disable_node((can_bus_t)bus);
 	}
+	return true;
 }
 
-void can_resume(void)
+void can_resume(can_upload_owner_t owner)
 {
-	if (!can_suspended)
+	if (owner == CAN_UPLOAD_NONE || suspend_owner != owner)
 	{
 		return;
 	}
-	can_suspended = false;
+	suspend_owner = CAN_UPLOAD_NONE;
 	if (can_parked)
 	{
 		// Sleep got the buses while the upload held them; it only clears
