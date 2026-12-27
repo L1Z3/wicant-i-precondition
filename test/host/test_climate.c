@@ -595,7 +595,7 @@ static void suite_start_on_not_ready(void) {
     }
 
     size_t base = 0, class3_running = 0, class0_running = 0, class1 = 0;
-    size_t requests = 0, applies = 0, envelope = 0;
+    size_t requests = 0, applies = 0, envelope = 0, idle_wake = 0;
     for (size_t i = before; i < sent_count; i++) {
         if (sent[i].id == 0x4A2U) {
             if (payload_is(i, 0x4A2U, request_payload_c3)) {
@@ -622,6 +622,8 @@ static void suite_start_on_not_ready(void) {
                     && sent[i].data[6] == 0x00U) {
                 class0_running++;
             }
+        } else if (sent[i].id == 0x4F1U && sent[i].data[1] == 0xC0U) {
+            idle_wake++;
         }
     }
     CHECK(class1 == 0U);
@@ -631,6 +633,7 @@ static void suite_start_on_not_ready(void) {
     CHECK(envelope == 0U);
     CHECK(requests == 3U);
     CHECK(applies == 3U);
+    CHECK(idle_wake == 0U);
     CHECK(!climate_is_active());
     sent_count = 0U;
 }

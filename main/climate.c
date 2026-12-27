@@ -474,8 +474,10 @@ static uint8_t setpoint_raw_from_tenths(int16_t tenths) {
 
 // 0x4A2 payload for a climate start, built from the options instead of a fixed
 // array in the table. Without options this is the plain start. Every option
-// turns the burst into the 0xC3 form, sets byte 6 to 0xF0 and ORs its bits into
-// the request mask:
+// turns the burst into the 0xC3 form and ORs its bits into the request mask.
+// The front/rear/steering button captures all have 0xF0 in byte 6. A cloud front
+// start uses 0x00 there, but that shape is not used until it can be tested on a
+// car; keep the captured head-unit-button shape:
 //
 //   front defrost     0F C3 00 00 F0 00
 //   rear/side defrost 7F C3 00 00 F0 00   mask 0x0F | 0x50 | 0x20
@@ -1209,7 +1211,11 @@ void climate_tick(void) {
     } else if (t < clear_ticks) {
         // close the session the way the head unit does, so the car does not
         // think a remote request is still open; a stop is I-CAN only
-        if (command_id(command) != CLIMATE_CMD_STOP) {
+        // The short ON (Not Ready) start runs its own class-0 tail and keeps
+        // D0 alive; sending C0 here at the same time would close that session.
+        if (command_id(command) != CLIMATE_CMD_STOP
+                && !(command_id(command) == CLIMATE_CMD_START
+                     && climate.on_not_ready)) {
             send_idle_frame();
         }
     } else {
