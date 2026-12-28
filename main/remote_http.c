@@ -221,6 +221,9 @@ esp_err_t remote_http_command_handler(httpd_req_t *req)
 		case REMOTE_COMMAND_BAD_SEATS:
 			message = "Invalid seat selection";
 			break;
+		case REMOTE_COMMAND_BAD_TEST_FLAGS:
+			message = "Invalid test flags";
+			break;
 		default:
 			break;
 		}
@@ -241,7 +244,8 @@ esp_err_t remote_http_command_handler(httpd_req_t *req)
 											   command.driver_seat,
 											   command.passenger_seat,
 											   command.rear_left_seat,
-											   command.rear_right_seat);
+											   command.rear_right_seat,
+							   command.test_flags);
 	if (err == ESP_ERR_NOT_SUPPORTED) {
 		// single-bus build, or can_fwd_mode is not independent: climate and
 		// charge start/stop replay the car's I-CAN heartbeat and need both

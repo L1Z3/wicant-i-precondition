@@ -178,6 +178,7 @@ remote_command_error_t remote_command_parse(const char *query,
     uint8_t passenger_seat = CLIMATE_SEAT_NO_CHANGE;
     uint8_t rear_left_seat = CLIMATE_SEAT_NO_CHANGE;
     uint8_t rear_right_seat = CLIMATE_SEAT_NO_CHANGE;
+    unsigned test_flags_value = 0U;
     bool have_command = false;
 
     if (out == NULL) {
@@ -216,6 +217,13 @@ remote_command_error_t remote_command_parse(const char *query,
                                 &rear_left_seat, &rear_right_seat))) {
         return REMOTE_COMMAND_BAD_SEATS;
     }
+    result = query_value(query, "x", end, value, sizeof(value));
+    if (result == QUERY_TOO_LONG
+            || (result == QUERY_FOUND
+                && !parse_unsigned(value, CLIMATE_TEST_ALL,
+                                   &test_flags_value))) {
+        return REMOTE_COMMAND_BAD_TEST_FLAGS;
+    }
     if (!have_command) {
         return REMOTE_COMMAND_MISSING_COMMAND;
     }
@@ -239,5 +247,6 @@ remote_command_error_t remote_command_parse(const char *query,
     out->passenger_seat = passenger_seat;
     out->rear_left_seat = rear_left_seat;
     out->rear_right_seat = rear_right_seat;
+    out->test_flags = (uint8_t)test_flags_value;
     return REMOTE_COMMAND_OK;
 }

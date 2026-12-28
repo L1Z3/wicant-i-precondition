@@ -51,7 +51,8 @@ esp_err_t climate_request_start_temp(uint8_t command, int16_t setpoint_tenths,
                                      uint16_t options, uint8_t driver_seat,
                                      uint8_t passenger_seat,
                                      uint8_t rear_left_seat,
-                                     uint8_t rear_right_seat);
+                                     uint8_t rear_right_seat,
+                                     uint8_t test_flags);
 
 // Options for a climate start, OR-ed together. Each one was captured on its own;
 // combinations are an OR of the observed bits and rear+steering has never been
@@ -60,6 +61,19 @@ esp_err_t climate_request_start_temp(uint8_t command, int16_t setpoint_tenths,
 #define CLIMATE_OPTION_REAR_DEFROST 0x02U
 #define CLIMATE_OPTION_STEERING_HEAT 0x04U
 #define CLIMATE_OPTION_ALL 0x07U
+
+// Test-only replay switches (HTTP ?x=), for A/B runs on the car. They change
+// the frame shape without touching the default captured behavior:
+//   0x01  0x4F1 00 D0 at 1 Hz (plus the opening 3-frame burst) instead of the
+//         current 25 Hz flood during an awake start.
+//   0x02  carry the setpoint from the first class-1 announce on an awake start
+//         (can-do's "earlier setpoint") instead of the idle class-1 lead.
+//   0x04  option 0x4A2 payloads with byte 6 = 0x00, the cloud front-start shape,
+//         instead of the head-unit-button 0xF0.
+#define CLIMATE_TEST_WAKE_1HZ 0x01U
+#define CLIMATE_TEST_EARLY_SETPOINT 0x02U
+#define CLIMATE_TEST_OPTIONS_NO_EXTRA 0x04U
+#define CLIMATE_TEST_ALL 0x07U
 
 // Seat levels accepted by the local 0x4A2 command. The values match the
 // Bluelink API's heat settings, so the UI can pass its selection through.
@@ -110,6 +124,8 @@ bool climate_get_cabin_status(climate_cabin_status_t *out);
 // The web page uses this to avoid offering start/stop before the car has been
 // awake; the replay itself only needs the bus enabled.
 bool climate_ican_heartbeat_seen(void);
+// Test-only replay switches active for the current/last command (0 = normal).
+uint8_t climate_get_test_flags(void);
 
 // True once the I-CAN bus has been identified from a 0x39B frame, or the
 // M-CAN bus from the head unit's 0x4F1 traffic, in Independent mode. Each role

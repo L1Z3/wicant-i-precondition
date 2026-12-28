@@ -15,6 +15,8 @@ typedef struct {
     uint8_t passenger_seat;
     uint8_t rear_left_seat;
     uint8_t rear_right_seat;
+    // Test-only replay switches from x= (CLIMATE_TEST_* in climate.h).
+    uint8_t test_flags;
 } remote_command_t;
 
 typedef enum {
@@ -25,6 +27,7 @@ typedef enum {
     REMOTE_COMMAND_BAD_SETPOINT,
     REMOTE_COMMAND_BAD_OPTIONS,
     REMOTE_COMMAND_BAD_SEATS,
+    REMOTE_COMMAND_BAD_TEST_FLAGS,
 } remote_command_error_t;
 
 // Parse a URL query string (without the leading '?') into a remote command.

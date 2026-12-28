@@ -29,6 +29,7 @@ static uint8_t last_driver_seat;
 static uint8_t last_passenger_seat;
 static uint8_t last_rear_left_seat;
 static uint8_t last_rear_right_seat;
+static uint8_t last_test_flags;
 
 static const char *fake_body = "";
 static size_t fake_body_len;
@@ -261,7 +262,8 @@ esp_err_t climate_request_start_temp(uint8_t command, int16_t setpoint_tenths,
                                      uint16_t options, uint8_t driver_seat,
                                      uint8_t passenger_seat,
                                      uint8_t rear_left_seat,
-                                     uint8_t rear_right_seat)
+                                     uint8_t rear_right_seat,
+                                     uint8_t test_flags)
 {
 	climate_calls++;
 	last_command = command;
@@ -271,6 +273,7 @@ esp_err_t climate_request_start_temp(uint8_t command, int16_t setpoint_tenths,
 	last_passenger_seat = passenger_seat;
 	last_rear_left_seat = rear_left_seat;
 	last_rear_right_seat = rear_right_seat;
+	last_test_flags = test_flags;
 	return fake_climate_err;
 }
 
@@ -311,6 +314,7 @@ static void setup(void)
 	last_passenger_seat = 0xff;
 	last_rear_left_seat = 0xff;
 	last_rear_right_seat = 0xff;
+	last_test_flags = 0xff;
 	fake_body = "";
 	fake_body_len = 0;
 	fake_recv_pos = 0;
@@ -412,6 +416,23 @@ static void test_start_success(void)
 	CHECK(last_command == CLIMATE_CMD_START);
 	CHECK(last_setpoint == 225);
 	CHECK(last_options == 0x05);
+}
+
+static void test_test_flags(void)
+{
+	setup();
+	CHECK(run("c=0&x=5") == ESP_OK);
+	CHECK(climate_calls == 1);
+	CHECK(last_test_flags == 5);
+	setup();
+	CHECK(run("c=0&x=8") == ESP_OK);
+	CHECK(climate_calls == 0);
+	expect_status("400 Bad Request");
+	CHECK(strcmp(resp_body, "Invalid test flags") == 0);
+	setup();
+	CHECK(run("c=0&x=") == ESP_OK);
+	CHECK(climate_calls == 0);
+	expect_status("400 Bad Request");
 }
 
 static void test_seat_selection(void)
@@ -688,6 +709,7 @@ int main(void)
 	test_query_too_long();
 	test_parse_errors();
 	test_start_success();
+	test_test_flags();
 	test_seat_selection();
 	test_setpoint_defaults_and_clamp();
 	test_stop_success();

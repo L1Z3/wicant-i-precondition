@@ -341,6 +341,8 @@ typedef struct {
     uint8_t passenger_seat;
     uint8_t rear_left_seat;
     uint8_t rear_right_seat;
+    // CLIMATE_TEST_* switches from HTTP x= for the current/last command.
+    uint8_t test_flags;
     // At sequence start, 0x4F1 and a non-asleep power-status frame were both
     // inside the awake window: the car is awake, so the I-CAN announce uses
     // the running shape and no sleeping-car envelope is sent.
@@ -508,7 +510,8 @@ static void build_climate_payload(uint8_t out[8], bool apply) {
     }
     if (options != 0U) {
         commit = 0xC3U;
-        extra = 0xF0U;
+        extra = (climate.test_flags & CLIMATE_TEST_OPTIONS_NO_EXTRA) != 0U
+            ? 0x00U : 0xF0U;
     }
     out[0] = 0x00U;
     out[1] = 0x00U;
@@ -1057,7 +1060,8 @@ static void begin_command(uint32_t now, bool retry) {
         climate.car_awake && car_power_status_on_not_ready(now);
     if (!retry) {
         climate.retries = 0U;
-        ESP_LOGI(TAG, "remote command: replaying %s", current_command()->label);
+        ESP_LOGI(TAG, "remote command: replaying %s flags 0x%02X",
+                 current_command()->label, (unsigned)climate.test_flags);
     }
 }
 
@@ -1109,7 +1113,12 @@ void climate_tick(void) {
     // C0, then announce class-1 idle for the cloud latency window, class-3
     // idle for 0.8 s, and one class-0 phase-0x10 before the request.
     if (command_id(command) == CLIMATE_CMD_START && climate.car_awake) {
-        send_wake_frame();
+        const uint8_t flags = climate.test_flags;
+        if ((flags & CLIMATE_TEST_WAKE_1HZ) == 0U
+                || t < CLIMATE_BURST_TICKS
+                || (t % CLIMATE_KEEPALIVE_TICKS) == 11U) {
+            send_wake_frame();
+        }
         if (climate.on_not_ready) {
             if (t < CLIMATE_WAKE_LEAD_TICKS) {
                 if (t == CLIMATE_WAKE_LEAD_TICKS - 1U) {
@@ -1130,7 +1139,11 @@ void climate_tick(void) {
             if (t < CLIMATE_AWAKE_LEAD_TICKS) {
                 if (t >= 3U
                         && (t % CLIMATE_SESSION_PERIOD_TICKS) == 3U) {
-                    send_tmu(0x00U, 0x00U, 0x01U, 0x10U);
+                    if ((flags & CLIMATE_TEST_EARLY_SETPOINT) != 0U) {
+                        send_start_setpoint(0x01U);
+                    } else {
+                        send_start_announce(0x01U);
+                    }
                 }
                 if (t == 25U) {
                     send_climate_frame(CLIMATE_STATE_FRAME_ID,
@@ -1413,7 +1426,8 @@ esp_err_t climate_request_start_temp(uint8_t command, int16_t setpoint_tenths,
                                      uint16_t options, uint8_t driver_seat,
                                      uint8_t passenger_seat,
                                      uint8_t rear_left_seat,
-                                     uint8_t rear_right_seat) {
+                                     uint8_t rear_right_seat,
+                                     uint8_t test_flags) {
     if (command >= CLIMATE_CMD_COUNT) {
         return ESP_ERR_INVALID_ARG;
     }
@@ -1421,6 +1435,9 @@ esp_err_t climate_request_start_temp(uint8_t command, int16_t setpoint_tenths,
             || !climate_seat_level_valid(passenger_seat)
             || !climate_rear_seat_level_valid(rear_left_seat)
             || !climate_rear_seat_level_valid(rear_right_seat)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if ((test_flags & (uint8_t)~CLIMATE_TEST_ALL) != 0U) {
         return ESP_ERR_INVALID_ARG;
     }
     if (command != CLIMATE_CMD_START
@@ -1496,6 +1513,7 @@ esp_err_t climate_request_start_temp(uint8_t command, int16_t setpoint_tenths,
     climate.passenger_seat = passenger_seat;
     climate.rear_left_seat = rear_left_seat;
     climate.rear_right_seat = rear_right_seat;
+    climate.test_flags = test_flags;
     // Block the head unit's copies from here, before the precondition task
     // gets a chance to start the sequence.
     atomic_store_explicit(&climate.command, command, memory_order_release);
@@ -1516,6 +1534,10 @@ const char *climate_command_label(uint8_t command) {
 
 bool climate_is_active(void) {
     return climate_blocking();
+}
+
+uint8_t climate_get_test_flags(void) {
+    return climate.test_flags;
 }
 
 bool climate_charge_active(void) {
@@ -1764,7 +1786,8 @@ esp_err_t climate_request_start_temp(uint8_t command, int16_t setpoint_tenths,
                                      uint16_t options, uint8_t driver_seat,
                                      uint8_t passenger_seat,
                                      uint8_t rear_left_seat,
-                                     uint8_t rear_right_seat) {
+                                     uint8_t rear_right_seat,
+                                     uint8_t test_flags) {
     (void)command;
     (void)setpoint_tenths;
     (void)options;
@@ -1772,7 +1795,12 @@ esp_err_t climate_request_start_temp(uint8_t command, int16_t setpoint_tenths,
     (void)passenger_seat;
     (void)rear_left_seat;
     (void)rear_right_seat;
+    (void)test_flags;
     return ESP_ERR_NOT_SUPPORTED;
+}
+
+uint8_t climate_get_test_flags(void) {
+    return 0U;
 }
 
 uint8_t climate_command_count(void) {
