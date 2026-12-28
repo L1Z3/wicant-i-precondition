@@ -45,6 +45,9 @@ int main(void) {
     expect_error("c=start", REMOTE_COMMAND_BAD_COMMAND);
     expect_error("c=-1", REMOTE_COMMAND_BAD_COMMAND);
     expect_error("c=0&o=8", REMOTE_COMMAND_BAD_OPTIONS);
+    expect_error("c=0&o=3", REMOTE_COMMAND_BAD_OPTIONS);
+    expect_error("c=0&o=5", REMOTE_COMMAND_BAD_OPTIONS);
+    expect_error("c=0&o=7", REMOTE_COMMAND_BAD_OPTIONS);
     expect_error("c=0&t=22.55", REMOTE_COMMAND_BAD_SETPOINT);
     expect_error("c=0&t=abc", REMOTE_COMMAND_BAD_SETPOINT);
     expect_error("c=0&t=123456789012", REMOTE_COMMAND_BAD_SETPOINT);
@@ -68,10 +71,12 @@ int main(void) {
     expect_ok("c=1&t=33", 1, 320, 0);
     expect_ok("x=1&c=0&t=24&o=1", 0, 240, 1);
     expect_ok("c=0&t=22.9&o=0", 0, 229, 0);
+    expect_ok("c=0&o=2", 0, 220, 2);
+    expect_ok("c=0&o=4", 0, 220, 4);
     expect_ok_seats("c=0&s=6,8", 0, 220, 0, 6, 8, 0, 0);
     expect_ok_seats("c=0&s=2,0&t=23.5", 0, 235, 0, 2, 0, 0, 0);
     expect_ok_seats("c=0&s=6,8,6,8", 0, 220, 0, 6, 8, 6, 8);
-    expect_ok_seats("c=0&s=0,0,2,8&o=3", 0, 220, 3, 0, 0, 2, 8);
+    expect_ok_seats("c=0&s=0,0,2,8&o=1", 0, 220, 1, 0, 0, 2, 8);
 
     return test_report("test_remote_command");
 }

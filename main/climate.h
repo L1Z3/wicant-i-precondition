@@ -26,8 +26,8 @@
 //   5 charge stop   close the session and stop charging
 //
 // The head unit can add front defrost, rear/side defrost or steering-wheel heat
-// to a start. They are not separate commands: they are bits in `options` that
-// change the 0x4A2 mask of the one start burst.
+// to a start. They are not separate commands: each one selects the 0x4A2 mask
+// of the one start burst.
 typedef enum {
     CLIMATE_CMD_START = 0,
     CLIMATE_CMD_STOP,
@@ -54,9 +54,11 @@ esp_err_t climate_request_start_temp(uint8_t command, int16_t setpoint_tenths,
                                      uint8_t rear_right_seat,
                                      uint8_t test_flags);
 
-// Options for a climate start, OR-ed together. Each one was captured on its own;
-// combinations are an OR of the observed bits and rear+steering has never been
-// seen on the wire.
+// Options for a climate start. Each one was captured on its own, and each is
+// a whole 8-bit 0x4A2 command mask rather than an independent bit (front 0F,
+// rear/side 7F, steering DF). A start accepts at most one of them; combinations
+// are refused until a real combined-mask capture exists, because OR-ing
+// rear+steering produces FF (the apply mask).
 #define CLIMATE_OPTION_FRONT_DEFROST 0x01U
 #define CLIMATE_OPTION_REAR_DEFROST 0x02U
 #define CLIMATE_OPTION_STEERING_HEAT 0x04U
@@ -89,6 +91,9 @@ esp_err_t climate_request_start_temp(uint8_t command, int16_t setpoint_tenths,
 
 uint8_t climate_command_count(void);
 const char *climate_command_label(uint8_t command);
+// Command that is queued or replaying, or CLIMATE_CMD_COUNT when idle. A UI
+// uses this to keep Stop available while a start can still be preempted.
+uint8_t climate_get_active_command(void);
 
 // True while a command is queued or running; the web UI disables its buttons.
 bool climate_is_active(void);

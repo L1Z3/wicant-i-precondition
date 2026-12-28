@@ -1102,7 +1102,8 @@ void climate_tick(void) {
     if (command_id(command) == CLIMATE_CMD_CHARGE_STOP) {
         send_charge_stop_frame(t);
         if (t + 1U >= CLIMATE_CHARGE_STOP_END_TICK) {
-            atomic_store_explicit(&climate.active, false, memory_order_relaxed);
+            atomic_store_explicit(&climate.active, false,
+                                  memory_order_relaxed);
             ESP_LOGI(TAG, "remote command: %s sequence finished",
                      command->label);
         }
@@ -1440,6 +1441,13 @@ esp_err_t climate_request_start_temp(uint8_t command, int16_t setpoint_tenths,
     if ((test_flags & (uint8_t)~CLIMATE_TEST_ALL) != 0U) {
         return ESP_ERR_INVALID_ARG;
     }
+    // Option masks are whole 8-bit 0x4A2 masks, not independent bits; refuse
+    // combinations instead of OR-ing them into a mask the car ignores.
+    if ((options & (uint16_t)~CLIMATE_OPTION_ALL) != 0U
+            || (command == CLIMATE_CMD_START && options != 0U
+                && (options & (options - 1U)) != 0U)) {
+        return ESP_ERR_INVALID_ARG;
+    }
     if (command != CLIMATE_CMD_START
             && (driver_seat != CLIMATE_SEAT_NO_CHANGE
                 || passenger_seat != CLIMATE_SEAT_NO_CHANGE
@@ -1490,16 +1498,26 @@ esp_err_t climate_request_start_temp(uint8_t command, int16_t setpoint_tenths,
                 && cur == CLIMATE_CMD_CHARGE_START) {
             // The charging session follows the 0x39B/0x4F1 stream, so a stop
             // must interrupt the start and begin its closing sequence now.
-            atomic_store_explicit(&climate.active, false, memory_order_relaxed);
             atomic_store_explicit(&climate.requested, false,
+                                  memory_order_relaxed);
+            atomic_store_explicit(&climate.active, false,
+                                  memory_order_relaxed);
+        } else if (command == CLIMATE_CMD_STOP && cur == CLIMATE_CMD_START) {
+            // A stop pressed while the start is still announcing must abort
+            // it, not fail with 409 until the whole 10-20 s replay has run.
+            // The stop sequence restarts from its own first telegram.
+            atomic_store_explicit(&climate.requested, false,
+                                  memory_order_relaxed);
+            atomic_store_explicit(&climate.active, false,
                                   memory_order_relaxed);
         } else if (command == CLIMATE_CMD_START
                 && cur != CLIMATE_CMD_START
                 && cur != CLIMATE_CMD_CHARGE_START
                 && cur != CLIMATE_CMD_CHARGE_STOP
                 && (picking_up || t >= done_tick)) {
-            atomic_store_explicit(&climate.active, false, memory_order_relaxed);
             atomic_store_explicit(&climate.requested, false,
+                                  memory_order_relaxed);
+            atomic_store_explicit(&climate.active, false,
                                   memory_order_relaxed);
         } else {
             return ESP_ERR_INVALID_STATE;
@@ -1530,6 +1548,13 @@ const char *climate_command_label(uint8_t command) {
         return "unknown";
     }
     return climate_commands[command].label;
+}
+
+uint8_t climate_get_active_command(void) {
+    if (!climate_blocking()) {
+        return (uint8_t)CLIMATE_CMD_COUNT;
+    }
+    return atomic_load_explicit(&climate.command, memory_order_relaxed);
 }
 
 bool climate_is_active(void) {
@@ -1810,6 +1835,10 @@ uint8_t climate_command_count(void) {
 const char *climate_command_label(uint8_t command) {
     (void)command;
     return "unknown";
+}
+
+uint8_t climate_get_active_command(void) {
+    return (uint8_t)CLIMATE_CMD_COUNT;
 }
 
 bool climate_is_active(void) {

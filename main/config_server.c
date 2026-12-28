@@ -1565,6 +1565,11 @@ char *config_server_get_status_json(bool remove_sensitive_info)
 	// the UI disables the remote-command buttons while a replay is queued or
 	// running, and shows the short status line next to the preconditioning rows
 	cJSON_AddBoolToObject(root, "remote_climate_active", climate_is_active());
+	const uint8_t active_climate_command = climate_get_active_command();
+	if (active_climate_command < CLIMATE_CMD_COUNT) {
+		cJSON_AddNumberToObject(root, "remote_climate_command",
+				active_climate_command);
+	}
 	cJSON_AddNumberToObject(root, "climate_test_flags", climate_get_test_flags());
 	cJSON_AddBoolToObject(root, "remote_charge_active", climate_charge_active());
 	// start and stop replay the car's I-CAN heartbeat; the page only enables

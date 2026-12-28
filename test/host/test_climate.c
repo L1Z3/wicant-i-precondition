@@ -725,6 +725,65 @@ static void suite_stop(void) {
     CHECK(!climate_is_active());
 }
 
+// A stop requested while the start is still announcing takes over at once:
+// the partial start burst ends and a fresh stop sequence runs from tick zero.
+static void suite_stop_preempts_start(void) {
+    CHECK(request_command(0) == ESP_OK);
+    for (int tick = 0; tick < 10; tick++) {
+        climate_tick();
+    }
+    CHECK(climate_is_active());
+    CHECK(request_command(0) == ESP_ERR_INVALID_STATE);
+    CHECK(request_command(1) == ESP_OK);
+    const size_t before = sent_count;
+    for (size_t tick = 0; tick < CLIMATE_TEST_TICKS; tick++) {
+        climate_tick();
+    }
+
+    size_t a2 = 0, c7 = 0, state = 0, wake = 0, tmu_count = 0;
+    size_t preamble = 0, climate = 0, applied = 0, idle = 0;
+    uint8_t counter = 0U;
+    for (size_t i = before; i < sent_count; i++) {
+        if (sent[i].id == 0x4A2U) {
+            a2++;
+        } else if (sent[i].id == 0x0C7U) {
+            c7++;
+        } else if (sent[i].id == 0x4DDU) {
+            state++;
+        } else if (sent[i].id == 0x4F1U) {
+            wake++;
+        } else if (sent[i].id == 0x39BU) {
+            CHECK(sent[i].data[3] == counter);
+            CHECK(sent[i].data[0] == 0x00U);
+            CHECK(sent[i].data[1] == 0x00U);
+            CHECK(sent[i].data[7] == 0x00U);
+            if (sent[i].data[5] == 0x01U) {
+                preamble++;
+            } else if (sent[i].data[5] == 0x03U && sent[i].data[6] == 0x10U) {
+                climate++;
+            } else if (sent[i].data[5] == 0x03U && sent[i].data[6] == 0x14U) {
+                applied++;
+            } else {
+                CHECK(sent[i].data[5] == 0x00U && sent[i].data[6] == 0x00U);
+                idle++;
+            }
+            counter = (uint8_t)((counter + 4U) & 0x3FU);
+            tmu_count++;
+        }
+    }
+    CHECK(a2 == 0U);
+    CHECK(c7 == 0U);
+    CHECK(state == 0U);
+    CHECK(wake == 0U);
+    CHECK(preamble == 15U);
+    CHECK(climate == 5U);
+    CHECK(applied == 3U);
+    CHECK(idle == 17U);
+    CHECK(tmu_count == 40U);
+    CHECK(sent_count - before == 40U);
+    CHECK(!climate_is_active());
+}
+
 // A charge start holds the telematics session open indefinitely. Its base,
 // F1, 1 Hz 0x4F1 D0 and 0x4DD schedule mirrors the Bluelink capture; the head
 // unit's own 0x4F1 is rewritten to D0 by the forwarding hook. A charge stop
@@ -943,9 +1002,10 @@ static void suite_lock_unlock(void) {
     CHECK(!climate_is_active());
 }
 
-// The option checkboxes are bits in the one start burst: each of the three
-// captures shows the same envelope with a different mask, so a single option
-// has to reproduce them byte for byte.
+// The option checkboxes select the 0x4A2 command mask in the one start burst:
+// each of the three captures shows the same envelope with a different mask, so
+// a single option has to reproduce them byte for byte. Each mask is a whole
+// byte, so combinations are refused rather than OR-ed into the wrong command.
 static void suite_options(void) {
     static const struct {
         uint8_t options;
@@ -962,6 +1022,14 @@ static void suite_options(void) {
          {0x00U, 0x00U, 0xDFU, 0xC3U, 0x00U, 0x00U, 0xF0U, 0x00U},
          {0x00U, 0x00U, 0xFFU, 0xC3U, 0xFFU, 0xFFU, 0xF0U, 0x00U}},
     };
+    run_current_sequence();
+    CHECK(climate_request_start_temp(0, 220, 3U, 0U, 0U, 0U, 0U, 0U)
+          == ESP_ERR_INVALID_ARG);
+    CHECK(climate_request_start_temp(0, 220, 6U, 0U, 0U, 0U, 0U, 0U)
+          == ESP_ERR_INVALID_ARG);
+    CHECK(climate_request_start_temp(0, 220, 8U, 0U, 0U, 0U, 0U, 0U)
+          == ESP_ERR_INVALID_ARG);
+    CHECK(!climate_is_active());
     for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
         run_current_sequence();
         const size_t before = sent_count;
@@ -1322,6 +1390,7 @@ int main(void) {
     suite_start_on_not_ready();
     suite_awake_gate();
     suite_stop();
+    suite_stop_preempts_start();
     suite_charge();
     suite_lock_unlock();
     suite_options();

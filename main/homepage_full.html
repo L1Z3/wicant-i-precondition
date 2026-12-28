@@ -1620,15 +1620,18 @@
                     <td>Climate Options:</td>
                     <td>
                         <label style="font-weight: normal; margin-right: 12px;">
-                            <input type="checkbox" id="climate_option_front" />
+                            <input type="checkbox" id="climate_option_front"
+                                onchange="climateOptionChanged(this)" />
                             Front defrost
                         </label>
                         <label style="font-weight: normal; margin-right: 12px;">
-                            <input type="checkbox" id="climate_option_rear" />
+                            <input type="checkbox" id="climate_option_rear"
+                                onchange="climateOptionChanged(this)" />
                             Rear/side defrost
                         </label>
                         <label style="font-weight: normal;">
-                            <input type="checkbox" id="climate_option_wheel" />
+                            <input type="checkbox" id="climate_option_wheel"
+                                onchange="climateOptionChanged(this)" />
                             Steering wheel heat
                         </label>
                     </td>
@@ -3200,7 +3203,9 @@ function loadAutoTable(jsonData) {
 				climateIcanLatch = true;
 			}
 			updateClimateControls(!!obj.remote_climate_active,
-				!!obj.remote_charge_active);
+				!!obj.remote_charge_active,
+				typeof obj.remote_climate_command === "number"
+					? obj.remote_climate_command : -1);
 			if (obj.remote_climate_active) {
 				scheduleClimateStatusPoll();
 			} else if (climateStatusPollTimer !== null) {
@@ -3600,9 +3605,23 @@ function loadAutoTable(jsonData) {
 		"remote_command_5"];
 
 	// The climate start takes the setpoint, option checkboxes and front seat
-	// levels with it; the other commands ignore them. Options are bits:
-	// 1 front defrost, 2 rear/side defrost, 4 steering wheel heat. Seat
+	// levels with it; the other commands ignore them. Options are masks:
+	// 1 front defrost, 2 rear/side defrost, 4 steering wheel heat, and only
+	// one can be selected because each is a whole 0x4A2 command mask. Seat
 	// values are 0 no change, 2 off, 6 low, 7 medium (front only), 8 high.
+	function climateOptionChanged(changed) {
+		if (!changed.checked) {
+			return;
+		}
+		for (const id of ["climate_option_front", "climate_option_rear",
+			"climate_option_wheel"]) {
+			const other = document.getElementById(id);
+			if (other && other !== changed) {
+				other.checked = false;
+			}
+		}
+	}
+
 	function remoteCommandQuery(command) {
 		const field = document.getElementById("climate_temp");
 		let tenths = 220;
@@ -3655,7 +3674,7 @@ function loadAutoTable(jsonData) {
 	const CLIMATE_COMMAND_SETTLE_MS = 12000;
 	const CLIMATE_STATUS_POLL_MS = 1000;
 
-	function updateClimateControls(active, chargeActive) {
+	function updateClimateControls(active, chargeActive, activeCommand) {
 		remoteChargeActive = !!chargeActive;
 		if (active && !remoteChargeActive) {
 			// Release the buttons after the longest replay even if the status
@@ -3673,7 +3692,10 @@ function loadAutoTable(jsonData) {
 		const independent = climateGateMode === "independent";
 		const climateRowsVisible = independent && canBusCount > 1;
 		const startGated = active || !independent || climateIcanLatch;
-		const stopGated = active || !independent || climateIcanLatch;
+		// Stop stays pressable during a climate start replay: it preempts the
+		// announce and sends the stop sequence immediately.
+		const stopGated = !independent || climateIcanLatch
+			|| (active && activeCommand !== 0);
 		const chargeStartGated = active || !independent;
 		const chargeStopGated = !independent || (active && !remoteChargeActive);
 		for (const id of ["remote_command_0",
@@ -3820,11 +3842,11 @@ function loadAutoTable(jsonData) {
 		xhttp.open("POST", remoteCommandQuery(command));
 		xhttp.setRequestHeader("X-Remote-Pin", pin);
 		if (command === 4) {
-			updateClimateControls(true, true);
+			updateClimateControls(true, true, 4);
 		} else if (command === 5) {
-			updateClimateControls(true, false);
+			updateClimateControls(true, false, 5);
 		} else {
-			updateClimateControls(true);
+			updateClimateControls(true, false, command);
 		}
 		xhttp.onload = function() {
 			if (xhttp.status === 200) {

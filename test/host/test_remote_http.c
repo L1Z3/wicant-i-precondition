@@ -402,20 +402,27 @@ static void test_parse_errors(void)
 	CHECK(strcmp(resp_body, "Invalid climate option") == 0);
 	CHECK(auth_calls == 0);
 	CHECK(climate_calls == 0);
+
+	setup();
+	CHECK(run("c=0&o=5") == ESP_OK);
+	expect_status("400 Bad Request");
+	CHECK(strcmp(resp_body, "Invalid climate option") == 0);
+	CHECK(auth_calls == 0);
+	CHECK(climate_calls == 0);
 }
 
 static void test_start_success(void)
 {
 	setup();
-	CHECK(run("c=0&t=22.5&o=5") == ESP_OK);
+	CHECK(run("c=0&t=22.5&o=1") == ESP_OK);
 	expect_status("");
 	CHECK(strcmp(resp_body,
-		"Remote command requested: start at 22.5 C, front defrost, wheel heat") == 0);
+		"Remote command requested: start at 22.5 C, front defrost") == 0);
 	CHECK(auth_calls == 1);
 	CHECK(climate_calls == 1);
 	CHECK(last_command == CLIMATE_CMD_START);
 	CHECK(last_setpoint == 225);
-	CHECK(last_options == 0x05);
+	CHECK(last_options == 0x01);
 }
 
 static void test_test_flags(void)

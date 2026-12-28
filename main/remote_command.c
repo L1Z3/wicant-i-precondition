@@ -227,6 +227,15 @@ remote_command_error_t remote_command_parse(const char *query,
     if (!have_command) {
         return REMOTE_COMMAND_MISSING_COMMAND;
     }
+    // The option masks are full 8-bit command masks (0F front, 7F rear, DF
+    // steering), not individual bits that can be OR-ed: rear+steering would
+    // become FF (the apply mask) and front+rear would just equal rear. Accept
+    // one option per start until a real combined-mask capture exists.
+    if ((uint8_t)command == CLIMATE_CMD_START
+            && options != 0U
+            && (options & (options - 1U)) != 0U) {
+        return REMOTE_COMMAND_BAD_OPTIONS;
+    }
     if ((uint8_t)command != CLIMATE_CMD_START
             && (driver_seat != CLIMATE_SEAT_NO_CHANGE
                 || passenger_seat != CLIMATE_SEAT_NO_CHANGE
