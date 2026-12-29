@@ -915,7 +915,11 @@ static void suite_charge(void) {
 static void suite_lock_unlock(void) {
     size_t before = sent_count;
     CHECK(request_command(2) == ESP_OK);
-    for (size_t tick = 0; tick < CLIMATE_TEST_TICKS; tick++) {
+    char status[128];
+    climate_tick();
+    climate_get_status(status, sizeof(status));
+    CHECK(strstr(status, "/12.1 s") != NULL);
+    for (size_t tick = 1; tick < CLIMATE_TEST_TICKS; tick++) {
         climate_tick();
     }
     CHECK(sent_count - before == 129U);
@@ -968,7 +972,10 @@ static void suite_lock_unlock(void) {
 
     before = sent_count;
     CHECK(request_command(3) == ESP_OK);
-    for (size_t tick = 0; tick < CLIMATE_TEST_TICKS; tick++) {
+    climate_tick();
+    climate_get_status(status, sizeof(status));
+    CHECK(strstr(status, "/12.1 s") != NULL);
+    for (size_t tick = 1; tick < CLIMATE_TEST_TICKS; tick++) {
         climate_tick();
     }
     CHECK(sent_count - before == 129U);

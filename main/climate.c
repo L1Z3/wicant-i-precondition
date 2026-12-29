@@ -1735,6 +1735,9 @@ bool climate_get_status(char *out, size_t len) {
                 }
             } else if (current == CLIMATE_CMD_CHARGE_STOP) {
                 total_ticks = CLIMATE_CHARGE_STOP_END_TICK;
+            } else if (current == CLIMATE_CMD_LOCK
+                    || current == CLIMATE_CMD_UNLOCK) {
+                total_ticks = CLIMATE_LOCK_END_TICK;
             }
             const uint32_t total = total_ticks * 4U / 10U;
             snprintf(phase, sizeof(phase), "replaying %s %u.%u/%u.%u s%s",
